@@ -4,12 +4,15 @@ import Foundation
 final class VoiceCommandCoordinator {
     private let sonosController: any SonosControlling
     private let musicPlaybackService: any MusicPlaybackServicing
+    private let local: LocalSystem?
     private var pendingSpotifyConnectionState: SpotifyConnectionState?
 
     init(
         sonosController: any SonosControlling,
-        musicPlaybackService: any MusicPlaybackServicing
+        musicPlaybackService: any MusicPlaybackServicing,
+        local: LocalSystem? = nil
     ) {
+        self.local = local
         self.sonosController = sonosController
         self.musicPlaybackService = musicPlaybackService
     }
@@ -21,9 +24,18 @@ final class VoiceCommandCoordinator {
     ) async throws -> SonosCommandResult {
         let resolvedRoom = resolveRoom(named: intent.targetRoom, rooms: rooms, selectedRoom: selectedRoom)
 
+        let spoken = intent.originalTranscript.lowercased()
+        let prefersApple = (UserDefaults.standard.string(forKey: "voice.preferredMusic") ?? "Apple Music") == "Apple Music"
+        if (intent.action == .play || intent.action == .groupAll), let query = sanitizedContentQuery(intent.contentQuery),
+           let local, local.online, UserDefaults.standard.string(forKey: "voice.speakerConnection") != "cloud", !spoken.contains("on spotify"), prefersApple || spoken.contains("apple music") {
+            let result = try await local.appleVoicePlaylist(query, roomName: resolvedRoom?.name, transcript: spoken, everywhere: intent.scope == .allRooms)
+            return SonosCommandResult(message: result.message, updatedRooms: rooms)
+        }
+
         switch intent.action {
         case .play:
             if let query = sanitizedContentQuery(intent.contentQuery) {
+                let query = query.replacingOccurrences(of: " on Spotify", with: "", options: .caseInsensitive)
                 return try await performSpotifyPlayback(query: query, room: resolvedRoom, scope: .singleRoom, rooms: rooms)
             }
 
@@ -58,7 +70,7 @@ final class VoiceCommandCoordinator {
 
         case .groupAll:
             if let query = sanitizedContentQuery(intent.contentQuery) {
-                return try await performSpotifyPlaybackEverywhere(query: query, room: resolvedRoom)
+                return try await performSpotifyPlaybackEverywhere(query: query.replacingOccurrences(of: " on Spotify", with: "", options: .caseInsensitive), room: resolvedRoom)
             }
 
             return try await sonosController.playEverywhere(query: intent.contentQuery)

@@ -2,16 +2,18 @@ import Foundation
 
 enum AppEnvironment {
     @MainActor
-    static func makeViewModel() -> VoiceRemoteViewModel {
+    static func makeViewModel(local: LocalSystem? = nil) -> VoiceRemoteViewModel {
         let appConfiguration = AppConfiguration.fromBundle()
         let openAIAPIKeyStore = OpenAIAPIKeyStore()
 
+        let cloud = makeSonosController(appConfiguration: appConfiguration)
         return VoiceRemoteViewModel(
             speechRecognizer: makeSpeechRecognizer(openAIAPIKeyStore: openAIAPIKeyStore),
-            sonosController: makeSonosController(appConfiguration: appConfiguration),
+            sonosController: local.map { LocalFirstSonosController(local: $0, cloud: cloud) } ?? cloud,
             musicPlaybackService: makeMusicPlaybackService(appConfiguration: appConfiguration),
             intentParser: IntentParser(),
-            openAIAPIKeyStore: openAIAPIKeyStore
+            openAIAPIKeyStore: openAIAPIKeyStore,
+            local: local
         )
     }
 

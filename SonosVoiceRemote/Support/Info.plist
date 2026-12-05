@@ -35,6 +35,19 @@
     </array>
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
+    <key>NSAppleMusicUsageDescription</key>
+    <string>Browse your Apple Music library and choose playlists to play on Sonos.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Find your Sonos rooms and control playback directly over your local network.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_sonos._tcp</string>
+    </array>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>NSMicrophoneUsageDescription</key>
     <string>SonosVoiceRemote uses the microphone to capture tap-to-talk voice commands.</string>
     <key>NSSpeechRecognitionUsageDescription</key>

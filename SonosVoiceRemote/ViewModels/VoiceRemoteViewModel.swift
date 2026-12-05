@@ -19,6 +19,7 @@ final class VoiceRemoteViewModel: ObservableObject {
     @Published private(set) var hasOpenAIAPIKey = false
 
     private let speechRecognizer: any SpeechRecognizing
+    private let local: LocalSystem?
     private let intentParser: any IntentParsing
     private let connectionCoordinator: ConnectionCoordinator
     private let voiceCommandCoordinator: VoiceCommandCoordinator
@@ -29,8 +30,10 @@ final class VoiceRemoteViewModel: ObservableObject {
         sonosController: any SonosControlling,
         musicPlaybackService: any MusicPlaybackServicing,
         intentParser: any IntentParsing,
-        openAIAPIKeyStore: any OpenAIAPIKeyStoring = OpenAIAPIKeyStore()
+        openAIAPIKeyStore: any OpenAIAPIKeyStoring = OpenAIAPIKeyStore(),
+        local: LocalSystem? = nil
     ) {
+        self.local = local
         self.speechRecognizer = speechRecognizer
         self.intentParser = intentParser
         self.connectionCoordinator = ConnectionCoordinator(
@@ -40,7 +43,8 @@ final class VoiceRemoteViewModel: ObservableObject {
         )
         self.voiceCommandCoordinator = VoiceCommandCoordinator(
             sonosController: sonosController,
-            musicPlaybackService: musicPlaybackService
+            musicPlaybackService: musicPlaybackService,
+            local: local
         )
     }
 
@@ -280,6 +284,24 @@ final class VoiceRemoteViewModel: ObservableObject {
     func processTranscript(_ transcript: String) async {
         let cleanedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         self.transcript = cleanedTranscript
+        if let local, local.online, UserDefaults.standard.string(forKey: "voice.speakerConnection") != "cloud", !isExecuting {
+            isExecuting = true
+            do {
+                if let message = try await local.specificVoiceCommand(cleanedTranscript, selectedName: selectedRoom?.name) {
+                    await refreshRooms()
+                    if let group = local.selected { updateSelectedRoom(id: group.coordinator.id) }
+                    parsedIntent = nil
+                    statusText = message
+                    isExecuting = false
+                    return
+                }
+            } catch {
+                statusText = error.localizedDescription
+                isExecuting = false
+                return
+            }
+            isExecuting = false
+        }
         parsedIntent = intentParser.parse(cleanedTranscript, availableRooms: rooms, selectedRoom: selectedRoom)
 
         guard let parsedIntent else {

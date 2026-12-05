@@ -462,10 +462,24 @@ private struct SettingsView: View {
     @ObservedObject var viewModel: VoiceRemoteViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var apiKey = ""
+    @AppStorage("voice.speakerConnection") private var speakerConnection = "auto"
+    @AppStorage("voice.preferredMusic") private var preferredMusic = "Apple Music"
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("Speaker connection") {
+                    Picker("Voice room control", selection: $speakerConnection) {
+                        Text("Local first").tag("auto")
+                        Text("Sonos cloud").tag("cloud")
+                    }.onChange(of: speakerConnection) { _, _ in Task { await viewModel.refreshRooms() } }
+                }
+                Section("Music provider") {
+                    Picker("Voice playback", selection: $preferredMusic) {
+                        Text("Apple Music").tag("Apple Music")
+                        Text("Spotify").tag("Spotify")
+                    }
+                }
                 Section("OpenAI") {
                     SecureField("API Key", text: $apiKey)
                         .textContentType(.password)

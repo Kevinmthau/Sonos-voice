@@ -1,0 +1,78 @@
+import XCTest
+@testable import SonosLAN
+
+final class InspectionTests: XCTestCase {
+    func testPagedInspectionKeepsDIDLResourcesAndDuplicateOccurrences() async throws {
+        let fixture = SpeakerFixture()
+        let player = try await fixture.connect()
+        let snapshot = try await player.snapshot(fixture.group, pageSize: 10)
+        XCTAssertEqual(fixture.readOffsets, [0, 2])
+        XCTAssertEqual(snapshot.appleTracks, 4)
+        XCTAssertEqual(snapshot.listing.items.map(\.title), ["A", "B", "A", "D"])
+        XCTAssertEqual(snapshot.listing.items[0].identity, snapshot.listing.items[2].identity)
+        XCTAssertEqual(snapshot.listing.items[0].uri, fixture.uri("A"))
+        XCTAssertTrue(snapshot.listing.didlPages.allSatisfy { $0.contains("<r:opaque extra=\"x\">a&amp;b</r:opaque>") })
+        XCTAssertNil(snapshot.reverseUnavailable)
+        XCTAssertTrue(fixture.mutations.isEmpty)
+    }
+
+    func testPagingRejectsConcurrentEditsMissingItemsAndZeroProgress() async throws {
+        let fixture = SpeakerFixture()
+        let player = try await fixture.connect()
+        fixture.changeRevisionOnPage = true
+        do { _ = try await player.directory("Q:0"); XCTFail("Accepted revision change") } catch {}
+        fixture.changeRevisionOnPage = false
+        fixture.reportedCount = 5
+        do { _ = try await player.directory("Q:0"); XCTFail("Accepted truncated data") } catch {}
+        fixture.reportedCount = nil
+        fixture.responseLimit = 0
+        do { _ = try await player.directory("Q:0"); XCTFail("Accepted a stalled page") } catch {}
+    }
+
+    func testDormantAndMixedQueuesAreInspectableButIneligible() async throws {
+        let fixture = SpeakerFixture()
+        let player = try await fixture.connect()
+        fixture.source = "x-sonos-htastream:tv"
+        let dormant = try await player.snapshot(fixture.group)
+        XCTAssertEqual(dormant.appleTracks, 4)
+        XCTAssertFalse(dormant.hasSelectedQueue)
+        XCTAssertNotNil(dormant.reverseUnavailable)
+        fixture.source = "x-rincon-queue:\(fixture.playerID)#0"
+        fixture.resourceSID["B"] = "9"
+        let mixed = try await player.snapshot(fixture.group)
+        XCTAssertEqual(mixed.appleTracks, 3)
+        XCTAssertNotNil(mixed.reverseUnavailable)
+        fixture.titles = []
+        let empty = try await player.snapshot(fixture.group)
+        XCTAssertEqual(empty.listing.items.count, 0)
+        XCTAssertNotNil(empty.reverseUnavailable)
+    }
+
+    func testRoomAndGroupVolumeAreIndependentAndRegroupInvalidatesControls() async throws {
+        let fixture = SpeakerFixture()
+        let player = try await fixture.connect()
+        let group = fixture.group
+        try await player.changeVolume(10)
+        try await player.changeVolume(30, group: group)
+        let single = try await player.volume()
+        let grouped = try await player.volume(group: true)
+        XCTAssertEqual(single, 10)
+        XCTAssertEqual(grouped, 30)
+        fixture.memberID = "RINCON_CHANGED"
+        do { try await player.changeVolume(31, group: group); XCTFail("Changed a stale group") } catch {}
+        do { try await player.changeVolume(101); XCTFail("Sent invalid volume") } catch {}
+        XCTAssertEqual(fixture.mutations, ["SetVolume", "SetGroupVolume"])
+    }
+
+    func testSSDPAndTopologyUseAdvertisedSonosIdentity() throws {
+        let packet = "HTTP/1.1 200 OK\r\nsT: urn:schemas-upnp-org:device:ZonePlayer:1\r\nLOCATION: http://192.168.1.7:1400/xml/device_description.xml\r\n"
+        XCTAssertNotNil(Discovery.responseLocation(packet, sender: "192.168.1.7"))
+        XCTAssertNil(Discovery.responseLocation(packet, sender: "192.168.1.8"))
+        XCTAssertNil(Discovery.responseLocation(packet.replacingOccurrences(of: "ZonePlayer", with: "MediaRenderer"), sender: "192.168.1.7"))
+        XCTAssertThrowsError(try Discovery.address("https://music.example/song"))
+        let fixture = SpeakerFixture()
+        fixture.memberID = "RINCON_OTHER"
+        XCTAssertEqual(fixture.group.roomNames, ["Office", "Study"])
+        XCTAssertEqual(fixture.group.coordinator.name, "Study")
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "id" : "85a2ef57-80f0-4dbd-828d-5e0b016f7479",
+  "targets" : [
+    {
+      "id" : "37FEE616-BFFE-406D-9A78-DB0F74004AC7",
+      "name" : "SonosVoiceRemote"
+    }
+  ]
+}

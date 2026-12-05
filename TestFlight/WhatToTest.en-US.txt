@@ -1,0 +1,1 @@
+Connect your iPhone to the same Wi-Fi as your Sonos speakers and allow Local Network access. In Music, choose a room, open an Apple Music playlist under Sonos favorites, select Reverse, and tap Play on Sonos. You can check the queue and restore its previous order in Now Playing.

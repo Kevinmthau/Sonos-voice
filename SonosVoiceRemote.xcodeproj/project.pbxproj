@@ -7,6 +7,13 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		730000000000000000000005 /* AppleMusicLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 720000000000000000000005 /* AppleMusicLibrary.swift */; };
+		730000000000000000000004 /* LocalFirstSonosController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 720000000000000000000004 /* LocalFirstSonosController.swift */; };
+		730000000000000000000003 /* LocalSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 720000000000000000000003 /* LocalSystem.swift */; };
+		730000000000000000000002 /* RoomsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 720000000000000000000002 /* RoomsView.swift */; };
+		730000000000000000000001 /* MusicLibraryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 720000000000000000000001 /* MusicLibraryView.swift */; };
+		710000000000000000000001 /* LocalPlaybackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 710000000000000000000002 /* LocalPlaybackView.swift */; };
+		710000000000000000000003 /* SonosLAN in Frameworks */ = {isa = PBXBuildFile; productRef = 710000000000000000000004 /* SonosLAN */; };
 		300000000000000000000001 /* AppEnvironment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000001 /* AppEnvironment.swift */; };
 		300000000000000000000002 /* SonosVoiceRemoteApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000002 /* SonosVoiceRemoteApp.swift */; };
 		300000000000000000000003 /* VoiceRemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000003 /* VoiceRemoteView.swift */; };
@@ -55,6 +62,12 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		720000000000000000000005 /* AppleMusicLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleMusicLibrary.swift; sourceTree = "<group>"; };
+		720000000000000000000004 /* LocalFirstSonosController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalFirstSonosController.swift; sourceTree = "<group>"; };
+		720000000000000000000003 /* LocalSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalSystem.swift; sourceTree = "<group>"; };
+		720000000000000000000002 /* RoomsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoomsView.swift; sourceTree = "<group>"; };
+		720000000000000000000001 /* MusicLibraryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MusicLibraryView.swift; sourceTree = "<group>"; };
+		710000000000000000000002 /* LocalPlaybackView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalPlaybackView.swift; sourceTree = "<group>"; };
 		200000000000000000000001 /* AppEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppEnvironment.swift; sourceTree = "<group>"; };
 		200000000000000000000002 /* SonosVoiceRemoteApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SonosVoiceRemoteApp.swift; sourceTree = "<group>"; };
 		200000000000000000000003 /* VoiceRemoteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceRemoteView.swift; sourceTree = "<group>"; };
@@ -99,6 +112,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				710000000000000000000003 /* SonosLAN in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -112,6 +126,7 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		720000000000000000000010 /* AppleMusic */ = {isa = PBXGroup; children = (720000000000000000000005 /* AppleMusicLibrary.swift */,); path = AppleMusic; sourceTree = "<group>"; };
 		100000000000000000000002 = {
 			isa = PBXGroup;
 			children = (
@@ -159,6 +174,9 @@
 			isa = PBXGroup;
 			children = (
 				200000000000000000000003 /* VoiceRemoteView.swift */,
+				720000000000000000000002 /* RoomsView.swift */,
+				720000000000000000000001 /* MusicLibraryView.swift */,
+				710000000000000000000002 /* LocalPlaybackView.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -169,6 +187,7 @@
 				200000000000000000000038 /* ConnectionCoordinator.swift */,
 				200000000000000000000039 /* VoiceCommandCoordinator.swift */,
 				200000000000000000000004 /* VoiceRemoteViewModel.swift */,
+				720000000000000000000003 /* LocalSystem.swift */,
 			);
 			path = ViewModels;
 			sourceTree = "<group>";
@@ -189,6 +208,7 @@
 				100000000000000000000013 /* Speech */,
 				100000000000000000000014 /* Sonos */,
 				100000000000000000000016 /* Spotify */,
+				720000000000000000000010 /* AppleMusic */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -244,6 +264,7 @@
 				200000000000000000000025 /* SonosTopologyService.swift */,
 				200000000000000000000026 /* SonosCommandService.swift */,
 				200000000000000000000012 /* RealSonosController.swift */,
+				720000000000000000000004 /* LocalFirstSonosController.swift */,
 			);
 			path = Sonos;
 			sourceTree = "<group>";
@@ -283,6 +304,9 @@
 			dependencies = (
 			);
 			name = SonosVoiceRemote;
+			packageProductDependencies = (
+				710000000000000000000004 /* SonosLAN */,
+			);
 			productName = SonosVoiceRemote;
 			productReference = 200000000000000000000017 /* SonosVoiceRemote.app */;
 			productType = "com.apple.product-type.application";
@@ -333,6 +357,9 @@
 				Base,
 			);
 			mainGroup = 100000000000000000000002;
+			packageReferences = (
+				710000000000000000000005 /* XCLocalSwiftPackageReference "Packages/SonosLAN" */,
+			);
 			productRefGroup = 100000000000000000000003 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -370,6 +397,12 @@
 				300000000000000000000002 /* SonosVoiceRemoteApp.swift in Sources */,
 				300000000000000000000032 /* AppConfiguration.swift in Sources */,
 				300000000000000000000003 /* VoiceRemoteView.swift in Sources */,
+				710000000000000000000001 /* LocalPlaybackView.swift in Sources */,
+				730000000000000000000005 /* AppleMusicLibrary.swift in Sources */,
+				730000000000000000000004 /* LocalFirstSonosController.swift in Sources */,
+				730000000000000000000003 /* LocalSystem.swift in Sources */,
+				730000000000000000000002 /* RoomsView.swift in Sources */,
+				730000000000000000000001 /* MusicLibraryView.swift in Sources */,
 				300000000000000000000036 /* ConnectionCoordinator.swift in Sources */,
 				300000000000000000000037 /* VoiceCommandCoordinator.swift in Sources */,
 				300000000000000000000004 /* VoiceRemoteViewModel.swift in Sources */,
@@ -429,6 +462,7 @@
 				CLANG_ENABLE_OBJC_ARC = YES;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = dwarf;
+				ONLY_ACTIVE_ARCH = YES;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				GCC_C_LANGUAGE_STANDARD = gnu17;
 				SWIFT_VERSION = 5.0;
@@ -585,6 +619,21 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		710000000000000000000005 /* XCLocalSwiftPackageReference "Packages/SonosLAN" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/SonosLAN;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		710000000000000000000004 /* SonosLAN */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 710000000000000000000005 /* XCLocalSwiftPackageReference "Packages/SonosLAN" */;
+			productName = SonosLAN;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 100000000000000000000001 /* Project object */;
 }

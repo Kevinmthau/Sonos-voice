@@ -1,0 +1,184 @@
+import SonosLAN
+import SwiftUI
+
+enum RemoteTab: Hashable { case music, rooms, playing, voice }
+
+struct LocalPlaybackView: View {
+    @Environment(LocalSystem.self) private var local
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject var voice: VoiceRemoteViewModel
+    @State private var tab = RemoteTab.music
+
+    var body: some View {
+        @Bindable var session = local
+        TabView(selection: $tab) {
+            NavigationStack { MusicLibraryView() }
+                .safeAreaInset(edge: .bottom, spacing: 0) { miniPlayer }
+                .tabItem { Label("Music", systemImage: "music.note.list") }.tag(RemoteTab.music)
+            NavigationStack { RoomsView() }
+                .safeAreaInset(edge: .bottom, spacing: 0) { miniPlayer }
+                .tabItem { Label("Rooms", systemImage: "hifispeaker.2") }.tag(RemoteTab.rooms)
+            NavigationStack { NowPlayingView() }
+                .tabItem { Label("Now Playing", systemImage: "play.circle") }.tag(RemoteTab.playing)
+            VoiceRemoteView(viewModel: voice)
+                .safeAreaInset(edge: .bottom, spacing: 0) { miniPlayer }
+                .tabItem { Label("Voice", systemImage: "waveform") }.tag(RemoteTab.voice)
+        }
+        .task(id: scenePhase) { if scenePhase == .active { await local.followNetwork() } }
+        .task(id: "\(local.selectedID)-\(scenePhase == .active)-\(local.online)") {
+            if scenePhase == .active { await local.monitor() }
+        }
+        .onChange(of: local.online) { _, _ in Task { await voice.refreshRooms() } }
+        .alert(item: $session.confirmation) { request in
+            Alert(title: Text("\(request.button) in \(request.group.name)?"), message: Text(request.message),
+                  primaryButton: .default(Text(request.button)) { Task { await local.execute(request) } }, secondaryButton: .cancel())
+        }
+        .alert("Sonos", isPresented: Binding(get: { local.notice != nil && local.confirmation == nil }, set: { if !$0 { local.notice = nil } })) {
+            Button("OK") { local.notice = nil }
+        } message: { Text(local.notice ?? "") }
+    }
+
+    @ViewBuilder private var miniPlayer: some View {
+        if let group = local.selected {
+            HStack(spacing: 12) {
+                Button { tab = .playing } label: {
+                    HStack(spacing: 10) {
+                        ArtworkTile(url: local.artwork, icon: "hifispeaker").frame(width: 38, height: 38)
+                        VStack(alignment: .leading) {
+                            Text(local.title ?? "Now Playing").font(.subheadline.weight(.semibold)).lineLimit(1)
+                            Text(group.name).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).accessibilityHint("Opens Now Playing")
+                let playing = local.transport?.state == "PLAYING"
+                Button { Task { await local.send(playing ? .pause : .play) } } label: {
+                    Image(systemName: playing ? "pause.fill" : "play.fill").frame(width: 44, height: 44)
+                }.buttonStyle(.plain).accessibilityLabel(playing ? "Pause" : "Resume").disabled(!local.online || local.busy)
+            }.padding(.horizontal).padding(.vertical, 5).background(.regularMaterial)
+        }
+    }
+}
+
+struct RoomMenu: View {
+    @Environment(LocalSystem.self) private var local
+    var body: some View {
+        Menu {
+            ForEach(local.groups) { group in
+                Button { Task { await local.select(group) } } label: {
+                    if group.coordinator.id == local.selectedID { Label(group.name, systemImage: "checkmark") } else { Text(group.name) }
+                }
+            }
+            Button("Find rooms") { Task { await local.discover(force: true) } }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "hifispeaker.2")
+                Text(local.selected?.name ?? "Rooms").lineLimit(1)
+            }
+        }
+        .disabled(local.busy)
+    }
+}
+
+struct NowPlayingView: View {
+    @Environment(LocalSystem.self) private var local
+    @State private var editingProgress: Double?
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                ArtworkTile(url: local.artwork, icon: "hifispeaker").aspectRatio(1, contentMode: .fit)
+                    .frame(maxWidth: 390).frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(local.title ?? "Nothing playing").font(.title.bold())
+                    if let artist = local.artist { Text(artist).font(.title3).foregroundStyle(.secondary) }
+                }
+                if let state = local.transport, let duration = TransportState.seconds(state.duration), duration > 0 {
+                    TimelineView(.periodic(from: .now, by: 1)) { tick in
+                        let saved = Double(TransportState.seconds(state.elapsed) ?? 0)
+                        let delta = state.state == "PLAYING" ? max(0, tick.date.timeIntervalSince(local.observed)) : 0
+                        let value = editingProgress ?? min(Double(duration), saved + delta)
+                        VStack(spacing: 0) {
+                            Slider(value: Binding(get: { value }, set: { editingProgress = $0 }), in: 0...Double(duration)) { editing in
+                                if !editing, let target = editingProgress { editingProgress = nil; Task { await local.seek(Int(target)) } }
+                            }.accessibilityLabel("Track position")
+                            HStack { Text(clock(Int(value))); Spacer(); Text(clock(duration)) }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                HStack {
+                    Spacer(); transportButton(.previous, "backward.end.fill", "Previous track"); Spacer()
+                    if local.transport?.state == "PLAYING" { transportButton(.pause, "pause.fill", "Pause") }
+                    else { transportButton(.play, "play.fill", "Play") }
+                    Spacer(); transportButton(.next, "forward.end.fill", "Next track"); Spacer()
+                }.font(.title).disabled(!local.online || local.busy)
+                if let level = local.groupVolume { VolumeControl(label: "Group volume", level: level) { value in Task { await local.volume(value) } } }
+                if let snapshot = local.snapshot {
+                    NavigationLink { QueueView() } label: {
+                        Label("Queue · \(snapshot.listing.items.count) tracks", systemImage: "list.bullet")
+                            .frame(maxWidth: .infinity)
+                    }.buttonStyle(.bordered)
+                    Button { Task { await local.prepare { .reverse($0) } } } label: {
+                        Label("Reverse queue and play", systemImage: "arrow.up.arrow.down").frame(maxWidth: .infinity)
+                    }.buttonStyle(.borderedProminent).disabled(snapshot.reverseUnavailable != nil || local.busy)
+                    if let reason = snapshot.reverseUnavailable { Text(reason).font(.footnote).foregroundStyle(.secondary) }
+                }
+                if !local.recoveries.isEmpty {
+                    Divider()
+                    Text("Restore a queue").font(.headline)
+                    ForEach(local.recoveries) { trial in
+                        Button("\(trial.group.name) · \(trial.date.formatted())") { local.confirmation = .restore(trial) }
+                    }
+                }
+                if local.busy { ProgressView("Updating Sonos…") }
+            }.padding()
+        }.navigationTitle("Now Playing")
+        .toolbar { ToolbarItem(placement: .topBarTrailing) { RoomMenu() } }
+    }
+
+    private func transportButton(_ command: TransportCommand, _ icon: String, _ label: String) -> some View {
+        Button { Task { await local.send(command) } } label: { Image(systemName: icon).frame(minWidth: 44, minHeight: 44) }
+            .accessibilityLabel(label)
+    }
+    private func clock(_ n: Int) -> String { String(format: "%d:%02d", n / 60, n % 60) }
+}
+
+private struct QueueView: View {
+    @Environment(LocalSystem.self) private var local
+    @State private var editMode = EditMode.inactive
+    var body: some View {
+        List {
+            if let s = local.snapshot {
+                ForEach(Array(s.listing.items.enumerated()), id: \.offset) { offset, item in
+                    Button { Task { await local.playTrack(offset + 1, from: s) } } label: {
+                        HStack {
+                            Text("\(offset + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            MusicLabel(title: item.title, subtitle: item.artist, art: artURL(item.artwork, room: s.group), icon: "music.note")
+                        }
+                    }.buttonStyle(.plain).disabled(local.busy || !s.hasSelectedQueue)
+                }.onMove { from, to in
+                    var positions = Array(s.listing.items.indices)
+                    positions.move(fromOffsets: from, toOffset: to)
+                    editMode = .inactive
+                    local.confirmation = .rearrange(s, positions)
+                }.moveDisabled(s.queueEditUnavailable != nil || local.busy)
+            }
+        }.navigationTitle("Queue")
+            .toolbar { EditButton() }.environment(\.editMode, $editMode)
+    }
+}
+
+struct VolumeControl: View {
+    let label: String
+    let level: Int
+    let set: (Int) -> Void
+    @State private var editing: Double?
+    var body: some View {
+        HStack {
+            Image(systemName: "speaker.wave.2").foregroundStyle(.secondary).accessibilityHidden(true)
+            Slider(value: Binding(get: { editing ?? Double(level) }, set: { editing = $0 }), in: 0...100, step: 1) { active in
+                if !active, let chosen = editing { editing = nil; set(Int(chosen)) }
+            }.accessibilityLabel(label)
+            Text("\(Int(editing ?? Double(level)))").font(.caption.monospacedDigit()).frame(minWidth: 22)
+        }
+    }
+}
