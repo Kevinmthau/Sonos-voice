@@ -4,7 +4,7 @@ import SwiftUI
 struct RoomsView: View {
     @Environment(LocalSystem.self) private var local
     @State private var editGroup: RoomGroup?
-    @State private var preset: RoomPreset?
+    @State private var preset: GroupConfiguration?
     var body: some View {
         @Bindable var system = local
         List {
@@ -12,12 +12,12 @@ struct RoomsView: View {
                 Section {
                     ForEach(group.members.filter { !$0.invisible }) { room in
                         VStack(alignment: .leading, spacing: 4) {
-                            Button { Task { await local.select(group) } } label: {
+                            Button { local.selectRoom(room.id) } label: {
                                 HStack {
                                     Image(systemName: "hifispeaker").foregroundStyle(.tint)
                                     Text(room.name).font(.headline)
                                     Spacer()
-                                    if local.selectedID == group.coordinator.id { Image(systemName: "checkmark").accessibilityLabel("Selected group") }
+                                    if local.selectedMemberID == room.id { Image(systemName: "checkmark").accessibilityLabel("Selected room") }
                                 }.contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             if let state = local.states[group.coordinator.id] {
@@ -34,7 +34,12 @@ struct RoomsView: View {
             }
             if !local.presets.isEmpty {
                 Section("Saved configurations") {
-                    ForEach(local.presets) { item in Button(item.name) { preset = item } }
+                    ForEach(local.presets) { item in
+                        Button(item.name) {
+                            do { preset = try GroupConfiguration(groups: local.groups, coordinator: item.coordinator, members: item.members) }
+                            catch { local.notice = error.localizedDescription }
+                        }.disabled(!local.online || local.busy)
+                    }
                 }
             }
             Section("Local network") {
@@ -52,19 +57,13 @@ struct RoomsView: View {
             }
         }
         .sheet(item: $editGroup) { GroupEditor(group: $0) }
-        .alert(item: $preset) { item in
-            Alert(title: Text("Apply \(item.name)?"), message: Text("Playback will follow the saved group's coordinator."),
-                  primaryButton: .default(Text("Apply")) {
-                Task {
-                    await local.run {
-                        guard let group = local.groups.first(where: { $0.coordinator.id == item.coordinator }) else {
-                            throw ProbeError("The saved coordinator is unavailable as a group leader.")
-                        }
-                        try await local.configureGroup(group, members: item.members)
-                    }
-                    await local.discover(force: true)
-                }
-            }, secondaryButton: .cancel())
+        .alert(item: $preset) { plan in
+            let rooms = plan.memberNames.joined(separator: ", ")
+            let affected = plan.affected.flatMap(\.roomNames).sorted().joined(separator: ", ")
+            return Alert(title: Text("Apply saved group?"),
+                         message: Text("Group \(rooms) with \(plan.leader.name) as coordinator. Affected rooms: \(affected)."),
+                         primaryButton: .default(Text("Apply")) { Task { await local.applyPreset(plan) } },
+                         secondaryButton: .cancel())
         }
     }
 }
@@ -85,7 +84,7 @@ private struct GroupEditor: View {
         NavigationStack {
             Form {
                 Section("Play with \(group.name)") {
-                    ForEach(local.groups.flatMap(\.members).filter { !$0.invisible }) { member in
+                    ForEach(local.household(of: group).flatMap(\.members).filter { !$0.invisible }) { member in
                         Toggle(member.name, isOn: Binding(get: { selected.contains(member.id) }, set: { on in
                             if on { selected.insert(member.id) } else { selected.remove(member.id) }
                         })).disabled(member.id == group.coordinator.id)

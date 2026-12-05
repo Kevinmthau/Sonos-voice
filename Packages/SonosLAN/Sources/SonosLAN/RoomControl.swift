@@ -71,3 +71,72 @@ extension Speaker {
         _ = try await av("Play", [("Speed", "1")])
     }
 }
+
+/// The visible rooms whose playback or group membership can change when applying a configuration.
+public struct GroupConfiguration: Identifiable, Sendable {
+    public let leader: RoomMember
+    public let members: Set<String>
+    public let affected: [RoomGroup]
+    public var id: String { leader.id }
+    public var memberNames: [String] {
+        affected.flatMap(\.members).filter { members.contains($0.id) && !$0.invisible }.map(\.name).sorted()
+    }
+
+    public init(groups: [RoomGroup], coordinator: String, members: Set<String>) throws {
+        let visible = groups.flatMap(\.members).filter { !$0.invisible }
+        guard let leader = visible.first(where: { $0.id == coordinator }), members.contains(coordinator),
+              members.isSubset(of: Set(visible.map(\.id))) else {
+            throw ProbeError("Some rooms in this configuration are unavailable. Refresh Rooms and try again.")
+        }
+        self.leader = leader
+        self.members = members
+        affected = groups.filter { $0.members.contains { members.contains($0.id) } }
+    }
+}
+
+extension Speaker {
+    public func apply(_ plan: GroupConfiguration) async throws {
+        guard id == plan.leader.id else { throw ProbeError("The saved coordinator changed address.") }
+        let household = try await groups()
+        let live = try GroupConfiguration(groups: household, coordinator: id, members: plan.members)
+        guard plan.affected.count == live.affected.count,
+              plan.affected.allSatisfy({ before in live.affected.contains { $0.hasSamePlayers(as: before) } }) else {
+            throw ProbeError("Room groups changed since the preview. Check the configuration again.")
+        }
+        let approved = Set(plan.affected.flatMap(\.members).map(\.id))
+        func checkedGroup(of member: String) async throws -> RoomGroup {
+            guard let current = try await groups().first(where: { $0.members.contains { $0.id == member } }),
+                  Set(current.members.map(\.id)).isSubset(of: approved) else {
+                throw ProbeError("Rooms changed while applying the configuration. Refresh Rooms and check the affected speakers.")
+            }
+            return current
+        }
+        if !household.contains(where: { $0.coordinator.id == id }) { try await leaveGroup() }
+
+        // Separate a joining leader from its followers before moving it to the requested group.
+        let target = try await checkedGroup(of: id)
+        guard target.coordinator.id == id else { throw ProbeError("The selected room did not become a coordinator.") }
+        for room in target.members where !room.invisible && !plan.members.contains(room.id) {
+            guard try await checkedGroup(of: room.id).coordinator.id == id else { continue }
+            try await verifiedMember(room).leaveGroup()
+        }
+        for room in live.affected.flatMap(\.members) where !room.invisible && plan.members.contains(room.id) && room.id != id {
+            let current = try await checkedGroup(of: room.id)
+            if current.coordinator.id == id { continue }
+            let speaker = try await verifiedMember(room)
+            if current.coordinator.id == room.id && current.roomNames.count > 1 { try await speaker.leaveGroup() }
+            guard try await checkedGroup(of: id).coordinator.id == id else { throw ProbeError("The destination changed while grouping.") }
+            try await speaker.join(coordinator: plan.leader)
+        }
+        let final = try await groups().first { $0.coordinator.id == id }
+        guard Set(final?.members.filter { !$0.invisible }.map(\.id) ?? []) == plan.members else {
+            throw ProbeError("The final group differs from the requested rooms. Refresh Rooms to see the current group.")
+        }
+    }
+
+    private func verifiedMember(_ room: RoomMember) async throws -> Speaker {
+        let speaker = try await Speaker.connect(room.location, session: session)
+        guard speaker.id == room.id else { throw ProbeError("A room address changed.") }
+        return speaker
+    }
+}

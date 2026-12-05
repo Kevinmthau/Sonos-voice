@@ -4,7 +4,11 @@ import Foundation
 /// Simulates the advertised SOAP boundary so tests also check action names, arguments and response parsing.
 final class SpeakerFixture {
     let host = UUID().uuidString.lowercased() + ".local"
-    let playerID = "RINCON_FIXTURE01400"
+    let playerID: String
+    let name: String
+    var household: FixtureHousehold?
+    var providesFavorite = true
+    var expectedAppleID: String?
     var titles = ["A", "B", "A", "D"]
     var revision = 17
     var mode = "SHUFFLE"
@@ -16,6 +20,9 @@ final class SpeakerFixture {
     var source: String
     var serviceID = "412"
     var omitApple = false
+    var supportsMoveReceipts = false
+    var editAfterReceiptedMove = false
+    var entriesRead = 0
     var responseLimit = 2
     var changeRevisionOnPage = false
     var reportedCount: Int?
@@ -29,20 +36,29 @@ final class SpeakerFixture {
     var resourceSID: [String: String] = [:]
     let lock = NSLock()
 
-    init() { source = "x-rincon-queue:RINCON_FIXTURE01400#0" }
+    init(playerID: String = "RINCON_FIXTURE01400", name: String = "Study") {
+        self.playerID = playerID
+        self.name = name
+        source = "x-rincon-queue:\(playerID)#0"
+        StubProtocol.register(self)
+    }
 
     var location: URL { URL(string: "http://\(host):1400/xml/device_description.xml")! }
     var topology: String {
+        if let household { return household.topology }
         let extra = memberID.map { "<ZoneGroupMember UUID=\"\($0)\" ZoneName=\"Office\" Location=\"\(location)\"/>" } ?? ""
-        return "<ZoneGroups><ZoneGroup ID=\"group\" Coordinator=\"\(playerID)\"><ZoneGroupMember UUID=\"\(playerID)\" ZoneName=\"Study\" Location=\"\(location)\"/>\(extra)</ZoneGroup></ZoneGroups>"
+        return "<ZoneGroups><ZoneGroup ID=\"group\" Coordinator=\"\(playerID)\"><ZoneGroupMember UUID=\"\(playerID)\" ZoneName=\"\(name)\" Location=\"\(location)\"/>\(extra)</ZoneGroup></ZoneGroups>"
     }
     var group: RoomGroup { try! Speaker.parseGroups(topology)[0] }
 
-    func connect() async throws -> Speaker {
-        StubProtocol.register(self)
+    func session() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubProtocol.self]
-        return try await Speaker.connect(location, session: URLSession(configuration: config))
+        return URLSession(configuration: config)
+    }
+
+    func connect() async throws -> Speaker {
+        try await Speaker.connect(location, session: session())
     }
 
     func uri(_ title: String) -> String {
@@ -59,7 +75,8 @@ final class SpeakerFixture {
         }
         if request.url!.pathExtension == "xml" {
             let actions = ["ReorderTracksInQueue", "Seek", "Play", "Pause", "Stop", "SetPlayMode", "AddURI", "Browse", "RemoveTrackRangeFromQueue", "SetAVTransportURI"]
-            return (200, "<scpd><actionList>" + actions.map { "<action><name>\($0)</name></action>" }.joined() + "</actionList></scpd>")
+            let advertised = actions + (supportsMoveReceipts ? ["ReorderTracks"] : [])
+            return (200, "<scpd><actionList>" + advertised.map { "<action><name>\($0)</name></action>" }.joined() + "</actionList></scpd>")
         }
         let header = request.value(forHTTPHeaderField: "SOAPACTION") ?? ""
         let action = String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")
@@ -92,11 +109,22 @@ final class SpeakerFixture {
             output = [("UpdateID", String(revision)), ("TotalMatches", String(titles.count))]
         case "Browse" where try input.value("ObjectID") == "FV:2":
             let item = "<item id=\"FV:2/7\"><title>Saved playlist</title><res>\(Element.escaped(favoriteURI))</res><resMD>\(Element.escaped(favoriteMetadata))</resMD></item>"
-            output = [("Result", "<DIDL-Lite>\(item)</DIDL-Lite>"), ("UpdateID", "13"), ("TotalMatches", "1"), ("NumberReturned", "1")]
+            output = [("Result", "<DIDL-Lite>\(providesFavorite ? item : "")</DIDL-Lite>"), ("UpdateID", "13"),
+                      ("TotalMatches", providesFavorite ? "1" : "0"), ("NumberReturned", providesFavorite ? "1" : "0")]
         case "AddURI":
-            guard try input.number("QueueID") == 0, try input.number("UpdateID") == revision,
-                  try input.value("EnqueuedURI") == favoriteURI, try input.value("EnqueuedURIMetaData") == favoriteMetadata else {
-                throw ProbeError("Incorrect reference, metadata or revision")
+            let uri = try input.value("EnqueuedURI")
+            let metadata = try input.value("EnqueuedURIMetaData")
+            guard try input.number("QueueID") == 0, try input.number("UpdateID") == revision else { throw ProbeError("Stale append") }
+            if let expectedAppleID {
+                let type = expectedAppleID.hasPrefix("p.") ? "libraryplaylist" : "playlist"
+                let object = "1006206c\(type)%3a\(expectedAppleID)"
+                let didl = try Element.parse(metadata)
+                let account = providesFavorite ? "opaque-account-reference" : "SA_RINCON105479_X_#Svc105479-0-Token"
+                let query = providesFavorite ? "?sid=412&flags=7&sn=household" : ""
+                guard uri == "x-rincon-cpcontainer:" + object + query, didl.descendants("item").first?.attributes["id"] == object,
+                      didl.descendants("desc").first?.text == account else { throw ProbeError("Incorrect native playlist reference") }
+            } else if !providesFavorite || uri != favoriteURI || metadata != favoriteMetadata {
+                throw ProbeError("Incorrect favorite reference")
             }
             let first = titles.count + 1
             titles.append(contentsOf: ["E", "F", "G"])
@@ -120,18 +148,27 @@ final class SpeakerFixture {
             let items = titles.dropFirst(start).prefix(count).enumerated().map { offset, title in
                 "<item id=\"Q:0/\(start + offset + 1)\" parentID=\"Q:0\"><res protocolInfo=\"x-sonos:*:*:*\">\(Element.escaped(uri(title)))</res><dc:title>\(title)</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><r:opaque extra=\"x\">a&amp;b</r:opaque></item>"
             }
+            entriesRead += items.count
             let xml = "<DIDL-Lite xmlns:dc=\"urn:dc\" xmlns:r=\"urn:sonos\" xmlns:upnp=\"urn:upnp\">\(items.joined())</DIDL-Lite>"
             let version = revision + (changeRevisionOnPage && start > 0 ? 1 : 0)
             output = [("NumberReturned", String(reportedCount ?? items.count)), ("TotalMatches", String(titles.count)), ("UpdateID", String(version)), ("Result", xml)]
-        case "ReorderTracksInQueue":
+        case "ReorderTracksInQueue", "ReorderTracks":
             guard try input.number("UpdateID") == revision, revision > 0,
-                  try input.number("NumberOfTracks") == 1 else { throw ProbeError("Stale move") }
+                  try input.number("NumberOfTracks") > 0 else { throw ProbeError("Stale move") }
             let from = try input.number("StartingIndex") - 1
             let to = try input.number("InsertBefore") - 1
             guard titles.indices.contains(from), (0..<from).contains(to) else { throw ProbeError("Invalid move") }
+            let count = try input.number("NumberOfTracks")
+            guard from + count <= titles.count else { throw ProbeError("Invalid move range") }
+            let block = Array(titles[from..<(from + count)])
             mutations.append(action)
-            titles.insert(titles.remove(at: from), at: to)
+            titles.removeSubrange(from..<(from + count))
+            titles.insert(contentsOf: block, at: to)
             revision += 1
+            if action == "ReorderTracks" {
+                output = [("NewUpdateID", String(revision))]
+                if editAfterReceiptedMove { titles.swapAt(titles.count - 1, titles.count - 2); revision += 1 }
+            }
             if loseResponseAfterMove { loseResponseAfterMove = false; throw URLError(.networkConnectionLost) }
         case "GetVolume": output = [("CurrentVolume", String(roomVolume))]
         case "GetGroupVolume": output = [("CurrentVolume", String(groupVolume))]
@@ -142,8 +179,13 @@ final class SpeakerFixture {
         case "SetGroupVolume":
             groupVolume = try input.number("DesiredVolume")
             mutations.append(action)
+        case "BecomeCoordinatorOfStandaloneGroup":
+            try household?.move(playerID, to: nil)
+            mutations.append(action)
         case "SetAVTransportURI":
             source = try input.value("CurrentURI")
+            if source.hasPrefix("x-sonos-htastream:") { state = "PLAYING" }
+            if source.hasPrefix("x-rincon:") { try household?.move(playerID, to: String(source.dropFirst("x-rincon:".count))) }
             mutations.append(action)
         case "SetPlayMode": mode = try input.value("NewPlayMode"); mutations.append(action)
         case "Seek":
@@ -185,4 +227,39 @@ private final class StubProtocol: URLProtocol {
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
     override func stopLoading() {}
+}
+
+/// A shared topology response for multiple independently addressable mock speakers.
+final class FixtureHousehold {
+    private var groups: [[RoomMember]]
+    private let lock = NSLock()
+
+    init(_ fixtures: [[SpeakerFixture]]) {
+        groups = fixtures.map { group in group.map { RoomMember(id: $0.playerID, name: $0.name, location: $0.location, invisible: false) } }
+        for fixture in fixtures.flatMap({ $0 }) { fixture.household = self }
+    }
+
+    var topology: String {
+        lock.lock()
+        defer { lock.unlock() }
+        let xml = groups.map { group in
+            let leader = group[0].id
+            let members = group.map { "<ZoneGroupMember UUID=\"\($0.id)\" ZoneName=\"\($0.name)\" Location=\"\($0.location)\"/>" }.joined()
+            return "<ZoneGroup ID=\"group-\(leader)\" Coordinator=\"\(leader)\">\(members)</ZoneGroup>"
+        }.joined()
+        return "<ZoneGroups>\(xml)</ZoneGroups>"
+    }
+
+    func move(_ id: String, to coordinator: String?) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let source = groups.firstIndex(where: { $0.contains { $0.id == id } }),
+              let index = groups[source].firstIndex(where: { $0.id == id }) else { throw ProbeError("Unknown fixture player") }
+        let member = groups[source].remove(at: index)
+        groups.removeAll(where: \.isEmpty)
+        if let coordinator {
+            guard let target = groups.firstIndex(where: { $0.first?.id == coordinator }) else { throw ProbeError("Unknown fixture coordinator") }
+            groups[target].append(member)
+        } else { groups.append([member]) }
+    }
 }

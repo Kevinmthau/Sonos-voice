@@ -3,6 +3,40 @@ import MusicKit
 import Observation
 import SonosLAN
 
+/// A playlist the chosen Sonos speaker can expand with its linked Apple Music account.
+enum LocalPlaylist {
+    case favorite(DirectoryItem)
+    case library(ApplePlaylistID, title: String, musicID: String)
+
+    var title: String {
+        switch self {
+        case .favorite(let item): return item.title
+        case .library(_, let title, _): return title
+        }
+    }
+
+    var sortKey: String {
+        switch self {
+        case .favorite(let item): return item.applePlaylistID ?? item.identity
+        case .library(_, _, let musicID): return musicID
+        }
+    }
+
+    static func library(title: String, musicID: String, identifiers: Set<String>) -> Self? {
+        // Shared playlist IDs also resolve when the phone and Sonos use different library accounts.
+        let references = identifiers.sorted().compactMap(ApplePlaylistID.init)
+        guard let id = references.first(where: { !$0.value.hasPrefix("p.") }) ?? references.first else { return nil }
+        return .library(id, title: title, musicID: musicID)
+    }
+
+    func play(on player: Speaker, order: NativePlaylistOrder, file: URL) async throws {
+        switch self {
+        case .favorite(let item): try await player.playFavorite(item, order: order, file: file)
+        case .library(let id, let title, _): try await player.playApplePlaylist(id, title: title, order: order, file: file)
+        }
+    }
+}
+
 @MainActor @Observable
 final class AppleMusicLibrary {
     var authorization = MusicAuthorization.currentStatus
@@ -32,9 +66,8 @@ final class AppleMusicLibrary {
             let recentRequest = recent
             async let lists = Self.libraryPages(playlistRequest)
             async let songs = recentRequest.response()
-            let (all, added) = try await (lists, songs)
-            playlists = all
-            recentlyAdded = Array(added.items)
+            playlists = try await lists
+            if let added = try? await songs { recentlyAdded = Array(added.items) }
             loaded = true
             error = nil
         } catch {
@@ -61,6 +94,7 @@ final class AppleMusicLibrary {
 
     static func entries(_ playlist: Playlist, library: Bool) async throws -> [Playlist.Entry] {
         let loaded = try await playlist.with([.entries], preferredSource: library ? .library : .catalog)
+        guard loaded.entries != nil else { throw ProbeError("The track list is unavailable. You can still play the playlist on Sonos.") }
         var page = loaded.entries
         var all: [Playlist.Entry] = []
         while let current = page {
@@ -75,13 +109,19 @@ final class AppleMusicLibrary {
         }.map(\.element)
     }
 
-    static func dateOrder(_ mode: PlaylistOrder, for item: DirectoryItem) async throws -> NativePlaylistOrder {
-        guard MusicAuthorization.currentStatus == .authorized, let id = item.applePlaylistID else {
+    static func voicePlaylists() async throws -> [LocalPlaylist] {
+        guard MusicAuthorization.currentStatus == .authorized else { return [] }
+        let lists = try await libraryPages(MusicLibraryRequest<Playlist>())
+        return lists.compactMap { .library(title: $0.name, musicID: $0.id.rawValue, identifiers: identifiers($0)) }
+    }
+
+    static func dateOrder(_ mode: PlaylistOrder, for item: LocalPlaylist) async throws -> NativePlaylistOrder {
+        guard MusicAuthorization.currentStatus == .authorized else {
             throw ProbeError("Connect Apple Music in Music to use added dates.")
         }
         let playlists = try await libraryPages(MusicLibraryRequest<Playlist>())
-        let matched = playlists.filter { identifiers($0).contains(id) }
-        guard matched.count == 1, let playlist = matched.first else { throw ProbeError("No unique personal playlist matches this Sonos favorite.") }
+        let matched = playlists.filter { identifiers($0).contains(item.sortKey) }
+        guard matched.count == 1, let playlist = matched.first else { throw ProbeError("No unique personal playlist matches this selection.") }
         let entries = try await entries(playlist, library: true)
         return .matchedEntries(identifiers: entries.map(identifiers), positions: try mode.indices(dates: entries.map(\.libraryAddedDate)))
     }

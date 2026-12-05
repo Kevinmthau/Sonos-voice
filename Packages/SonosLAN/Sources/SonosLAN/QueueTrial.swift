@@ -18,16 +18,29 @@ extension Speaker {
     }
 
     public func playFavorite(_ favorite: DirectoryItem, order: NativePlaylistOrder, file: URL) async throws {
+        try await playPlaylist(order: order, file: file) { _ in
+            guard let current = try await applePlaylistFavorites().first(where: { $0.id == favorite.id && $0.identity == favorite.identity }),
+                  let metadata = current.resourceMetadata, let sid = current.serviceID else {
+                throw ProbeError("The Apple Music favorite changed. Refresh Music and try again.")
+            }
+            return PlaylistResource(uri: current.uri, metadata: metadata, serviceID: sid)
+        }
+    }
+
+    public func playApplePlaylist(_ id: ApplePlaylistID, title: String = "", order: NativePlaylistOrder, file: URL) async throws {
+        try await playPlaylist(order: order, file: file) { try await resource(for: id, title: title, appleIDs: $0.appleIDs) }
+    }
+
+    private func playPlaylist(order: NativePlaylistOrder, file: URL,
+                              resource: (QueueSnapshot) async throws -> PlaylistResource) async throws {
         try await TrialFile.exclusively(at: file) {
             let snapshot = try TrialFile.load(file)
             if let reason = snapshot.playlistTrialUnavailable { throw ProbeError(reason) }
-            guard let current = try await applePlaylistFavorites().first(where: {
-                $0.id == favorite.id && $0.identity == favorite.identity
-            }) else { throw ProbeError("The Apple Music favorite changed. Inspect it again.") }
+            let reference = try await resource(snapshot)
             try await requireActions(["AddURI", "Browse"], for: "Queue")
             try await requireActions(["RemoveTrackRangeFromQueue"], for: "AVTransport")
             let trial = try await QueueTrial.start(player: self, snapshot: snapshot, file: file)
-            try await trial.appendAndPlay(current, order: order)
+            try await trial.appendAndPlay(reference, order: order)
         }
     }
 
@@ -66,14 +79,14 @@ extension Speaker {
     }
 }
 
-private struct AppendReceipt: Codable {
+struct AppendReceipt: Codable {
     let first: Int
     let count: Int
     let total: Int
     let revision: Int
 }
 
-private struct Recovery: Codable {
+struct Recovery: Codable {
     let captured: Date
     let coordinator: String
     let originalTransport: TransportState
@@ -81,6 +94,7 @@ private struct Recovery: Codable {
     var revision: Int
     // Written before dispatch. A lost SOAP response can mean the move actually happened.
     var pendingOrder: [String]?
+    var pendingRevision: Int?
     var awaitingAppend: Bool?
     var receipt: AppendReceipt?
     // Record a source switch before sending it, so an interrupted idle-room trial can restore either outcome.
@@ -107,7 +121,7 @@ private final class QueueTrial {
             throw ProbeError("This snapshot already has a trial. Use Restore or save a fresh inspection.")
         }
         try await player.requireActions(["ReorderTracksInQueue", "Seek", "Play", "Stop", "Pause", "SetPlayMode"], for: "AVTransport")
-        if snapshot.idleEmptyQueue && !snapshot.hasSelectedQueue {
+        if !snapshot.hasSelectedQueue {
             try await player.requireActions(["SetAVTransportURI"], for: "AVTransport")
         }
         let fresh = try await player.snapshot(snapshot.group)
@@ -115,7 +129,7 @@ private final class QueueTrial {
         guard fresh.listing.updateID == snapshot.listing.updateID, fresh.listing.identities == snapshot.listing.identities,
               fresh.transport.source == snapshot.transport.source, fresh.transport.state == snapshot.transport.state,
               fresh.transport.playMode == snapshot.transport.playMode, fresh.transport.track == snapshot.transport.track,
-              fresh.transport.state == "PLAYING" || fresh.transport.elapsed == snapshot.transport.elapsed else {
+              !snapshot.hasSelectedQueue || fresh.transport.state == "PLAYING" || fresh.transport.elapsed == snapshot.transport.elapsed else {
             throw ProbeError("The queue or playback state changed since inspection. Save a fresh inspection.")
         }
         let record = Recovery(captured: snapshot.captured, coordinator: player.id, originalTransport: fresh.transport,
@@ -143,7 +157,7 @@ private final class QueueTrial {
         _ = try await player.currentGroup(snapshot.group)
         let source = try await player.av("GetMediaInfo").value("CurrentURI")
         let temporaryQueue = "x-rincon-queue:\(player.id)#0"
-        guard source == snapshot.transport.source || (snapshot.idleEmptyQueue && recovery.temporarySourceIntent == true && source == temporaryQueue) else {
+        guard source == snapshot.transport.source || (recovery.temporarySourceIntent == true && source == temporaryQueue) else {
             throw ProbeError("The group switched playback source. Inspect the room before continuing.")
         }
     }
@@ -172,15 +186,17 @@ private final class QueueTrial {
         if live.identities == recovery.order, live.updateID == recovery.revision {
             if recovery.pendingOrder != nil {
                 recovery.pendingOrder = nil
+                recovery.pendingRevision = nil
                 try save()
             }
             return
         }
         if let pending = recovery.pendingOrder, live.identities == pending,
-           live.updateID != 0, live.updateID != recovery.revision {
+           live.updateID != 0, live.updateID != recovery.revision, recovery.pendingRevision.map({ $0 == live.updateID }) ?? true {
             recovery.order = pending
             recovery.revision = live.updateID
             recovery.pendingOrder = nil
+            recovery.pendingRevision = nil
             try save()
             return
         }
@@ -196,19 +212,8 @@ private final class QueueTrial {
     /// A later, verified restore can return the same queue at a new revision. Each link must
     /// account for the exact starting revision, group and order. An external edit leaves a gap.
     private func restoredTrialsConnect(to liveRevision: Int) throws -> Bool {
-        let files = try FileManager.default.contentsOfDirectory(at: journal.deletingLastPathComponent(),
-                                                                includingPropertiesForKeys: nil)
-        var transitions: [(captured: Date, from: Int, to: Int)] = []
-        for file in files where file != journal && file.pathExtension == "recovery" {
-            guard let data = try? Data(contentsOf: file),
-                  let child = try? JSONDecoder().decode(Recovery.self, from: data),
-                  child.restored, child.coordinator == recovery.coordinator, child.captured >= recovery.captured,
-                  child.order == recovery.order,
-                  let before = try? TrialFile.load(file.deletingPathExtension()),
-                  before.captured == child.captured, before.group.hasSamePlayers(as: snapshot.group),
-                  before.listing.identities == recovery.order else { continue }
-            transitions.append((child.captured, before.listing.updateID, child.revision))
-        }
+        let transitions = try TrialFile.restoreLinks(in: journal.deletingLastPathComponent(),
+                                                    for: snapshot.group, order: recovery.order, since: recovery.captured)
         var verified: Set<Int> = [recovery.revision]
         for transition in transitions.sorted(by: { $0.captured < $1.captured }) where verified.contains(transition.from) {
             if transition.to == liveRevision { return true }
@@ -220,39 +225,70 @@ private final class QueueTrial {
     func reorder(to desired: [String]) async throws {
         try await reconcile()
         guard desired.count == recovery.order.count else { throw ProbeError("The queue length changed.") }
+        guard recovery.order != desired else { return }
+        // The Queue service returns the new revision atomically with the move.
+        // Older AVTransport-only players require a full comparison after each move.
+        let supportsReceipts = (try? await player.requireActions(["ReorderTracks", "Browse"], for: "Queue")) != nil
+        if supportsReceipts {
+            let current = try await player.soap("Queue", "Browse", [("QueueID", "0"), ("StartingIndex", "0"), ("RequestedCount", "1")])
+            guard try current.number("UpdateID") == recovery.revision, try current.number("TotalMatches") == desired.count else {
+                throw ProbeError("The speaker's queue services disagree about the current revision.")
+            }
+        }
         for destination in desired.indices where recovery.order[destination] != desired[destination] {
             try Task.checkCancellation()
             guard let source = recovery.order[(destination + 1)...].firstIndex(of: desired[destination]) else {
                 throw ProbeError("A saved track could not be matched.")
             }
+            var count = 1
+            while source + count < desired.count, recovery.order[source + count] == desired[destination + count] {
+                count += 1
+            }
             var expected = recovery.order
-            expected.insert(expected.remove(at: source), at: destination)
+            let block = Array(expected[source..<(source + count)])
+            expected.removeSubrange(source..<(source + count))
+            expected.insert(contentsOf: block, at: destination)
             recovery.pendingOrder = expected
             try save()
             try await checkSource()
-            _ = try await player.av("ReorderTracksInQueue", [
-                ("StartingIndex", String(source + 1)), ("NumberOfTracks", "1"),
-                ("InsertBefore", String(destination + 1)), ("UpdateID", String(recovery.revision))
-            ])
-            try await reconcile()
-            guard recovery.order == expected else { throw ProbeError("The speaker did not apply the move.") }
+            let move = [("StartingIndex", String(source + 1)), ("NumberOfTracks", String(count)),
+                        ("InsertBefore", String(destination + 1)), ("UpdateID", String(recovery.revision))]
+            if supportsReceipts {
+                let receipt = try await player.soap("Queue", "ReorderTracks", [("QueueID", "0")] + move)
+                let revision = try receipt.number("NewUpdateID")
+                guard revision != 0, revision != recovery.revision else { throw ProbeError("The speaker returned an invalid move revision.") }
+                recovery.pendingRevision = revision
+                try save()
+                let head = try await player.directoryPage("Q:0", offset: destination, count: 1)
+                guard head.revision == revision, head.total == desired.count, head.items.first?.identity == expected[destination] else {
+                    throw ProbeError("The moved tracks could not be verified. Inspect the queue before continuing.")
+                }
+                recovery.revision = revision
+                recovery.order = expected
+                recovery.pendingOrder = nil
+                recovery.pendingRevision = nil
+                try save()
+            } else {
+                _ = try await player.av("ReorderTracksInQueue", move)
+                try await reconcile()
+                guard recovery.order == expected else { throw ProbeError("The speaker did not apply the move.") }
+            }
         }
+        if supportsReceipts { try await reconcile() }
     }
 
-    func appendAndPlay(_ favorite: DirectoryItem, order: NativePlaylistOrder) async throws {
-        guard let metadata = favorite.resourceMetadata, !metadata.isEmpty else { throw ProbeError("Missing favorite metadata.") }
+    func appendAndPlay(_ resource: PlaylistResource, order: NativePlaylistOrder) async throws {
         try await reconcile()
         // Check that Queue:0 and ContentDirectory Q:0 refer to the same version on this firmware.
         let queue = try await player.soap("Queue", "Browse", [("QueueID", "0"), ("StartingIndex", "0"), ("RequestedCount", "1")])
         guard try queue.number("UpdateID") == recovery.revision, try queue.number("TotalMatches") == recovery.order.count else {
             throw ProbeError("The speaker's two queue services disagree about the default queue.")
         }
-        if snapshot.idleEmptyQueue { recovery.temporarySourceIntent = true }
         recovery.awaitingAppend = true
         try save()
         let response = try await player.soap("Queue", "AddURI", [
             ("QueueID", "0"), ("UpdateID", String(recovery.revision)),
-            ("EnqueuedURI", favorite.uri), ("EnqueuedURIMetaData", metadata),
+            ("EnqueuedURI", resource.uri), ("EnqueuedURIMetaData", resource.metadata),
             ("DesiredFirstTrackNumberEnqueued", "0"), ("EnqueueAsNext", "0")
         ])
         recovery.receipt = try AppendReceipt(first: response.number("FirstTrackNumberEnqueued"), count: response.number("NumTracksAdded"),
@@ -266,7 +302,7 @@ private final class QueueTrial {
         }
         let ordered: [DirectoryItem]
         do {
-            guard !suffix.isEmpty, suffix.allSatisfy({ $0.kind.hasPrefix("object.item.audioItem.musicTrack") && $0.serviceID == favorite.serviceID }) else {
+            guard !suffix.isEmpty, suffix.allSatisfy({ $0.kind.hasPrefix("object.item.audioItem.musicTrack") && $0.serviceID == resource.serviceID }) else {
                 throw ProbeError("Sonos did not return the expected Apple Music tracks.")
             }
             ordered = try order.apply(to: Array(suffix))
@@ -275,8 +311,8 @@ private final class QueueTrial {
             // Playback has not started. Roll back only our receipted suffix without seeking the original track.
             try await reconcile()
             try await removeVerifiedAppend()
-            if snapshot.idleEmptyQueue { try await restore() }
-            else { recovery.restored = true; try save() }
+            recovery.restored = true
+            try save()
             throw ProbeError("\(reason) The appended tracks were removed.")
         }
         try await reorder(to: snapshot.listing.identities + ordered.map(\.identity))
@@ -288,9 +324,11 @@ private final class QueueTrial {
         let current = try await player.transport()
         let queueSource = "x-rincon-queue:\(player.id)#0"
         if current.source != queueSource {
-            guard snapshot.idleEmptyQueue, recovery.temporarySourceIntent == true, current.source == snapshot.transport.source else {
+            guard !snapshot.hasSelectedQueue, current.source == snapshot.transport.source else {
                 throw ProbeError("The original source changed.")
             }
+            recovery.temporarySourceIntent = true
+            try save()
             _ = try await player.av("SetAVTransportURI", [("CurrentURI", queueSource), ("CurrentURIMetaData", "")])
         }
         if current.playMode != "NORMAL" { _ = try await player.av("SetPlayMode", [("NewPlayMode", "NORMAL")]) }
@@ -320,7 +358,9 @@ private final class QueueTrial {
         let original = recovery.originalTransport
         let current = try await player.transport()
         // Stop/pause before seeking if the original room was quiet.
-        if original.state == "STOPPED" && current.state != "STOPPED" { _ = try await player.av("Stop") }
+        if ["STOPPED", "NO_MEDIA_PRESENT"].contains(original.state), ["PLAYING", "PAUSED_PLAYBACK"].contains(current.state) {
+            _ = try await player.av("Stop")
+        }
         if original.state == "PAUSED_PLAYBACK" && current.state == "PLAYING" { _ = try await player.av("Pause") }
         try await removeVerifiedAppend()
         try await reorder(to: snapshot.listing.identities)
@@ -328,11 +368,23 @@ private final class QueueTrial {
         if afterMoves.playMode != original.playMode {
             _ = try await player.av("SetPlayMode", [("NewPlayMode", original.playMode)])
         }
-        if snapshot.idleEmptyQueue {
+        if !snapshot.hasSelectedQueue || snapshot.unpositionedQueue {
             if afterMoves.source != original.source {
                 _ = try await player.av("SetAVTransportURI", [("CurrentURI", original.source), ("CurrentURIMetaData", original.sourceMetadata)])
             }
-            try await verify { $0.source == original.source && $0.state == "STOPPED" && $0.playMode == original.playMode }
+            let quiet = ["STOPPED", "NO_MEDIA_PRESENT"]
+            let state = try await player.av("GetTransportInfo").value("CurrentTransportState")
+            if original.state == "PLAYING" && state != "PLAYING" {
+                _ = try await player.av("Play", [("Speed", "1")])
+            } else if original.state == "PAUSED_PLAYBACK" && state != "PAUSED_PLAYBACK" {
+                if state != "PLAYING" { _ = try await player.av("Play", [("Speed", "1")]) }
+                _ = try await player.av("Pause")
+            } else if quiet.contains(original.state) && !quiet.contains(state) {
+                _ = try await player.av("Stop")
+            }
+            try await verify { state in
+                state.source == original.source && (state.state == original.state || (quiet.contains(original.state) && quiet.contains(state.state)))
+            }
             try await reconcile()
             recovery.restored = true
             try save()

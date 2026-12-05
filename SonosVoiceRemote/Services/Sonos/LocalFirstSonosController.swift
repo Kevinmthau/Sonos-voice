@@ -65,7 +65,7 @@ final class LocalFirstSonosController: SonosControlling {
     private func command(_ action: TransportCommand, room: SonosRoom?) async throws -> SonosCommandResult {
         let (group, _) = try target(room)
         try await local.withChange {
-            let speaker = try await Discovery.coordinator(for: group)
+            let speaker = try await local.coordinator(for: group)
             guard useLocal else { throw CancellationError() }
             try await speaker.control(action, group: group)
         }
@@ -83,7 +83,7 @@ final class LocalFirstSonosController: SonosControlling {
     private func volumeChange(_ room: SonosRoom?, set: (Int) -> Int) async throws -> SonosCommandResult {
         let (_, member) = try target(room)
         let value = try await local.withChange {
-            let speaker = try await Speaker.connect(member.location)
+            let speaker = try await Speaker.connect(member.location, session: local.session)
             guard speaker.id == member.id else { throw ProbeError("The room address changed.") }
             let value = min(100, max(0, set(try await speaker.volume())))
             guard useLocal else { throw CancellationError() }
@@ -104,7 +104,7 @@ final class LocalFirstSonosController: SonosControlling {
     func groupEverywhere(from room: SonosRoom?) async throws -> SonosCommandResult {
         guard useLocal else { return try await cloud.groupEverywhere(from: cloudRoom(room)) }
         let (group, _) = try target(room)
-        let speaker = try await Discovery.coordinator(for: group)
+        let speaker = try await local.coordinator(for: group)
         let household = try await speaker.groups()
         try await local.withChange {
             guard useLocal else { throw CancellationError() }
@@ -124,10 +124,10 @@ final class LocalFirstSonosController: SonosControlling {
     func pauseEverywhere(from room: SonosRoom?) async throws -> SonosCommandResult {
         guard useLocal else { return try await cloud.pauseEverywhere(from: cloudRoom(room)) }
         let (group, _) = try target(room)
-        let household = try await Discovery.coordinator(for: group).groups()
+        let household = try await local.coordinator(for: group).groups()
         try await local.withChange {
             for current in household {
-                let player = try await Discovery.coordinator(for: current)
+                let player = try await local.coordinator(for: current)
                 let state = try await player.transport()
                 guard useLocal else { throw CancellationError() }
                 if state.state == "PLAYING" { try await player.control(.pause, group: current) }

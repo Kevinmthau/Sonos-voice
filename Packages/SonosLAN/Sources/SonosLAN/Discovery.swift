@@ -14,19 +14,25 @@ public enum Discovery {
         return url
     }
 
-    public static func coordinator(for group: RoomGroup, seed: URL? = nil) async throws -> Speaker {
-        if seed == nil, let speaker = try? await Speaker.connect(group.coordinator.location), speaker.id == group.coordinator.id {
+    public static func coordinator(for group: RoomGroup, seed: URL? = nil, session: URLSession = LocalHTTP.session) async throws -> Speaker {
+        if seed == nil, let speaker = try? await Speaker.connect(group.coordinator.location, session: session), speaker.id == group.coordinator.id {
             return speaker
         }
-        let found = try await groups(seed: seed)
+        let found = try await households(seed: seed, session: session).flatMap { $0 }
         guard let current = found.first(where: { $0.hasSamePlayers(as: group) }) else {
             throw ProbeError("The original group and coordinator are unavailable. Inspect the rooms again.")
         }
-        return try await Speaker.connect(current.coordinator.location)
+        let speaker = try await Speaker.connect(current.coordinator.location, session: session)
+        guard speaker.id == group.coordinator.id else { throw ProbeError("The original coordinator changed address.") }
+        return speaker
     }
 
     /// Each successfully described seed supplies its whole household. A sleeping member can fail independently.
     public static func groups(seed: URL? = nil) async throws -> [RoomGroup] {
+        try await households(seed: seed).flatMap { $0 }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    public static func households(seed: URL? = nil, session: URLSession = LocalHTTP.session) async throws -> [[RoomGroup]] {
         let locations: [URL]
         if let seed { locations = [seed] } else {
             #if os(iOS)
@@ -39,20 +45,21 @@ public enum Discovery {
             throw ProbeError("No Sonos speakers replied. Check Wi-Fi and Local Network access, or enter a speaker address.")
         }
         // Process each household once where possible. Keep trying other responders when a seed is offline.
-        var groups: [RoomGroup] = []
+        var households: [[RoomGroup]] = []
         var members = Set<String>()
         var lastError: Error?
         for location in locations {
             if members.contains(location.absoluteString) { continue }
             do {
-                let speaker = try await Speaker.connect(location)
+                let speaker = try await Speaker.connect(location, session: session)
                 let found = try await speaker.groups()
-                groups += found.filter { candidate in !groups.contains { $0.coordinator.id == candidate.coordinator.id } }
+                guard !found.isEmpty, !households.contains(where: { $0.contains { $0.members.contains { $0.id == speaker.id } } }) else { continue }
+                households.append(found)
                 for group in found { members.formUnion(group.members.map { $0.location.absoluteString }) }
             } catch { lastError = error }
         }
-        if groups.isEmpty { throw lastError ?? ProbeError("Sonos returned no groups.") }
-        return groups.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if households.isEmpty { throw lastError ?? ProbeError("Sonos returned no groups.") }
+        return households
     }
 
     #if os(macOS)

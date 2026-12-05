@@ -15,14 +15,18 @@ struct SonosVoiceRemoteApp: App {
 
     var body: some Scene {
         WindowGroup {
-            LocalPlaybackView(voice: viewModel)
-                .environment(local)
-                .environment(music)
-                .onOpenURL { url in
-                    Task {
-                        await viewModel.handleIncomingURL(url)
+            if ProcessInfo.processInfo.environment["SONOS_UNIT_TEST_HOST"] == "1" {
+                Color.clear
+            } else {
+                LocalPlaybackView(voice: viewModel)
+                    .environment(local)
+                    .environment(music)
+                    .onOpenURL { url in
+                        Task {
+                            await viewModel.handleIncomingURL(url)
+                        }
                     }
-                }
+            }
         }
     }
 }

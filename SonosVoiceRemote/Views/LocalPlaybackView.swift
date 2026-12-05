@@ -10,7 +10,6 @@ struct LocalPlaybackView: View {
     @State private var tab = RemoteTab.music
 
     var body: some View {
-        @Bindable var session = local
         TabView(selection: $tab) {
             NavigationStack { MusicLibraryView() }
                 .safeAreaInset(edge: .bottom, spacing: 0) { miniPlayer }
@@ -29,13 +28,22 @@ struct LocalPlaybackView: View {
             if scenePhase == .active && local.online { await local.monitor() }
         }
         .onChange(of: local.online ? local.groups : []) { _, _ in Task { await voice.refreshRooms() } }
-        .alert(item: $session.confirmation) { request in
-            Alert(title: Text("\(request.button) in \(request.group.name)?"), message: Text(request.message),
-                  primaryButton: .default(Text(request.button)) { Task { await local.execute(request) } }, secondaryButton: .cancel())
+        .alert(item: Binding(get: {
+            if let request = local.confirmation { return PlaybackAlert.confirm(request) }
+            return local.notice.map(PlaybackAlert.notice)
+        }, set: { value in
+            guard value == nil else { return }
+            if local.confirmation != nil { local.confirmation = nil } else { local.notice = nil }
+        })) { alert in
+            switch alert {
+            case .confirm(let request):
+                return Alert(title: Text("\(request.button) in \(request.group.roomNames.joined(separator: ", "))?"),
+                             message: Text(request.message),
+                             primaryButton: .default(Text(request.button)) { Task { await local.execute(request) } },
+                             secondaryButton: .cancel())
+            case .notice(let message): return Alert(title: Text("Sonos"), message: Text(message), dismissButton: .default(Text("OK")))
+            }
         }
-        .alert("Sonos", isPresented: Binding(get: { local.notice != nil && local.confirmation == nil }, set: { if !$0 { local.notice = nil } })) {
-            Button("OK") { local.notice = nil }
-        } message: { Text(local.notice ?? "") }
     }
 
     @ViewBuilder private var miniPlayer: some View {
@@ -46,7 +54,7 @@ struct LocalPlaybackView: View {
                         ArtworkTile(url: local.artwork, icon: "hifispeaker").frame(width: 38, height: 38)
                         VStack(alignment: .leading) {
                             Text(local.title ?? "Now Playing").font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Text(group.name).font(.caption).foregroundStyle(.secondary)
+                            Text(local.selectedMember?.name ?? group.name).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
                     }.contentShape(Rectangle())
@@ -60,21 +68,37 @@ struct LocalPlaybackView: View {
     }
 }
 
+private enum PlaybackAlert: Identifiable {
+    case confirm(TrialRequest)
+    case notice(String)
+    var id: String {
+        switch self {
+        case .confirm(let request): return request.id
+        case .notice(let text): return text
+        }
+    }
+}
+
 struct RoomMenu: View {
     @Environment(LocalSystem.self) private var local
+    var showsPlayIn = false
     var body: some View {
         Menu {
             ForEach(local.groups) { group in
-                Button { Task { await local.select(group) } } label: {
-                    if group.coordinator.id == local.selectedID { Label(group.name, systemImage: "checkmark") } else { Text(group.name) }
+                ForEach(group.members.filter { !$0.invisible }) { room in
+                    Button { local.selectRoom(room.id) } label: {
+                        if room.id == local.selectedMemberID { Label(room.name, systemImage: "checkmark") } else { Text(room.name) }
+                    }
                 }
             }
             Button("Find rooms") { Task { await local.discover(force: true) } }
         } label: {
             HStack(spacing: 5) {
+                if showsPlayIn { Text("Play in").foregroundStyle(.primary); Spacer() }
                 Image(systemName: "hifispeaker.2")
-                Text(local.selected?.name ?? "Rooms").lineLimit(1)
-            }
+                Text(local.selectedMember?.name ?? "Choose room").lineLimit(1)
+                if showsPlayIn { Image(systemName: "chevron.up.chevron.down").imageScale(.small) }
+            }.contentShape(Rectangle())
         }
         .disabled(local.busy)
     }

@@ -133,3 +133,69 @@ extension QueueSnapshot {
         }
     }
 }
+
+/// A MusicKit library identifier or a catalog identifier carried by an Apple Music playlist link.
+public struct ApplePlaylistID: Equatable, Sendable {
+    public let value: String
+
+    public init?(_ raw: String) {
+        let prefixes = ["pl.", "pl-", "p."]
+        guard let prefix = prefixes.first(where: raw.hasPrefix), raw.count > prefix.count,
+              raw.utf8.allSatisfy({ byte in
+                  (65...90).contains(byte) || (97...122).contains(byte) || (48...57).contains(byte) || [45, 46, 95].contains(byte)
+              }) else { return nil }
+        value = raw
+    }
+
+    var objectID: String {
+        "1006206c" + (value.hasPrefix("p.") ? "libraryplaylist" : "playlist") + "%3a" + value
+    }
+}
+
+struct PlaylistResource {
+    let uri: String
+    let metadata: String
+    let serviceID: String
+}
+
+extension Speaker {
+    func resource(for playlist: ApplePlaylistID, title: String, appleIDs: Set<String>) async throws -> PlaylistResource {
+        guard appleIDs.count == 1, let sid = appleIDs.first, let service = UInt16(sid) else {
+            throw ProbeError("Apple Music is unavailable in this Sonos household. Check the linked service in Sonos.")
+        }
+        // Reuse the speaker's account descriptor when it advertises a unique linked account.
+        let favorites = try await applePlaylistFavorites()
+        let exact = favorites.filter { $0.applePlaylistID == playlist.value }
+        if exact.count == 1, let match = exact.first, let metadata = match.resourceMetadata {
+            return PlaylistResource(uri: match.uri, metadata: metadata, serviceID: sid)
+        }
+        struct Account: Hashable {
+            let descriptor: String
+            let serial: String?
+        }
+        let contexts = Set(favorites.compactMap { item -> Account? in
+            guard item.serviceID == sid, let metadata = item.resourceMetadata,
+                  let desc = try? Element.parse(metadata).descendants("desc").first?.text, !desc.isEmpty else { return nil }
+            let serial = URLComponents(string: item.uri)?.queryItems?.first { $0.name == "sn" }?.value
+            return Account(descriptor: desc, serial: serial)
+        })
+        guard contexts.count <= 1 else {
+            throw ProbeError("Several Apple Music accounts are linked. Save this playlist to Sonos Favorites with the account you want.")
+        }
+        let serviceType = Int(service) * 256 + 7
+        let descriptor = contexts.first?.descriptor ?? "SA_RINCON\(serviceType)_X_#Svc\(serviceType)-0-Token"
+        let metadata = """
+        <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="\(playlist.objectID)" parentID="-1" restricted="true"><dc:title>\(Element.escaped(title))</dc:title><upnp:class>object.container.playlistContainer</upnp:class><desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">\(Element.escaped(descriptor))</desc></item></DIDL-Lite>
+        """
+        var uri = URLComponents()
+        uri.scheme = "x-rincon-cpcontainer"
+        uri.percentEncodedPath = playlist.objectID
+        if let serial = contexts.first?.serial {
+            // Preserve the account selector and playlist flags advertised by this household.
+            let flags = favorites.compactMap { URLComponents(string: $0.uri)?.queryItems?.first { $0.name == "flags" } }.first
+            uri.queryItems = [URLQueryItem(name: "sid", value: sid), flags, URLQueryItem(name: "sn", value: serial)].compactMap { $0 }
+        }
+        guard let reference = uri.string else { throw ProbeError("The speaker playlist reference is invalid.") }
+        return PlaylistResource(uri: reference, metadata: metadata, serviceID: sid)
+    }
+}

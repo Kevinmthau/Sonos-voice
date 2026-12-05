@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-public struct DirectoryItem: Codable, Equatable, Sendable {
+public struct DirectoryItem: Codable, Hashable, Sendable {
     public let id: String
     public let title: String
     public let artist: String
@@ -94,11 +94,16 @@ public struct QueueSnapshot: Codable, Sendable {
         return nil
     }
 
-    var idleEmptyQueue: Bool {
-        listing.items.isEmpty && transport.state == "STOPPED" && (hasSelectedQueue || transport.source.isEmpty)
+    var unpositionedQueue: Bool {
+        ["STOPPED", "NO_MEDIA_PRESENT"].contains(transport.state) && (listing.items.isEmpty || transport.track == 0)
     }
 
-    public var playlistTrialUnavailable: String? { idleEmptyQueue ? nil : queueEditUnavailable }
+    public var playlistTrialUnavailable: String? {
+        guard listing.items.isEmpty || listing.updateID != 0 else { return "The speaker supplied no usable queue revision." }
+        if unpositionedQueue { return nil }
+        if !hasSelectedQueue, !transport.source.isEmpty, ["PLAYING", "PAUSED_PLAYBACK", "STOPPED"].contains(transport.state) { return nil }
+        return queueEditUnavailable
+    }
 
     public var queueEditUnavailable: String? {
         guard hasSelectedQueue else { return "Select a room with its speaker queue active to run a restorable trial." }
@@ -113,6 +118,25 @@ public struct QueueSnapshot: Codable, Sendable {
 }
 
 extension Speaker {
+    func directoryPage(_ objectID: String, offset: Int, count: Int) async throws -> (items: [DirectoryItem], total: Int, revision: Int, xml: String) {
+        let response = try await soap("ContentDirectory", "Browse", [
+            ("ObjectID", objectID), ("BrowseFlag", "BrowseDirectChildren"), ("Filter", "*"),
+            ("StartingIndex", String(offset)), ("RequestedCount", String(count)), ("SortCriteria", "")
+        ])
+        let returned = try response.number("NumberReturned")
+        let total = try response.number("TotalMatches")
+        let revision = try response.number("UpdateID")
+        let xml = try response.value("Result")
+        let root = xml.isEmpty && returned == 0 ? nil : try Element.parse(xml)
+        let children = root?.children ?? []
+        guard root == nil || root?.localName == "DIDL-Lite", children.count == returned,
+              children.allSatisfy({ $0.localName == "item" || $0.localName == "container" }),
+              returned <= count, offset + returned <= total, returned > 0 || offset == total else {
+            throw ProbeError("The speaker returned an incomplete directory page.")
+        }
+        return (try children.map(DirectoryItem.init), total, revision, xml)
+    }
+
     public func directory(_ objectID: String, pageSize: Int = 100) async throws -> DirectoryListing {
         guard (1...1000).contains(pageSize) else { throw ProbeError("Page size must be between 1 and 1000.") }
         var items: [DirectoryItem] = []
@@ -120,28 +144,14 @@ extension Speaker {
         var total: Int?
         var version: Int?
         repeat {
-            let response = try await soap("ContentDirectory", "Browse", [
-                ("ObjectID", objectID), ("BrowseFlag", "BrowseDirectChildren"), ("Filter", "*"),
-                ("StartingIndex", String(items.count)), ("RequestedCount", String(pageSize)), ("SortCriteria", "")
-            ])
-            let count = try response.number("NumberReturned")
-            let matches = try response.number("TotalMatches")
-            let revision = try response.number("UpdateID")
-            guard total.map({ $0 == matches }) ?? true, version.map({ $0 == revision }) ?? true else {
+            let page = try await directoryPage(objectID, offset: items.count, count: pageSize)
+            guard total.map({ $0 == page.total }) ?? true, version.map({ $0 == page.revision }) ?? true else {
                 throw ProbeError("The listing changed during pagination. Inspect it again.")
             }
-            let xml = try response.value("Result")
-            let root = xml.isEmpty && count == 0 ? nil : try Element.parse(xml)
-            let children = root?.children ?? []
-            guard root == nil || root?.localName == "DIDL-Lite", children.count == count,
-                  children.allSatisfy({ $0.localName == "item" || $0.localName == "container" }),
-                  items.count + count <= matches, count > 0 || matches == items.count else {
-                throw ProbeError("The speaker returned an incomplete directory page.")
-            }
-            pages.append(xml)
-            items += try children.map(DirectoryItem.init)
-            total = matches
-            version = revision
+            pages.append(page.xml)
+            items += page.items
+            total = page.total
+            version = page.revision
         } while items.count < (total ?? 0)
         return DirectoryListing(updateID: version ?? 0, items: items, didlPages: pages)
     }

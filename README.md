@@ -10,9 +10,9 @@ Each push to `main` starts the **Internal TestFlight** Xcode Cloud workflow. It 
 
 ## Play a playlist in reverse
 
-1. Open the Xcode project and run the SonosVoiceRemote scheme on an iPhone on the speakers’ LAN. Allow Local Network access.
-2. Open **Music** and choose the room using the speaker menu. **Rooms** also accepts a speaker IP if Bonjour discovery is unavailable.
-3. Choose an Apple Music playlist under **Sonos favorites**, select **Reverse order**, and tap **Play on Sonos**. Confirm the named group. For a playlist that is missing, save it as a favorite in the Sonos app and refresh Music.
+1. Connect the iPhone to the speakers’ Wi-Fi and allow Local Network access.
+2. Open **Music** and search for your playlist, or open it under **Sonos favorites** or **Library → Playlists**. For personal library access, tap **Connect Apple Music**.
+3. On the playlist, tap **Play in** and choose a room. Grouped speakers play together. Select **Reverse order**, tap **Play on Sonos**, then confirm the listed rooms. If discovery needs a speaker address, enter it in **Rooms** and tap **Find rooms**.
 4. Open **Now Playing** to see the track, position, volume and queue, edit the order, reverse an existing Apple Music queue or restore a previous trial.
 
 Native playback and queue restoration were verified on Sonos hardware. The speaker continued playing after the controller quit. [LAN test instructions](docs/local-playback.md)
@@ -21,7 +21,7 @@ Native playback and queue restoration were verified on Sonos hardware. The speak
 
 **Connect Apple Music** requests read-only library access. The app browses personal playlists, recently added songs, albums, artists and catalog search results. Opening a playlist offers original, reverse and shuffle orders, plus library-added date orders when dates are available. Unknown dates sort last. The app remembers the preference per playlist. Library edits and iPhone audio playback are outside this flow.
 
-A MusicKit playlist can play through an exact Sonos playlist favorite or through native Apple Music resources already in the selected queue for every track occurrence. Matching uses provider identifiers and preserves duplicates. A playlist with missing native references can be saved to Sonos Favorites. Arbitrary MusicKit IDs and Apple playback URLs have no verified universal Sonos conversion here. Library and catalog browsing require Apple authorization. To use Apple’s automatic developer tokens, enable the MusicKit App Service on the explicit App ID for `com.kevinthau.SonosVoiceRemote`. [Apple developer token setup](https://developer.apple.com/documentation/musickit/using-automatic-token-generation-for-apple-music-api)
+The app can use a matching Sonos favorite, tracks already in the selected queue, or a native Apple Music playlist container. An idle room can start from an empty queue. A room playing another input can switch to the playlist after confirmation. Private playlists need access through the Apple Music account linked in Sonos. If the household has multiple Apple Music accounts, saving the playlist as a Sonos favorite selects the account. Library and catalog browsing require Apple authorization. To use Apple’s automatic developer tokens, enable the MusicKit App Service on the explicit App ID for `com.kevinthau.SonosVoiceRemote`. [Apple developer token setup](https://developer.apple.com/documentation/musickit/using-automatic-token-generation-for-apple-music-api)
 
 Local Sonos playback and favorites require no broker, Apple developer-token server or OpenAI key. The speaker needs network access to its linked music service. Service account and subscription requirements still apply to Apple Music and Spotify.
 
@@ -29,7 +29,7 @@ Local Sonos playback and favorites require no broker, Apple developer-token serv
 
 The app discovers coordinators, supports individual and group volume, grouping, ungrouping and saved group configurations. Foreground AVTransport events refresh the selected room. The app also reads back state periodically and rediscovers speakers when the network changes.
 
-Voice keeps the existing microphone, transcription, parser and Keychain settings. Use your own room and playlist names in commands such as “play Road Trip in reverse in Office” or “set Office to 20.” Playlist and queue edits display a confirmation before writing. Apple Music voice playback uses a playlist saved in Sonos Favorites and requires a local speaker connection. Choose Spotify in Voice settings for Spotify search and Connect playback, or end a request with “on Spotify.”
+Voice keeps the existing microphone, transcription, parser and Keychain settings. Use your own room and playlist names in commands such as “play Road Trip in reverse in Office” or “set Office to 20.” Playlist and queue edits display a confirmation before writing. Voice finds Apple Music playlists in Sonos favorites and the authorized personal library. A unique word or phrase from the playlist title is sufficient. The confirmation names the playlist and rooms. Choose Spotify in Voice settings for Spotify search and Connect playback, or end a request with “on Spotify.”
 
 The original cloud controller is available when local speakers are unreachable. Set these optional integration values through local Xcode build settings. Store the OpenAI API key in Voice settings. Sonos and Spotify tokens and the OpenAI key use the existing Keychain stores.
 
@@ -47,4 +47,4 @@ swift run --package-path Packages/SonosLAN sonos-probe rooms
 xcodebuild test -project SonosVoiceRemote.xcodeproj -scheme SonosVoiceRemote -destination 'platform=iOS Simulator,name=iPhone 17,OS=latest'
 ```
 
-The Swift package supplies the shared LAN transport, Mac CLI and protocol fixtures. The Xcode project contains the iOS app and regression suite. [Original architecture audit](docs/architecture.md) · [Protocol details, recovery and live test procedure](docs/local-playback.md)
+The shared Xcode scheme runs the app and speaker-package regressions together. Hosted tests use simulated speakers. SwiftPM also runs the protocol tests independently on the Mac. [Original architecture audit](docs/architecture.md) · [Protocol details, recovery and live test procedure](docs/local-playback.md)

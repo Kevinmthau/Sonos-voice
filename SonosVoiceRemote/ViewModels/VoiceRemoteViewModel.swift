@@ -349,7 +349,7 @@ final class VoiceRemoteViewModel: ObservableObject {
 
     func updateSelectedRoom(id: String) {
         if let local, rooms.contains(where: { $0.id == id && $0.householdID == "lan" }) {
-            local.selectVoiceRoom(id)
+            local.selectRoom(id)
         } else {
             preferredRoomID = id
         }

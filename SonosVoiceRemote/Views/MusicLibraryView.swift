@@ -11,32 +11,30 @@ struct MusicLibraryView: View {
 
     var body: some View {
         List {
-            if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+            if !searchTerm.isEmpty {
+                let saved = local.favorites.filter { $0.title.localizedStandardContains(searchTerm) }
+                let personal = library.playlists.filter { $0.name.localizedStandardContains(searchTerm) }
+                if !saved.isEmpty { favoriteSection(saved) }
+                if !personal.isEmpty {
+                    Section("Your playlists") { ForEach(personal) { playlistLink($0, librarySource: true) } }
+                }
                 if library.authorization != .authorized { access }
                 else if let results {
-                    Section("Playlists") {
-                        ForEach(results.playlists) { playlistLink($0, librarySource: false) }
+                    if !results.playlists.isEmpty {
+                        Section("Catalog playlists") { ForEach(results.playlists) { playlistLink($0, librarySource: false) } }
                     }
-                    Section("Songs") { ForEach(results.songs) { SongRow(song: $0) } }
-                    Section("Albums") { ForEach(results.albums) { albumLink($0, librarySource: false) } }
-                    Section("Artists") { ForEach(results.artists) { artistLink($0, librarySource: false) } }
-                    if results.playlists.isEmpty && results.songs.isEmpty && results.albums.isEmpty && results.artists.isEmpty {
-                        ContentUnavailableView.search(text: query)
+                    if !results.songs.isEmpty { Section("Songs") { ForEach(results.songs) { SongRow(song: $0) } } }
+                    if !results.albums.isEmpty { Section("Albums") { ForEach(results.albums) { albumLink($0, librarySource: false) } } }
+                    if !results.artists.isEmpty { Section("Artists") { ForEach(results.artists) { artistLink($0, librarySource: false) } } }
+                    if saved.isEmpty && personal.isEmpty && results.playlists.isEmpty && results.songs.isEmpty && results.albums.isEmpty && results.artists.isEmpty {
+                        ContentUnavailableView.search(text: searchTerm)
                     }
                 } else if let searchError { Text(searchError) } else { ProgressView("Searching Apple Music…") }
             } else {
-                if !local.favorites.isEmpty {
-                    Section("Sonos favorites") {
-                        ForEach(local.favorites, id: \.id) { item in
-                            NavigationLink { FavoriteDetail(item: item) } label: {
-                                MusicLabel(title: item.title, subtitle: "Apple Music playlist", art: artURL(item.artwork, room: local.selected), icon: "music.note.list")
-                            }
-                        }
-                    }
-                }
+                if !local.favorites.isEmpty { favoriteSection(local.favorites) }
                 if library.authorization == .authorized {
                     Section("Library") {
-                        NavigationLink { PlaylistsList(playlists: library.playlists) } label: { Label("Playlists", systemImage: "music.note.list") }
+                        NavigationLink { PlaylistsList() } label: { Label("Playlists", systemImage: "music.note.list") }
                         NavigationLink { LibraryCollection(kind: .albums) } label: { Label("Albums", systemImage: "square.stack") }
                         NavigationLink { LibraryCollection(kind: .artists) } label: { Label("Artists", systemImage: "music.mic") }
                     }
@@ -53,9 +51,10 @@ struct MusicLibraryView: View {
                 } else { access }
             }
         }
+        .navigationDestination(for: DirectoryItem.self) { FavoriteDetail(item: $0) }
         .navigationTitle("Music")
         .toolbar { ToolbarItem(placement: .topBarTrailing) { RoomMenu() } }
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search the Apple Music catalog")
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search playlists and Apple Music")
         .task { await library.load() }
         .task(id: query + String(describing: library.authorization)) {
             results = nil
@@ -72,6 +71,18 @@ struct MusicLibraryView: View {
             } catch { if !Task.isCancelled { searchError = error.localizedDescription } }
         }
         .refreshable { await local.discover(force: true); await library.load(force: true) }
+    }
+
+    private var searchTerm: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func favoriteSection(_ favorites: [DirectoryItem]) -> some View {
+        Section("Sonos favorites") {
+            ForEach(favorites, id: \.id) { item in
+                NavigationLink(value: item) {
+                    MusicLabel(title: item.title, subtitle: "Apple Music playlist", art: artURL(item.artwork, room: local.selected), icon: "music.note.list")
+                }
+            }
+        }
     }
 
     @ViewBuilder private var access: some View {
@@ -136,11 +147,41 @@ func artURL(_ value: String?, room: RoomGroup?) -> URL? {
 }
 
 private struct PlaylistsList: View {
-    let playlists: [Playlist]
+    @Environment(AppleMusicLibrary.self) private var library
+    @State private var query = ""
     var body: some View {
-        List(playlists) { playlistLink($0, librarySource: true) }
-            .navigationTitle("Playlists")
-            .overlay { if playlists.isEmpty { ContentUnavailableView("No personal playlists", systemImage: "music.note.list") } }
+        let filtered = library.playlists.filter { query.isEmpty || $0.name.localizedStandardContains(query) }
+        List {
+            ForEach(filtered) { playlistLink($0, librarySource: true) }
+            if library.loading && filtered.isEmpty { ProgressView("Loading playlists…") }
+            if let error = library.error {
+                Text(error)
+                Button("Retry Apple Music") { Task { await library.load(force: true) } }
+            }
+        }
+        .navigationTitle("Playlists")
+        .searchable(text: $query, prompt: "Search your playlists")
+        .overlay {
+            if filtered.isEmpty && !library.loading && library.error == nil {
+                if query.isEmpty { ContentUnavailableView("No personal playlists", systemImage: "music.note.list") }
+                else { ContentUnavailableView.search(text: query) }
+            }
+        }
+    }
+}
+
+private struct PlaybackRoomRow: View {
+    @Environment(LocalSystem.self) private var local
+    var body: some View {
+        RoomMenu(showsPlayIn: true)
+        if !local.online {
+            Text("Connect to your speakers’ Wi-Fi, then choose Find rooms. You can also enter a speaker address in Rooms.")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        if let group = local.selected, group.roomNames.count > 1 {
+            Text("Grouped with " + group.members.filter { !$0.invisible && $0.id != local.selectedMemberID }.map(\.name).sorted().joined(separator: ", "))
+                .font(.footnote).foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -157,6 +198,7 @@ private struct FavoriteDetail: View {
     var body: some View {
         Form {
             Section {
+                PlaybackRoomRow()
                 Picker("Order", selection: $order) {
                     ForEach(PlaylistOrder.allCases.filter { mode in
                         mode != .newest && mode != .oldest || mode == order || !datedEntries.isEmpty
@@ -173,13 +215,21 @@ private struct FavoriteDetail: View {
                             native = .matchedEntries(identifiers: datedEntries.map(AppleMusicLibrary.identifiers),
                                 positions: try order.indices(dates: datedEntries.map(\.libraryAddedDate)))
                         }
-                        Task { await local.prepare { .favorite($0, item, native, order.title) } }
+                        Task {
+                            await local.prepare { snapshot in
+                                if let id = item.applePlaylistID, let nativeID = ApplePlaylistID(id),
+                                   !local.favorites.contains(where: { $0.identity == item.identity }) {
+                                    return .playlist(snapshot, .library(nativeID, title: item.title, musicID: id), native, order.title)
+                                }
+                                return .playlist(snapshot, .favorite(item), native, order.title)
+                            }
+                        }
                     } catch { local.notice = error.localizedDescription }
                 } label: { Label("Play on Sonos", systemImage: "play.fill") }
-                .disabled(local.snapshot?.playlistTrialUnavailable != nil || local.snapshot == nil || local.busy)
+                .disabled(local.selected == nil || local.busy)
                 if let reason = local.snapshot?.playlistTrialUnavailable { Text(reason).font(.footnote).foregroundStyle(.secondary) }
             }
-        }.navigationTitle(item.title).toolbar { ToolbarItem(placement: .topBarTrailing) { RoomMenu() } }
+        }.navigationTitle(item.title)
         .task(id: library.playlists.count) {
             if let id = item.applePlaylistID,
                let playlist = library.playlists.first(where: { AppleMusicLibrary.identifiers($0).contains(id) }),
@@ -204,11 +254,6 @@ private struct MusicPlaylistDetail: View {
         self.librarySource = librarySource
         _order = AppStorage(wrappedValue: .reverse, "localSonos.playlist.sort.\(playlist.id.rawValue)")
     }
-    private var favorite: DirectoryItem? {
-        let ids = AppleMusicLibrary.identifiers(playlist)
-        let matches = local.favorites.filter { $0.applePlaylistID.map(ids.contains) == true }
-        return matches.count == 1 ? matches.first : nil
-    }
     private func sort() {
         do {
             let dates = entries.map(\.libraryAddedDate)
@@ -220,45 +265,32 @@ private struct MusicPlaylistDetail: View {
         List {
             if loading { ProgressView("Reading playlist…") }
             if let error { Text(error).foregroundStyle(.secondary) }
-            if !entries.isEmpty {
-                Section {
-                    Picker("Order", selection: $order) {
-                        ForEach(PlaylistOrder.allCases.filter { mode in
-                            mode != .newest && mode != .oldest || entries.contains { $0.libraryAddedDate != nil }
-                        }, id: \.self) { Text($0.title).tag($0) }
-                    }
-                    let ids = entries.map(AppleMusicLibrary.identifiers)
-                    if favorite != nil || local.snapshot?.observedSlots(for: ids) != nil {
-                        Button {
-                            Task {
-                                await local.prepare { snapshot in
-                                    if let favorite {
-                                        let native = NativePlaylistOrder.matchedEntries(identifiers: ids, positions: positions)
-                                        return .favorite(snapshot, favorite, native, order.title)
-                                    }
-                                    return .observedPlaylist(snapshot, ids, positions, playlist.name)
-                                }
-                            }
-                        } label: { Label("Play on Sonos", systemImage: "play.fill") }
-                        .disabled(local.snapshot == nil || local.snapshot?.playlistTrialUnavailable != nil || local.busy)
-                        if let reason = local.snapshot?.playlistTrialUnavailable { Text(reason).font(.footnote).foregroundStyle(.secondary) }
-                    } else {
-                        Text("Save this playlist to Sonos Favorites with the linked Apple Music account, or load its tracks into this room’s queue, then refresh Music.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    if order == .newest || order == .oldest {
-                        Text("Uses Apple Music’s library-added dates. Tracks without dates appear last.").font(.footnote).foregroundStyle(.secondary)
-                    }
+            Section {
+                PlaybackRoomRow()
+                Picker("Order", selection: $order) {
+                    ForEach(PlaylistOrder.allCases.filter { mode in
+                        mode != .newest && mode != .oldest || mode == order || entries.contains { $0.libraryAddedDate != nil }
+                    }, id: \.self) { Text($0.title).tag($0) }
                 }
+                Button {
+                    let ids = AppleMusicLibrary.identifiers(playlist)
+                    let trackIDs = entries.map(AppleMusicLibrary.identifiers)
+                    Task { await local.preparePlaylist(title: playlist.name, musicID: playlist.id.rawValue, playlistIDs: ids, entries: trackIDs, positions: positions, order: order) }
+                } label: { Label("Play on Sonos", systemImage: "play.fill") }
+                .disabled(local.selected == nil || local.busy)
+                if order == .newest || order == .oldest {
+                    Text("Uses Apple Music’s library-added dates. Tracks without dates appear last.").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            if !entries.isEmpty {
                 Section("\(entries.count) tracks") {
                     ForEach(positions, id: \.self) { index in
                         let entry = entries[index]
                         MusicLabel(title: entry.title, subtitle: entry.artistName, art: entry.artwork?.url(width: 96, height: 96), icon: "music.note")
                     }
                 }
-            } else if !loading && error == nil { Text("This playlist has no tracks.") }
+            } else if !loading && error == nil { Text("Apple Music returned an empty track list.") }
         }.navigationTitle(playlist.name)
-        .toolbar { ToolbarItem(placement: .topBarTrailing) { RoomMenu() } }
         .task { do { entries = try await AppleMusicLibrary.entries(playlist, library: librarySource); sort() } catch { self.error = error.localizedDescription }; loading = false }
         .onChange(of: order) { _, _ in sort() }
     }

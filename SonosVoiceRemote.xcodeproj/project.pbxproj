@@ -46,6 +46,7 @@
 		300000000000000000000037 /* VoiceCommandCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000039 /* VoiceCommandCoordinator.swift */; };
 		300000000000000000000015 /* IntentParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000015 /* IntentParserTests.swift */; };
 		300000000000000000000016 /* VoiceRemoteViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000016 /* VoiceRemoteViewModelTests.swift */; };
+		30000000000000000000009F /* LocalPlaybackFlowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000009F /* LocalPlaybackFlowTests.swift */; };
 		300000000000000000000031 /* SpotifyIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000033 /* SpotifyIntegrationTests.swift */; };
 		300000000000000000000038 /* SonosAuthBrokerClientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000040 /* SonosAuthBrokerClientTests.swift */; };
 		300000000000000000000039 /* OpenAITranscriptionServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000041 /* OpenAITranscriptionServiceTests.swift */; };
@@ -100,6 +101,7 @@
 		200000000000000000000014 /* AppLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppLogger.swift; sourceTree = "<group>"; };
 		200000000000000000000015 /* IntentParserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntentParserTests.swift; sourceTree = "<group>"; };
 		200000000000000000000016 /* VoiceRemoteViewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceRemoteViewModelTests.swift; sourceTree = "<group>"; };
+		20000000000000000000009F /* LocalPlaybackFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalPlaybackFlowTests.swift; sourceTree = "<group>"; };
 		200000000000000000000033 /* SpotifyIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpotifyIntegrationTests.swift; sourceTree = "<group>"; };
 		200000000000000000000040 /* SonosAuthBrokerClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SonosAuthBrokerClientTests.swift; sourceTree = "<group>"; };
 		200000000000000000000041 /* OpenAITranscriptionServiceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenAITranscriptionServiceTests.swift; sourceTree = "<group>"; };
@@ -125,6 +127,15 @@
 		};
 /* End PBXFrameworksBuildPhase section */
 
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		740000000000000000000001 /* SonosLANTests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			name = SonosLANTests;
+			path = Packages/SonosLAN/Tests/SonosLANTests;
+			sourceTree = SOURCE_ROOT;
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
 /* Begin PBXGroup section */
 		720000000000000000000010 /* AppleMusic */ = {isa = PBXGroup; children = (720000000000000000000005 /* AppleMusicLibrary.swift */,); path = AppleMusic; sourceTree = "<group>"; };
 		100000000000000000000002 = {
@@ -132,6 +143,7 @@
 			children = (
 				100000000000000000000004 /* SonosVoiceRemote */,
 				100000000000000000000012 /* SonosVoiceRemoteTests */,
+				740000000000000000000001 /* SonosLANTests */,
 				100000000000000000000003 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -235,6 +247,7 @@
 			children = (
 				200000000000000000000015 /* IntentParserTests.swift */,
 				200000000000000000000016 /* VoiceRemoteViewModelTests.swift */,
+				20000000000000000000009F /* LocalPlaybackFlowTests.swift */,
 				200000000000000000000033 /* SpotifyIntegrationTests.swift */,
 				200000000000000000000040 /* SonosAuthBrokerClientTests.swift */,
 				200000000000000000000041 /* OpenAITranscriptionServiceTests.swift */,
@@ -324,6 +337,7 @@
 			dependencies = (
 				500000000000000000000003 /* PBXTargetDependency */,
 			);
+			fileSystemSynchronizedGroups = (740000000000000000000001 /* SonosLANTests */,);
 			name = SonosVoiceRemoteTests;
 			productName = SonosVoiceRemoteTests;
 			productReference = 200000000000000000000018 /* SonosVoiceRemoteTests.xctest */;
@@ -437,6 +451,7 @@
 			files = (
 				300000000000000000000015 /* IntentParserTests.swift in Sources */,
 				300000000000000000000016 /* VoiceRemoteViewModelTests.swift in Sources */,
+				30000000000000000000009F /* LocalPlaybackFlowTests.swift in Sources */,
 				300000000000000000000031 /* SpotifyIntegrationTests.swift in Sources */,
 				300000000000000000000038 /* SonosAuthBrokerClientTests.swift in Sources */,
 				300000000000000000000039 /* OpenAITranscriptionServiceTests.swift in Sources */,

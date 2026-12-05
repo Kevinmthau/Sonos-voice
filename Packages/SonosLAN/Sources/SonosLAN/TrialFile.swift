@@ -33,6 +33,11 @@ public enum TrialFile {
     }
 
     static func exclusively<T>(at url: URL, _ operation: () async throws -> T) async throws -> T {
+        // An exclusive directory lock lets maintenance retire snapshots and their lock files together.
+        let directory = open(url.deletingLastPathComponent().path, O_RDONLY)
+        guard directory >= 0 else { throw ProbeError("Cannot open the snapshot directory.") }
+        defer { close(directory) }
+        guard flock(directory, LOCK_SH | LOCK_NB) == 0 else { throw ProbeError("The recovery history is being updated. Try again.") }
         let fd = open(url.appendingPathExtension("lock").path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw ProbeError("Cannot lock this snapshot.") }
         defer { close(fd) }

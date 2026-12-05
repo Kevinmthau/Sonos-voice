@@ -76,3 +76,35 @@ final class InspectionTests: XCTestCase {
         XCTAssertEqual(fixture.group.coordinator.name, "Study")
     }
 }
+
+extension InspectionTests {
+    func testSavedFollowerBecomesLeaderAndFormerGroupsKeepTheirOtherRooms() async throws {
+        let study = SpeakerFixture(playerID: "RINCON_STUDY", name: "Study")
+        let office = SpeakerFixture(playerID: "RINCON_OFFICE", name: "Office")
+        let kitchen = SpeakerFixture(playerID: "RINCON_KITCHEN", name: "Kitchen")
+        let den = SpeakerFixture(playerID: "RINCON_DEN", name: "Den")
+        _ = FixtureHousehold([[study, office], [kitchen, den]])
+        let player = try await office.connect()
+        let plan = try await GroupConfiguration(groups: player.groups(), coordinator: office.playerID, members: [office.playerID, kitchen.playerID])
+        XCTAssertEqual(plan.memberNames, ["Kitchen", "Office"])
+        XCTAssertEqual(plan.affected.count, 2)
+        try await player.apply(plan)
+        let groups = try await player.groups()
+        XCTAssertEqual(groups.first { $0.coordinator.id == office.playerID }?.roomNames, ["Kitchen", "Office"])
+        XCTAssertEqual(groups.first { $0.coordinator.id == den.playerID }?.roomNames, ["Den"])
+        XCTAssertEqual(groups.first { $0.coordinator.id == study.playerID }?.roomNames, ["Study"])
+        XCTAssertTrue(den.mutations.isEmpty && study.mutations.isEmpty)
+    }
+
+    func testChangedPresetPreviewRefusesBeforeWritingToAnyRoom() async throws {
+        let study = SpeakerFixture(playerID: "RINCON_STUDY", name: "Study")
+        let office = SpeakerFixture(playerID: "RINCON_OFFICE", name: "Office")
+        let extra = SpeakerFixture(playerID: "RINCON_DEN", name: "Den")
+        let home = FixtureHousehold([[study, office], [extra]])
+        let player = try await office.connect()
+        let plan = try await GroupConfiguration(groups: player.groups(), coordinator: office.playerID, members: [office.playerID])
+        try home.move(extra.playerID, to: study.playerID)
+        do { try await player.apply(plan); XCTFail("Applied a stale preview") } catch {}
+        XCTAssertTrue(office.mutations.isEmpty && study.mutations.isEmpty && extra.mutations.isEmpty)
+    }
+}
