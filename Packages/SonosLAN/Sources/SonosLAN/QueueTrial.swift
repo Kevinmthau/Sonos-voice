@@ -395,6 +395,9 @@ private final class QueueTrial {
                                      progress: PlaylistProgressHandler?) async throws {
         var useQueue = !methods.contains(.transport)
         var batchSize = useQueue ? 1 : 16
+        var successfulBatches = 0
+        var singletonRetries = 0
+        let retryDelays = [2, 5, 10]
         var start = 0
         while start < tracks.count {
             if Task.isCancelled {
@@ -420,6 +423,7 @@ private final class QueueTrial {
                 }
             } catch let fault as SOAPFault {
                 try await reconcile()
+                successfulBatches = 0
                 if fault.code == "800", batch.count > 1 {
                     batchSize = max(1, batch.count / 2)
                     continue
@@ -429,8 +433,18 @@ private final class QueueTrial {
                     useQueue = true
                     continue
                 }
+                if fault.code == "800", batch.count == 1, singletonRetries < retryDelays.count {
+                    let delay = retryDelays[singletonRetries]
+                    singletonRetries += 1
+                    // A provider can reject a previously playable song temporarily.
+                    // Check the entire queue again after the delay, before resending.
+                    do { try await Task.sleep(for: .seconds(delay)) }
+                    catch is CancellationError { continue }
+                    try await reconcile()
+                    continue
+                }
                 try await finishRejectedAppend()
-                throw ProbeError("Sonos could not add playlist track \(start + 1), “\(tracks[start].title)” (\(fault.code)). Check that it plays with the linked Apple Music account.")
+                throw ProbeError("Sonos could not add “\(tracks[start].title)” (track \(start + 1) of \(tracks.count), error \(fault.code)). Your previous queue was restored. Try again or check this song in the Sonos app.")
             }
             let receipt = try AppendReceipt(first: response.number("FirstTrackNumberEnqueued"), count: response.number("NumTracksAdded"),
                                             total: response.number("NewQueueLength"), revision: response.number("NewUpdateID"))
@@ -470,6 +484,15 @@ private final class QueueTrial {
             } else { initial = nil }
             start += batch.count
             await progress?(start, tracks.count, initial)
+            singletonRetries = 0
+            successfulBatches += 1
+            if methods.contains(.transport), batchSize < 16, successfulBatches >= 4 {
+                // An isolated slow track should not force the rest of a long playlist
+                // through one-at-a-time requests. Grow gradually after verified successes.
+                batchSize = min(16, batchSize * 2)
+                useQueue = false
+                successfulBatches = 0
+            }
         }
         try await reconcile()
     }

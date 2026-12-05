@@ -40,6 +40,10 @@ final class SpeakerFixture {
     var trackBatchSizes: [Int] = []
     var rejectTrackBatch: Int?
     var maximumTrackBatchSize = 16
+    var rejectFirstTrackBatch = false
+    var temporaryQueueSongRejections = 0
+    var editAfterCheckingRejectedSong = false
+    private var editAfterNextQueueRead = false
     var listenerPauseDuringSecondBatch = false
     var stopWhenRemovingCurrentTrack = false
     var loseTrackBatchReply: Int?
@@ -139,7 +143,13 @@ final class SpeakerFixture {
                 throw ProbeError("Invalid song batch")
             }
             trackBatchSizes.append(count)
-            if (batch && count > maximumTrackBatchSize) || rejectTrackBatch.map({ trackBatchSizes.count >= $0 }) == true {
+            let temporary = !batch && temporaryQueueSongRejections > 0
+            if temporary {
+                temporaryQueueSongRejections -= 1
+                editAfterNextQueueRead = editAfterCheckingRejectedSong
+            }
+            if temporary || (batch && count > maximumTrackBatchSize) || (rejectFirstTrackBatch && trackBatchSizes.count == 1) ||
+                rejectTrackBatch.map({ trackBatchSizes.count >= $0 }) == true {
                 return (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>800</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
             }
             let first = titles.count + 1
@@ -220,6 +230,11 @@ final class SpeakerFixture {
             let xml = "<DIDL-Lite xmlns:dc=\"urn:dc\" xmlns:r=\"urn:sonos\" xmlns:upnp=\"urn:upnp\">\(items.joined())</DIDL-Lite>"
             let version = revision + (changeRevisionOnPage && start > 0 ? 1 : 0)
             output = [("NumberReturned", String(reportedCount ?? items.count)), ("TotalMatches", String(titles.count)), ("UpdateID", String(version)), ("Result", xml)]
+            if editAfterNextQueueRead, start + items.count == titles.count {
+                editAfterNextQueueRead = false
+                titles.append("Outside edit")
+                revision += 1
+            }
         case "ReorderTracksInQueue", "ReorderTracks":
             guard try input.number("UpdateID") == revision, revision > 0,
                   try input.number("NumberOfTracks") > 0 else { throw ProbeError("Stale move") }

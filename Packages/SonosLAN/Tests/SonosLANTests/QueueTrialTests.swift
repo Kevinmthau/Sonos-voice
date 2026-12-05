@@ -260,7 +260,7 @@ final class QueueTrialTests: XCTestCase {
                 try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: playlistTracks(), file: file)
                 XCTFail("Played an incomplete playlist")
             } catch {}
-            XCTAssertEqual(fixture.trackBatchSizes, reject ? [16, 2, 1, 1] : [16, 2])
+            XCTAssertEqual(fixture.trackBatchSizes, reject ? [16, 2, 1, 1, 1, 1, 1] : [16, 2])
             XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
             XCTAssertEqual(fixture.state, "STOPPED")
             XCTAssertEqual(fixture.track, 2)
@@ -285,6 +285,49 @@ final class QueueTrialTests: XCTestCase {
             XCTAssertEqual(fixture.titles.count, 22)
             try await player.restore(file: file)
             XCTAssertEqual(fixture.titles.count, 4)
+        }
+    }
+
+    func testTrackBatchesGrowAgainAfterOneLargeRequestWasRejected() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        fixture.rejectFirstTrackBatch = true
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let tracks = (1...80).map { ApplePlaylistTrack(identifiers: [String($0)], title: "Song", artist: "Artist") }
+        try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: tracks, file: file)
+        XCTAssertEqual(fixture.trackBatchSizes, [16, 8, 8, 8, 8, 16, 16, 16])
+        XCTAssertEqual(fixture.titles.count, 84)
+        try await player.restore(file: file)
+    }
+
+    func testTransientRejectedSongIsRetriedOnlyIfStillUnchangedAfterDelay() async throws {
+        for externalEdit in [false, true] {
+            let fixture = SpeakerFixture()
+            fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+            fixture.maximumTrackBatchSize = 0
+            fixture.temporaryQueueSongRejections = 1
+            fixture.editAfterCheckingRejectedSong = externalEdit
+            let player = try await fixture.connect()
+            let file = directory.appendingPathComponent(UUID().uuidString + ".json")
+            try TrialFile.save(try await player.snapshot(fixture.group), at: file)
+            let favorites = try await player.applePlaylistFavorites()
+            let favorite = try XCTUnwrap(favorites.first)
+            let tracks = [ApplePlaylistTrack(identifiers: ["101"], title: "Song", artist: "Artist")]
+            if externalEdit {
+                do {
+                    try await player.playFavorite(favorite, order: .original, fallbackTracks: tracks, file: file)
+                    XCTFail("Retried after an edit during backoff")
+                } catch {}
+                XCTAssertEqual(fixture.trackBatchSizes, [1, 1])
+                XCTAssertTrue(fixture.mutations.isEmpty)
+                XCTAssertEqual(fixture.titles.last, "Outside edit")
+            } else {
+                try await player.playFavorite(favorite, order: .original, fallbackTracks: tracks, file: file)
+                XCTAssertEqual(fixture.trackBatchSizes, [1, 1, 1])
+                XCTAssertEqual(fixture.titles, ["A", "B", "A", "D", "101"])
+                try await player.restore(file: file)
+            }
         }
     }
 
