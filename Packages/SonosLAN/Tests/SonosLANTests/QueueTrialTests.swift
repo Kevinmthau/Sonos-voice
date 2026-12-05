@@ -1,6 +1,18 @@
 import XCTest
 @testable import SonosLAN
 
+private actor ProgressRecorder {
+    var added: [Int] = []
+    var remaining: [Int] = []
+    var initialStates: [String?] = []
+
+    func record(_ count: Int, total: Int, playback: TransportState?) {
+        added.append(count)
+        remaining.append(total - count)
+        initialStates.append(playback?.state)
+    }
+}
+
 final class QueueTrialTests: XCTestCase {
     var directory: URL!
 
@@ -103,6 +115,7 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertTrue(fixture.titles.isEmpty)
         XCTAssertEqual(fixture.state, "STOPPED")
         XCTAssertEqual(fixture.source, "")
+        XCTAssertEqual(fixture.mode, snapshot.transport.playMode)
     }
 
     func testMismatchedLibraryPlaylistRollsBackOnlyTheNewRange() async throws {
@@ -129,7 +142,249 @@ final class QueueTrialTests: XCTestCase {
         do { try await player.playFavorite(favorite, reversed: false, file: file); XCTFail("Lost response") } catch {}
         do { try await player.restore(file: file); XCTFail("Deleted unverified tracks") } catch {}
         XCTAssertEqual(fixture.mutations, ["AddURI"])
+        XCTAssertEqual(fixture.appendRequests, ["AddURI"])
         XCTAssertEqual(fixture.titles, ["A", "B", "A", "D", "E", "F", "G"])
+    }
+
+    func testPausedStationUsesTheCoordinatorQueueAndFallsBackAfterVerifiedRejection() async throws {
+        let fixture = SpeakerFixture()
+        fixture.source = "x-sonosapi-radio:station"
+        fixture.state = "PAUSED_PLAYBACK"
+        fixture.rejectedAppends = ["AddURI"]
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        try await player.playFavorite(try XCTUnwrap(favorites.first), reversed: true, file: file)
+        XCTAssertEqual(fixture.appendRequests, ["AddURI", "AddMultipleURIsToQueue"])
+        XCTAssertEqual(fixture.mutations.prefix(2), ["SetAVTransportURI", "AddMultipleURIsToQueue"])
+        XCTAssertEqual(fixture.titles, ["A", "B", "A", "D", "G", "F", "E"])
+        XCTAssertEqual(fixture.state, "PLAYING")
+        try await player.restore(file: file)
+        XCTAssertEqual(fixture.source, "x-sonosapi-radio:station")
+        XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
+        XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
+    }
+
+    func testDefiniteRejectionRestoresTheStationAndClosesTheJournal() async throws {
+        let fixture = SpeakerFixture()
+        fixture.source = "x-sonosapi-radio:station"
+        fixture.state = "PAUSED_PLAYBACK"
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        do {
+            try await player.playFavorite(try XCTUnwrap(favorites.first), reversed: true, file: file)
+            XCTFail("Rejected playlist reported as playing")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("linked account")) }
+        XCTAssertEqual(fixture.source, "x-sonosapi-radio:station")
+        XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
+        XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testAnEditDuringRejectedAppendBlocksCompatibilityRetry() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI"]
+        fixture.editOnRejection = true
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        do {
+            try await player.playFavorite(try XCTUnwrap(favorites.first), reversed: true, file: file)
+            XCTFail("Retried across someone else's edit")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("ownership is uncertain")) }
+        XCTAssertEqual(fixture.appendRequests, ["AddURI"])
+        XCTAssertTrue(fixture.mutations.isEmpty)
+        XCTAssertEqual(fixture.titles.last, "Outside edit")
+    }
+
+    private func playlistTracks() -> [ApplePlaylistTrack] {
+        // Include both provider ID forms and a repeat spanning the first batch boundary.
+        let identifiers = (1...16).map(String.init) + ["1", "i.personal"]
+        return identifiers.map { ApplePlaylistTrack(identifiers: [$0], title: "Music & friends", artist: "An artist") }
+    }
+
+    func testTrackBatchesPreserveOccurrenceOrderAndRestoreAfterRelaunch() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        fixture.listenerPauseDuringSecondBatch = true
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let tracks = playlistTracks()
+        let original = fixture.titles
+        let recorder = ProgressRecorder()
+        try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: tracks, file: file) { added, total, initial in
+            await recorder.record(added, total: total, playback: initial)
+        }
+        let added = await recorder.added
+        let remaining = await recorder.remaining
+        let states = await recorder.initialStates
+        XCTAssertEqual(added, [16, 18])
+        XCTAssertEqual(remaining, [2, 0])
+        XCTAssertEqual(states, ["PLAYING", nil])
+        XCTAssertEqual(fixture.trackBatchSizes, [16, 2])
+        XCTAssertEqual(fixture.titles, original + tracks.map { $0.identifiers.first! })
+        XCTAssertEqual(fixture.track, original.count + 2)
+        XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
+        XCTAssertEqual(fixture.elapsed, "0:00:11")
+        XCTAssertEqual(fixture.mutations.filter { $0 == "Play" }.count, 1)
+        XCTAssertFalse(fixture.mutations.contains("ReorderTracksInQueue"))
+        let restarted = try await fixture.connect()
+        try await restarted.restore(file: file)
+        XCTAssertEqual(fixture.titles, original)
+    }
+
+    func testTruncatedSuccessfulContainerUsesCompleteOrderedTrackList() async throws {
+        let fixture = SpeakerFixture()
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let tracks = playlistTracks()
+        // The native container succeeds but expands to just three other Apple Music tracks.
+        let original = fixture.titles
+        try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: tracks, file: file)
+        XCTAssertEqual(fixture.mutations.prefix(3), ["AddURI", "RemoveTrackRangeFromQueue", "AddMultipleURIsToQueue"])
+        XCTAssertEqual(fixture.trackBatchSizes, [16, 2])
+        XCTAssertEqual(fixture.titles, original + tracks.map { $0.identifiers.first! })
+        try await player.restore(file: file)
+        XCTAssertEqual(fixture.titles, original)
+    }
+
+    func testRejectedOrMismatchedLaterBatchRemovesOnlyAcceptedAppend() async throws {
+        for reject in [true, false] {
+            let fixture = SpeakerFixture()
+            fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+            if reject { fixture.rejectTrackBatch = 2 } else { fixture.substituteTrackInBatch = 2 }
+            let player = try await fixture.connect()
+            let file = directory.appendingPathComponent(UUID().uuidString + ".json")
+            try TrialFile.save(try await player.snapshot(fixture.group), at: file)
+            let favorites = try await player.applePlaylistFavorites()
+            do {
+                try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: playlistTracks(), file: file)
+                XCTFail("Played an incomplete playlist")
+            } catch {}
+            XCTAssertEqual(fixture.trackBatchSizes, reject ? [16, 2, 1, 1] : [16, 2])
+            XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
+            XCTAssertEqual(fixture.state, "STOPPED")
+            XCTAssertEqual(fixture.track, 2)
+            XCTAssertEqual(fixture.elapsed, "0:00:07")
+            XCTAssertEqual(fixture.mode, "SHUFFLE")
+            XCTAssertFalse(TrialFile.needsRestore(file))
+        }
+    }
+
+    func testTrackBatchesAdaptToSizeAndUseRevisionGuardedSingletons() async throws {
+        for maximum in [4, 0] {
+            let fixture = SpeakerFixture()
+            fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+            fixture.maximumTrackBatchSize = maximum
+            let player = try await fixture.connect()
+            let file = directory.appendingPathComponent(UUID().uuidString + ".json")
+            try TrialFile.save(try await player.snapshot(fixture.group), at: file)
+            let favorites = try await player.applePlaylistFavorites()
+            try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: playlistTracks(), file: file)
+            if maximum == 4 { XCTAssertEqual(fixture.trackBatchSizes, [16, 8, 4, 4, 4, 4, 2]) }
+            else { XCTAssertEqual(fixture.mutations.filter { $0 == "AddURI" }.count, 18) }
+            XCTAssertEqual(fixture.titles.count, 22)
+            try await player.restore(file: file)
+            XCTAssertEqual(fixture.titles.count, 4)
+        }
+    }
+
+    func testCancellationBetweenVerifiedBatchesRestoresOriginalPausedQueue() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        fixture.state = "PAUSED_PLAYBACK"
+        fixture.stopWhenRemovingCurrentTrack = true
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let favorite = try XCTUnwrap(favorites.first)
+        let tracks = playlistTracks()
+        let run = Task {
+            try await player.playFavorite(favorite, order: .reverse, fallbackTracks: tracks, file: file) { _, _, _ in
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        do { try await run.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        XCTAssertEqual(fixture.trackBatchSizes, [16])
+        XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
+        XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
+        XCTAssertEqual(fixture.track, 2)
+        XCTAssertEqual(fixture.elapsed, "0:00:07")
+        XCTAssertEqual(fixture.mutations.suffix(2), ["Play", "Pause"])
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testLostLaterBatchResponsePreservesUnverifiedRange() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        fixture.loseTrackBatchReply = 2
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        do {
+            try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: playlistTracks(), file: file)
+            XCTFail("Ignored a lost response")
+        } catch {}
+        do { try await player.restore(file: file); XCTFail("Removed an unknown batch") } catch {}
+        XCTAssertEqual(fixture.titles.count, 22)
+        XCTAssertFalse(fixture.mutations.contains("RemoveTrackRangeFromQueue"))
+        XCTAssertTrue(TrialFile.needsRestore(file))
+    }
+
+    func testCannotEnqueueOnlyPartOfThePlaylistWhenAnIdentifierIsMissing() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let tracks = playlistTracks() + [ApplePlaylistTrack(identifiers: ["local-file"], title: "Local", artist: "Unknown")]
+        do {
+            try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: tracks, file: file)
+            XCTFail("Ignored unaddressable playlist entry")
+        } catch {}
+        XCTAssertTrue(fixture.trackBatchSizes.isEmpty)
+        XCTAssertTrue(fixture.mutations.isEmpty)
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testAVTransportOnlyAppendKeepsRestoreEvidence() async throws {
+        let fixture = SpeakerFixture()
+        fixture.supportsQueueAppend = false
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        try await player.playFavorite(try XCTUnwrap(favorites.first), reversed: false, file: file)
+        XCTAssertEqual(fixture.appendRequests, ["AddMultipleURIsToQueue"])
+        try await player.restore(file: file)
+        XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
+    }
+
+    func testRestoringOlderRejectedAppendLeavesSubsequentPlaybackAlone() async throws {
+        let fixture = SpeakerFixture()
+        let (player, file) = try await setupTrial(fixture)
+        let before = try TrialFile.load(file)
+        let rejected = Recovery(captured: before.captured, coordinator: player.id, originalTransport: before.transport,
+                                order: before.listing.identities, revision: before.listing.updateID, awaitingAppend: true)
+        try TrialFile.write(rejected, at: file.appendingPathExtension("recovery"), replace: false)
+        fixture.state = "PLAYING"
+        fixture.track = 3
+        try await player.restore(file: file)
+        XCTAssertTrue(fixture.mutations.isEmpty)
+        XCTAssertEqual(fixture.state, "PLAYING")
+        XCTAssertEqual(fixture.track, 3)
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testRestoringPausedRadioChecksTheModeAfterReselectingTheStation() async throws {
+        let fixture = SpeakerFixture()
+        let station = "x-sonosapi-radio:station"
+        fixture.source = station
+        fixture.state = "PAUSED_PLAYBACK"
+        fixture.mode = "NORMAL"
+        fixture.modeOnSelectingSource[station] = "REPEAT_ALL"
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        try await player.playFavorite(try XCTUnwrap(favorites.first), reversed: true, file: file)
+        try await player.restore(file: file)
+        XCTAssertEqual(fixture.source, station)
+        XCTAssertEqual(fixture.mode, "NORMAL")
+        XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
+        XCTAssertFalse(TrialFile.needsRestore(file))
     }
 
     func testUnfavoritedMusicKitPlaylistUsesEachNativeQueueOccurrenceOnce() async throws {

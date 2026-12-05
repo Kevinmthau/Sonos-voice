@@ -2,6 +2,17 @@ import XCTest
 @testable import SonosLAN
 
 final class InspectionTests: XCTestCase {
+    func testAppleFavoritesRecognizePlaylistViewMetadataAndExcludeOtherContainers() async throws {
+        let fixture = SpeakerFixture()
+        let player = try await fixture.connect()
+        fixture.favoriteClass = "object.container.playlistContainer.#PlaylistView"
+        let playlists = try await player.applePlaylistFavorites()
+        XCTAssertEqual(playlists.first?.resourceMetadata, fixture.favoriteMetadata)
+        fixture.favoriteClass = "object.container.album.musicAlbum"
+        let albums = try await player.applePlaylistFavorites()
+        XCTAssertTrue(albums.isEmpty)
+    }
+
     func testPagedInspectionKeepsDIDLResourcesAndDuplicateOccurrences() async throws {
         let fixture = SpeakerFixture()
         let player = try await fixture.connect()

@@ -194,7 +194,8 @@ extension Speaker {
         return favorites.filter { item in
             guard let sid = item.serviceID, appleIDs.contains(sid), item.uri.hasPrefix("x-rincon-cpcontainer:"),
                   let metadata = item.resourceMetadata, let didl = try? Element.parse(metadata) else { return false }
-            return didl.descendants("class").contains { $0.text == "object.container.playlistContainer" }
+            let playlistClass = "object.container.playlistContainer"
+            return didl.descendants("class").contains { $0.text == playlistClass || $0.text.hasPrefix(playlistClass + ".") }
         }
     }
 }

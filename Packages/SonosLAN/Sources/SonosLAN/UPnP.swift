@@ -27,6 +27,14 @@ struct UPnPService {
     let events: URL?
 }
 
+/// Only a parsed UPnP fault is a definite response from the speaker.
+struct SOAPFault: LocalizedError {
+    let action: String
+    let code: String
+    let detail: String
+    var errorDescription: String? { "\(action) failed (\(code)): \(detail)." }
+}
+
 public struct Speaker {
     public let id: String
     let location: URL
@@ -64,6 +72,8 @@ public struct Speaker {
         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:\(action) xmlns:u="\(service.type)">\(fields)</u:\(action)></s:Body></s:Envelope>
         """
         var request = URLRequest(url: service.control)
+        // The coordinator resolves cloud tracks while the append request is open.
+        if action == "AddMultipleURIsToQueue" || action == "AddURI" { request.timeoutInterval = 60 }
         request.httpMethod = "POST"
         request.httpBody = Data(envelope.utf8)
         request.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
@@ -74,7 +84,7 @@ public struct Speaker {
         if let fault = body?.child("Fault") {
             let detail = fault.descendants("errorCode").first?.text ?? String(code)
             let message = fault.descendants("errorDescription").first?.text ?? "Action rejected"
-            throw ProbeError("\(action) failed (\(detail)): \(message).")
+            throw SOAPFault(action: action, code: detail, detail: message)
         }
         guard (200..<300).contains(code), let result = body?.child("\(action)Response") else {
             throw ProbeError("Invalid \(action) response (HTTP \(code)).")
@@ -125,11 +135,15 @@ public struct Speaker {
     }
 
     func requireActions(_ actions: Set<String>, for serviceName: String) async throws {
-        guard let service = services[serviceName] else { throw ProbeError("Missing \(serviceName).") }
-        let data = try await LocalHTTP.read(service.description, session: session)
-        let available = Set(try Element.parse(data).descendants("action").compactMap { $0.child("name")?.text })
+        let available = try await advertisedActions(for: serviceName)
         let missing = actions.subtracting(available).sorted()
         guard missing.isEmpty else { throw ProbeError("The speaker does not advertise \(missing.joined(separator: ", ")).") }
+    }
+
+    func advertisedActions(for serviceName: String) async throws -> Set<String> {
+        guard let service = services[serviceName] else { return [] }
+        let data = try await LocalHTTP.read(service.description, session: session)
+        return Set(try Element.parse(data).descendants("action").compactMap { $0.child("name")?.text })
     }
 }
 
@@ -143,7 +157,7 @@ public enum LocalHTTP {
     public static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 8
-        config.timeoutIntervalForResource = 18
+        config.timeoutIntervalForResource = 90
         config.httpShouldSetCookies = false
         config.urlCache = nil
         config.connectionProxyDictionary = [:]

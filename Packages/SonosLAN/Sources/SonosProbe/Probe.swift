@@ -11,7 +11,7 @@ enum Probe {
     sonos-probe status --room NAME [--speaker IP]
     sonos-probe watch --room NAME [--seconds 15] [--speaker IP]
     sonos-probe reverse FILE [--confirm "REVERSE ROOM"]
-    sonos-probe play-favorite FILE --playlist NAME --order original|reverse [--confirm "PLAY ROOM"]
+    sonos-probe play-favorite FILE --playlist NAME --order original|reverse [--tracks JSON] [--confirm "PLAY ROOM"]
     sonos-probe restore FILE [--confirm "RESTORE ROOM"]
 
     Inspection is read-only. A saved inspection is required for reverse and restore.
@@ -35,7 +35,7 @@ enum Probe {
             "rooms": ["--speaker"], "inspect": ["--speaker", "--room", "--page-size", "--save"],
             "favorites": ["--speaker"], "status": ["--speaker", "--room"], "watch": ["--speaker", "--room", "--seconds"],
             "reverse": ["--confirm", "--speaker"], "restore": ["--confirm", "--speaker"],
-            "play-favorite": ["--confirm", "--speaker", "--playlist", "--order"]
+            "play-favorite": ["--confirm", "--speaker", "--playlist", "--order", "--tracks"]
         ]
         guard let flags = allowed[command] else { throw ProbeError(help) }
         var args = Array(arguments.dropFirst())
@@ -59,10 +59,17 @@ enum Probe {
             let verb = isFavorite ? "PLAY" : command.uppercased()
             let phrase = "\(verb) \(snapshot.group.name)"
             var favoriteOrder = ""
+            var tracks: [ApplePlaylistTrack] = []
             if isFavorite {
                 favoriteOrder = options["--order"] ?? ""
                 guard options["--playlist"] != nil, ["original", "reverse"].contains(favoriteOrder) else { throw ProbeError(help) }
                 print("\(options["--playlist"]!) • \(favoriteOrder) playlist order")
+                if let path = options["--tracks"] {
+                    tracks = try JSONDecoder().decode([ApplePlaylistTrack].self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+                    guard !tracks.isEmpty else { throw ProbeError("The playlist track list is empty.") }
+                    print("\(tracks.count) Apple Music entries supplied in original playlist order.")
+                    if favoriteOrder == "reverse" { tracks.reverse() }
+                }
             }
             print("\(command.capitalized) • \(snapshot.group.roomNames.joined(separator: ", ")) • \(snapshot.listing.items.count) saved tracks")
             guard options["--confirm"] == phrase else {
@@ -74,7 +81,8 @@ enum Probe {
             case "play-favorite":
                 let matches = try await player.applePlaylistFavorites().filter { $0.title == options["--playlist"] }
                 guard matches.count == 1, let favorite = matches.first else { throw ProbeError("No unique native playlist favorite matches this title.") }
-                try await player.playFavorite(favorite, reversed: favoriteOrder == "reverse", file: file)
+                try await player.playFavorite(favorite, order: favoriteOrder == "reverse" ? .reverse : .original,
+                                              fallbackTracks: tracks, file: file)
                 print("Verified the playlist range and speaker playback.")
             case "reverse":
                 try await player.reverse(file: file)
@@ -144,7 +152,10 @@ enum Probe {
             let snapshot = try await player.snapshot(group, pageSize: size)
             print("\(group.name) | \(snapshot.transport.state) | track \(snapshot.transport.track) at \(snapshot.transport.elapsed) | \(snapshot.transport.playMode)")
             print("\(snapshot.listing.items.count) tracks, \(snapshot.appleTracks) Apple Music, \(snapshot.listing.didlPages.count) pages, revision \(snapshot.listing.updateID).")
-            print("Queue selected: \(snapshot.hasSelectedQueue). \(snapshot.reverseUnavailable ?? "Eligible for an in-place reverse.")")
+            let source = snapshot.hasSelectedQueue ? "speaker queue" : URLComponents(string: snapshot.transport.source)?.scheme ?? "no source"
+            print("Selected source: \(source).")
+            print("Playlist playback: \(snapshot.playlistTrialUnavailable ?? "Available.")")
+            print("Reverse existing queue: \(snapshot.reverseUnavailable ?? "Available.")")
             if let path = options["--save"] {
                 try TrialFile.save(snapshot, at: URL(fileURLWithPath: path))
                 print("Saved private snapshot at \(path).")

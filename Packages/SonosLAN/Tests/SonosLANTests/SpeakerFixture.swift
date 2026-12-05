@@ -10,6 +10,7 @@ final class SpeakerFixture {
     var providesFavorite = true
     var expectedAppleID: String?
     var titles = ["A", "B", "A", "D"]
+    var expandedPlaylistTitles = ["E", "F", "G"]
     var revision = 17
     var mode = "SHUFFLE"
     var state = "STOPPED"
@@ -18,6 +19,7 @@ final class SpeakerFixture {
     var track = 2
     var elapsed = "0:00:07"
     var source: String
+    var modeOnSelectingSource: [String: String] = [:]
     var serviceID = "412"
     var omitApple = false
     var supportsMoveReceipts = false
@@ -31,8 +33,22 @@ final class SpeakerFixture {
     var loseResponseAfterMove = false
     var memberID: String?
     var loseAppendResponse = false
+    var supportsQueueAppend = true
+    var rejectedAppends: Set<String> = []
+    var editOnRejection = false
+    var appendRequests: [String] = []
+    var trackBatchSizes: [Int] = []
+    var rejectTrackBatch: Int?
+    var maximumTrackBatchSize = 16
+    var listenerPauseDuringSecondBatch = false
+    var stopWhenRemovingCurrentTrack = false
+    var loseTrackBatchReply: Int?
+    var substituteTrackInBatch: Int?
     let favoriteURI = "x-rincon-cpcontainer:saved%3aplaylist?sid=412&flags=7&sn=household"
-    let favoriteMetadata = "<DIDL-Lite xmlns:upnp=\"urn:upnp\"><item><upnp:class>object.container.playlistContainer</upnp:class><desc>opaque-account-reference</desc></item></DIDL-Lite>"
+    var favoriteClass = "object.container.playlistContainer"
+    var favoriteMetadata: String {
+        "<DIDL-Lite xmlns:upnp=\"urn:upnp\"><item><upnp:class>\(favoriteClass)</upnp:class><desc>opaque-account-reference</desc></item></DIDL-Lite>"
+    }
     var resourceSID: [String: String] = [:]
     let lock = NSLock()
 
@@ -74,7 +90,8 @@ final class SpeakerFixture {
             return (200, "<root><device><deviceType>urn:schemas-upnp-org:device:ZonePlayer:1</deviceType><UDN>uuid:\(playerID)</UDN><serviceList>\(serviceList)</serviceList></device></root>")
         }
         if request.url!.pathExtension == "xml" {
-            let actions = ["ReorderTracksInQueue", "Seek", "Play", "Pause", "Stop", "SetPlayMode", "AddURI", "Browse", "RemoveTrackRangeFromQueue", "SetAVTransportURI"]
+            var actions = ["ReorderTracksInQueue", "Seek", "Play", "Pause", "Stop", "SetPlayMode", "AddMultipleURIsToQueue", "Browse", "RemoveTrackRangeFromQueue", "SetAVTransportURI"]
+            if supportsQueueAppend { actions.append("AddURI") }
             let advertised = actions + (supportsMoveReceipts ? ["ReorderTracks"] : [])
             return (200, "<scpd><actionList>" + advertised.map { "<action><name>\($0)</name></action>" }.joined() + "</actionList></scpd>")
         }
@@ -111,10 +128,59 @@ final class SpeakerFixture {
             let item = "<item id=\"FV:2/7\"><title>Saved playlist</title><res>\(Element.escaped(favoriteURI))</res><resMD>\(Element.escaped(favoriteMetadata))</resMD></item>"
             output = [("Result", "<DIDL-Lite>\(providesFavorite ? item : "")</DIDL-Lite>"), ("UpdateID", "13"),
                       ("TotalMatches", providesFavorite ? "1" : "0"), ("NumberReturned", providesFavorite ? "1" : "0")]
-        case "AddURI":
-            let uri = try input.value("EnqueuedURI")
-            let metadata = try input.value("EnqueuedURIMetaData")
-            guard try input.number("QueueID") == 0, try input.number("UpdateID") == revision else { throw ProbeError("Stale append") }
+        case "AddMultipleURIsToQueue" where input.child("EnqueuedURIs")?.text.hasPrefix("x-sonos-http:") == true,
+             "AddURI" where input.child("EnqueuedURI")?.text.hasPrefix("x-sonos-http:") == true:
+            let batch = action == "AddMultipleURIsToQueue"
+            let count = try batch ? input.number("NumberOfURIs") : 1
+            let uris = try input.value(batch ? "EnqueuedURIs" : "EnqueuedURI").split(separator: " ")
+            let documents = try Element.parse("<documents>" + input.value(batch ? "EnqueuedURIsMetaData" : "EnqueuedURIMetaData") + "</documents>").children
+            guard (1...16).contains(count), count == uris.count, count == documents.count,
+                  try input.number("UpdateID") == revision, try input.number(batch ? "InstanceID" : "QueueID") == 0 else {
+                throw ProbeError("Invalid song batch")
+            }
+            trackBatchSizes.append(count)
+            if (batch && count > maximumTrackBatchSize) || rejectTrackBatch.map({ trackBatchSizes.count >= $0 }) == true {
+                return (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>800</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+            }
+            let first = titles.count + 1
+            for (uri, doc) in zip(uris, documents) {
+                let u = URLComponents(string: String(uri))!
+                let id = u.path.split(separator: ":")
+                guard id.count == 2, u.queryItems?.contains(URLQueryItem(name: "sid", value: serviceID)) == true,
+                      u.queryItems?.contains(URLQueryItem(name: "sn", value: "household")) == true,
+                      u.queryItems?.contains(URLQueryItem(name: "flags", value: "8232")) == true,
+                      doc.descendants("desc").first?.text == "opaque-account-reference" else { throw ProbeError("Wrong track context") }
+                titles.append(String(id[1].dropLast(4)))
+            }
+            if trackBatchSizes.count == substituteTrackInBatch { titles[titles.count - 1] = "unexpected" }
+            if trackBatchSizes.count == 2, listenerPauseDuringSecondBatch {
+                track += 1
+                elapsed = "0:00:11"
+                state = "PAUSED_PLAYBACK"
+            }
+            mutations.append(action)
+            revision += 1
+            if trackBatchSizes.count == loseTrackBatchReply { throw URLError(.networkConnectionLost) }
+            output = [("FirstTrackNumberEnqueued", String(first)), ("NumTracksAdded", String(count)),
+                      ("NewQueueLength", String(titles.count)), ("NewUpdateID", String(revision))]
+        case "AddURI", "AddMultipleURIsToQueue":
+            appendRequests.append(action)
+            let queueService = action == "AddURI"
+            let batch = action == "AddMultipleURIsToQueue"
+            guard try input.number(queueService ? "QueueID" : "InstanceID") == 0,
+                  try input.number("DesiredFirstTrackNumberEnqueued") == 0,
+                  try input.number("EnqueueAsNext") == 0 else { throw ProbeError("Invalid append arguments") }
+            guard try input.number("UpdateID") == revision else { throw ProbeError("Stale append") }
+            if batch {
+                guard try input.number("NumberOfURIs") == 1, try input.value("ContainerURI").isEmpty,
+                      try input.value("ContainerMetaData").isEmpty else { throw ProbeError("Invalid AVTransport append") }
+            }
+            if source != "x-rincon-queue:\(playerID)#0" || rejectedAppends.contains(action) {
+                if editOnRejection { titles.append("Outside edit"); revision += 1 }
+                return (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>800</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+            }
+            let uri = try input.value(batch ? "EnqueuedURIs" : "EnqueuedURI")
+            let metadata = try input.value(batch ? "EnqueuedURIsMetaData" : "EnqueuedURIMetaData")
             if let expectedAppleID {
                 let type = expectedAppleID.hasPrefix("p.") ? "libraryplaylist" : "playlist"
                 let object = "1006206c\(type)%3a\(expectedAppleID)"
@@ -127,16 +193,18 @@ final class SpeakerFixture {
                 throw ProbeError("Incorrect favorite reference")
             }
             let first = titles.count + 1
-            titles.append(contentsOf: ["E", "F", "G"])
+            titles.append(contentsOf: expandedPlaylistTitles)
             mutations.append(action)
             revision += 1
             if loseAppendResponse { throw URLError(.networkConnectionLost) }
-            output = [("FirstTrackNumberEnqueued", String(first)), ("NumTracksAdded", "3"), ("NewQueueLength", String(titles.count)), ("NewUpdateID", String(revision))]
+            output = [("FirstTrackNumberEnqueued", String(first)), ("NumTracksAdded", String(expandedPlaylistTitles.count)), ("NewQueueLength", String(titles.count))]
+            output.append(("NewUpdateID", String(revision)))
         case "RemoveTrackRangeFromQueue":
             let start = try input.number("StartingIndex") - 1
             let count = try input.number("NumberOfTracks")
             guard try input.number("UpdateID") == revision, start >= 0, start + count == titles.count else { throw ProbeError("Unsafe remove") }
             mutations.append(action)
+            if stopWhenRemovingCurrentTrack, track > start { state = "STOPPED" }
             titles.removeLast(count)
             revision += 1
             output = [("NewUpdateID", String(revision))]
@@ -184,6 +252,7 @@ final class SpeakerFixture {
             mutations.append(action)
         case "SetAVTransportURI":
             source = try input.value("CurrentURI")
+            if let newMode = modeOnSelectingSource[source] { mode = newMode }
             if source.hasPrefix("x-sonos-htastream:") { state = "PLAYING" }
             if source.hasPrefix("x-rincon:") { try household?.move(playerID, to: String(source.dropFirst("x-rincon:".count))) }
             mutations.append(action)
@@ -193,7 +262,10 @@ final class SpeakerFixture {
             if try input.value("Unit") == "TRACK_NR" { track = Int(target)!; elapsed = "0:00:00" } else { elapsed = target }
             mutations.append(action)
         case "Play": state = "PLAYING"; mutations.append(action)
-        case "Pause": state = "PAUSED_PLAYBACK"; mutations.append(action)
+        case "Pause":
+            guard state == "PLAYING" else { throw ProbeError("Cannot pause from \(state)") }
+            state = "PAUSED_PLAYBACK"
+            mutations.append(action)
         case "Stop": state = "STOPPED"; mutations.append(action)
         default: throw ProbeError("Unexpected action \(action)")
         }

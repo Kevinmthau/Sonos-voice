@@ -62,7 +62,7 @@ struct LocalPlaybackView: View {
                 let playing = local.transport?.state == "PLAYING"
                 Button { Task { await local.send(playing ? .pause : .play) } } label: {
                     Image(systemName: playing ? "pause.fill" : "play.fill").frame(width: 44, height: 44)
-                }.buttonStyle(.plain).accessibilityLabel(playing ? "Pause" : "Resume").disabled(!local.online || local.busy)
+                }.buttonStyle(.plain).accessibilityLabel(playing ? "Pause" : "Resume").disabled(!local.canTogglePlayback(in: local.selectedID))
             }.padding(.horizontal).padding(.vertical, 5).background(.regularMaterial)
         }
     }
@@ -124,7 +124,7 @@ struct NowPlayingView: View {
                         VStack(spacing: 0) {
                             Slider(value: Binding(get: { value }, set: { editingProgress = $0 }), in: 0...Double(duration)) { editing in
                                 if !editing, let target = editingProgress { editingProgress = nil; Task { await local.seek(Int(target)) } }
-                            }.accessibilityLabel("Track position")
+                            }.accessibilityLabel("Track position").disabled(local.busy)
                             HStack { Text(clock(Int(value))); Spacer(); Text(clock(duration)) }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                         }
                     }
@@ -134,7 +134,7 @@ struct NowPlayingView: View {
                     if local.transport?.state == "PLAYING" { transportButton(.pause, "pause.fill", "Pause") }
                     else { transportButton(.play, "play.fill", "Play") }
                     Spacer(); transportButton(.next, "forward.end.fill", "Next track"); Spacer()
-                }.font(.title).disabled(!local.online || local.busy)
+                }.font(.title)
                 if let level = local.groupVolume { VolumeControl(label: "Group volume", level: level) { value in Task { await local.volume(value) } } }
                 if let snapshot = local.snapshot {
                     NavigationLink { QueueView() } label: {
@@ -153,7 +153,8 @@ struct NowPlayingView: View {
                         Button("\(trial.group.name) · \(trial.date.formatted())") { local.confirmation = .restore(trial) }
                     }
                 }
-                if local.busy { ProgressView("Updating Sonos…") }
+                if let progress = local.playlistProgress { PlaylistLoadStatus(progress: progress) }
+                else if local.busy { ProgressView("Updating Sonos…") }
             }.padding()
         }.navigationTitle("Now Playing")
         .toolbar { ToolbarItem(placement: .topBarTrailing) { RoomMenu() } }
@@ -162,8 +163,33 @@ struct NowPlayingView: View {
     private func transportButton(_ command: TransportCommand, _ icon: String, _ label: String) -> some View {
         Button { Task { await local.send(command) } } label: { Image(systemName: icon).frame(minWidth: 44, minHeight: 44) }
             .accessibilityLabel(label)
+            .disabled(command == .play || command == .pause ? !local.canTogglePlayback(in: local.selectedID) : !local.online || local.busy)
     }
     private func clock(_ n: Int) -> String { String(format: "%d:%02d", n / 60, n % 60) }
+}
+
+struct PlaylistLoadStatus: View {
+    @Environment(LocalSystem.self) private var local
+    let progress: PlaylistLoadProgress
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ProgressView(value: Double(progress.added), total: Double(progress.total)) {
+                Text("Adding \(progress.title) to \(progress.group.name)")
+            }
+            Text("\(progress.added) / \(progress.total) tracks").font(.caption.monospacedDigit())
+            if progress.group.coordinator.id != local.selectedID {
+                let room = progress.group.coordinator.id
+                let playing = local.states[room]?.state == "PLAYING"
+                Button(playing ? "Pause in \(progress.group.name)" : "Resume in \(progress.group.name)") {
+                    Task {
+                        do { try await local.control(playing ? .pause : .play, in: progress.group) }
+                        catch { local.notice = error.localizedDescription }
+                    }
+                }.disabled(!local.canTogglePlayback(in: room))
+            }
+        }
+    }
 }
 
 private struct QueueView: View {

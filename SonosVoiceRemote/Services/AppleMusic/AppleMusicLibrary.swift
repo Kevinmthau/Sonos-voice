@@ -1,4 +1,5 @@
 import Foundation
+import MediaPlayer
 import MusicKit
 import Observation
 import SonosLAN
@@ -29,12 +30,6 @@ enum LocalPlaylist {
         return .library(id, title: title, musicID: musicID)
     }
 
-    func play(on player: Speaker, order: NativePlaylistOrder, file: URL) async throws {
-        switch self {
-        case .favorite(let item): try await player.playFavorite(item, order: order, file: file)
-        case .library(let id, let title, _): try await player.playApplePlaylist(id, title: title, order: order, file: file)
-        }
-    }
 }
 
 @MainActor @Observable
@@ -47,13 +42,22 @@ final class AppleMusicLibrary {
     private var loaded = false
 
     func connect() async {
-        authorization = await MusicAuthorization.request()
-        if authorization == .authorized { await load() }
+        _ = await MusicAuthorization.request()
+        await load()
+    }
+
+    private func hasLibraryAccess() -> Bool {
+        authorization = MusicAuthorization.currentStatus
+        if authorization == .authorized { return true }
+        playlists = []
+        recentlyAdded = []
+        loaded = false
+        error = nil
+        return false
     }
 
     func load(force: Bool = false) async {
-        authorization = MusicAuthorization.currentStatus
-        guard authorization == .authorized, !loading, !loaded || force else { return }
+        guard hasLibraryAccess(), !loading, !loaded || force else { return }
         loading = true
         defer { loading = false }
         do {
@@ -66,8 +70,11 @@ final class AppleMusicLibrary {
             let recentRequest = recent
             async let lists = Self.libraryPages(playlistRequest)
             async let songs = recentRequest.response()
-            playlists = try await lists
-            if let added = try? await songs { recentlyAdded = Array(added.items) }
+            let fetched = try await lists
+            let added = try? await songs
+            guard hasLibraryAccess() else { return }
+            playlists = fetched
+            if let added { recentlyAdded = Array(added.items) }
             loaded = true
             error = nil
         } catch {
@@ -112,40 +119,155 @@ final class AppleMusicLibrary {
     static func voicePlaylists() async throws -> [LocalPlaylist] {
         guard MusicAuthorization.currentStatus == .authorized else { return [] }
         let lists = try await libraryPages(MusicLibraryRequest<Playlist>())
-        return lists.compactMap { .library(title: $0.name, musicID: $0.id.rawValue, identifiers: identifiers($0)) }
+        let cloudIDs = mediaPlaylistIDs()
+        return lists.compactMap { list in
+            .library(title: list.name, musicID: list.id.rawValue, identifiers: identifiers(list, cloudIDs: cloudIDs))
+        }
     }
 
-    static func dateOrder(_ mode: PlaylistOrder, for item: LocalPlaylist) async throws -> NativePlaylistOrder {
-        guard MusicAuthorization.currentStatus == .authorized else {
-            throw ProbeError("Connect Apple Music in Music to use added dates.")
+    static func matchingPlaylist(for favorite: DirectoryItem, in playlists: [Playlist]) -> Playlist? {
+        let cloudIDs = mediaPlaylistIDs()
+        if let favoriteID = favorite.applePlaylistID {
+            let exact = playlists.filter { identifiers($0, cloudIDs: cloudIDs).contains(favoriteID) }
+            if !exact.isEmpty { return exact.count == 1 ? exact[0] : nil }
         }
-        let playlists = try await libraryPages(MusicLibraryRequest<Playlist>())
-        let matched = playlists.filter { identifiers($0).contains(item.sortKey) }
-        guard matched.count == 1, let playlist = matched.first else { throw ProbeError("No unique personal playlist matches this selection.") }
-        let entries = try await entries(playlist, library: true)
-        return .matchedEntries(identifiers: entries.map(identifiers), positions: try mode.indices(dates: entries.map(\.libraryAddedDate)))
+        // A local library playlist may expose only a device-specific numeric ID.
+        // Only a unique title can bridge such an item to a Sonos favorite.
+        let named = playlists.filter { $0.name.compare(favorite.title, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame }
+        guard named.count == 1, let match = named.first else { return nil }
+        if let favoriteID = favorite.applePlaylistID {
+            // A single playlist can have both a private p. ID and a shared pl. ID.
+            let conflicts = identifiers(match, cloudIDs: cloudIDs).compactMap(ApplePlaylistID.init).contains {
+                $0.value.hasPrefix("p.") == favoriteID.hasPrefix("p.")
+            }
+            if conflicts { return nil }
+        }
+        return match
+    }
+
+    static func playbackEntries(for item: LocalPlaylist) async throws -> [Playlist.Entry] {
+        guard MusicAuthorization.currentStatus == .authorized else { return [] }
+        let lists = try await libraryPages(MusicLibraryRequest<Playlist>())
+        let playlist: Playlist?
+        switch item {
+        case .favorite(let favorite):
+            playlist = matchingPlaylist(for: favorite, in: lists)
+        case .library(let id, _, let musicID):
+            let cloudIDs = mediaPlaylistIDs()
+            let matches = lists.filter { $0.id.rawValue == musicID || identifiers($0, cloudIDs: cloudIDs).contains(id.value) }
+            playlist = matches.count == 1 ? matches[0] : nil
+        }
+        guard let playlist else { return [] }
+        return try await entries(playlist, library: true)
     }
 
     static func identifiers(_ playlist: Playlist) -> Set<String> {
+        identifiers(playlist, cloudIDs: persistentID(playlist.id.rawValue) == nil ? [:] : mediaPlaylistIDs())
+    }
+
+    private static func identifiers(_ playlist: Playlist, cloudIDs: [UInt64: String]) -> Set<String> {
         var ids: Set<String> = [playlist.id.rawValue]
+        if let localID = persistentID(playlist.id.rawValue), let cloudID = cloudIDs[localID] { ids.insert(cloudID) }
+        ids.formUnion(PlaybackParameters(playlist.playParameters)?.serviceIDs(kind: "playlist") ?? [])
         if let url = playlist.url, url.host?.lowercased() == "music.apple.com", url.pathComponents.contains("playlist") {
             ids.insert(url.lastPathComponent)
         }
         return ids
     }
 
-    static func identifiers(_ entry: Playlist.Entry) -> Set<String> {
-        guard case .song(let song) = entry.item else { return [] }
-        return identifiers(song)
+    private static func mediaPlaylistIDs() -> [UInt64: String] {
+        guard MPMediaLibrary.authorizationStatus() == .authorized else { return [:] }
+        var ids: [UInt64: String] = [:]
+        for case let playlist as MPMediaPlaylist in MPMediaQuery.playlists().collections ?? [] {
+            if let id = playlist.cloudGlobalID, ApplePlaylistID(id) != nil { ids[playlist.persistentID] = id }
+        }
+        return ids
     }
 
-    static func identifiers(_ song: Song) -> Set<String> {
-        var ids: Set<String> = [song.id.rawValue]
+    nonisolated static func identifiers(_ entry: Playlist.Entry) -> Set<String> {
+        if case .song(let song) = entry.item { return identifiers(song) }
+        return PlaybackParameters(entry.playParameters)?.serviceIDs(kind: "song") ?? []
+    }
+
+    nonisolated static func identifiers(_ song: Song) -> Set<String> {
+        var ids = PlaybackParameters(song.playParameters)?.serviceIDs(kind: "song") ?? []
+        if song.id.rawValue.hasPrefix("i.") { ids.insert(song.id.rawValue) }
         if let url = song.url, url.host?.lowercased() == "music.apple.com" {
             if let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "i" })?.value {
                 ids.insert(id)
             } else if url.pathComponents.contains("song") { ids.insert(url.lastPathComponent) }
         }
         return ids
+    }
+
+    nonisolated static func playbackTracks(_ entries: [Playlist.Entry],
+        lookupStoreIDs: (Set<UInt64>) -> [UInt64: String] = mediaStoreIDs) async -> [ApplePlaylistTrack] {
+        let serviceIDs = entries.map(identifiers)
+        let localIDs: [UInt64?] = zip(entries, serviceIDs).map { entry, ids in
+            guard ids.isEmpty, case .song(let song) = entry.item,
+                  PlaybackParameters(song.playParameters)?.isLibrary == true else { return nil }
+            return persistentID(song.id.rawValue)
+        }
+        let needed = Set(localIDs.compactMap { $0 })
+        let storeIDs = needed.isEmpty ? [:] : lookupStoreIDs(needed)
+        return entries.indices.map { index in
+            var ids = serviceIDs[index]
+            if let localID = localIDs[index], let id = storeIDs[localID] { ids.insert(id) }
+            return ApplePlaylistTrack(identifiers: ids, title: entries[index].title, artist: entries[index].artistName)
+        }
+    }
+
+    nonisolated private static func mediaStoreIDs(_ needed: Set<UInt64>) -> [UInt64: String] {
+        guard MPMediaLibrary.authorizationStatus() == .authorized else { return [:] }
+        var found: [UInt64: String] = [:]
+        var unseen = needed
+        func collect(_ items: [MPMediaItem]) {
+            for song in items where unseen.remove(song.persistentID) != nil {
+                let id = song.playbackStoreID
+                if let parsed = UInt64(id), parsed > 0 { found[song.persistentID] = id }
+                if unseen.isEmpty { return }
+            }
+        }
+        collect(MPMediaQuery.songs().items ?? [])
+        if !unseen.isEmpty {
+            // Playlist members can exist without being added to the Songs collection.
+            for playlist in MPMediaQuery.playlists().collections ?? [] {
+                collect(playlist.items)
+                if unseen.isEmpty { break }
+            }
+        }
+        return found
+    }
+
+    // MusicKit encodes some MediaPlayer persistent IDs as signed decimal numbers.
+    nonisolated static func persistentID(_ id: String) -> UInt64? {
+        UInt64(id) ?? Int64(id).map(UInt64.init(bitPattern:))
+    }
+}
+
+/// MusicKit exposes playParams through Codable. MediaPlayer persistent IDs can also
+/// be positive decimals, so only accept numeric service IDs from catalog context.
+private struct PlaybackParameters: Decodable {
+    let kind: String
+    let id: String?
+    let isLibrary: Bool?
+    let libraryId: String?
+    let catalogId: String?
+    let globalId: String?
+
+    init?(_ parameters: PlayParameters?) {
+        guard let parameters, let data = try? JSONEncoder().encode(parameters),
+              let fields = try? JSONDecoder().decode(Self.self, from: data) else { return nil }
+        self = fields
+    }
+
+    func serviceIDs(kind expected: String) -> Set<String> {
+        guard kind == expected else { return [] }
+        var values = [libraryId, catalogId]
+        if kind == "playlist" { values.append(globalId) }
+        if let id, isLibrary != true || id.hasPrefix("i.") || ApplePlaylistID(id) != nil {
+            values.append(id)
+        }
+        return Set(values.compactMap { $0 }.filter { !$0.isEmpty && $0 != "0" })
     }
 }

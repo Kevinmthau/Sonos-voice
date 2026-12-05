@@ -64,11 +64,7 @@ final class LocalFirstSonosController: SonosControlling {
     }
     private func command(_ action: TransportCommand, room: SonosRoom?) async throws -> SonosCommandResult {
         let (group, _) = try target(room)
-        try await local.withChange {
-            let speaker = try await local.coordinator(for: group)
-            guard useLocal else { throw CancellationError() }
-            try await speaker.control(action, group: group)
-        }
+        try await local.control(action, in: group, enabled: { self.useLocal })
         return await result("\(action.rawValue) in \(group.name).")
     }
     func play(room: SonosRoom?, query: String?) async throws -> SonosCommandResult {

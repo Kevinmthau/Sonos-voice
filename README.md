@@ -17,6 +17,8 @@ Each push to `main` starts the **Internal TestFlight** Xcode Cloud workflow. It 
 
 Native playback and queue restoration were verified on Sonos hardware. The speaker continued playing after the controller quit. [LAN test instructions](docs/local-playback.md)
 
+If Sonos rejects a personal playlist, **Connect Apple Music** gives the app access to the individual songs. It can then load them directly onto the speaker in the selected order. For a large playlist, playback starts with the first group of songs. Keep the app open while the remaining songs are added to the speaker’s queue.
+
 ## Apple Music and accounts
 
 **Connect Apple Music** requests read-only library access. The app browses personal playlists, recently added songs, albums, artists and catalog search results. Opening a playlist offers original, reverse and shuffle orders, plus library-added date orders when dates are available. Unknown dates sort last. The app remembers the preference per playlist. Library edits and iPhone audio playback are outside this flow.
@@ -47,4 +49,4 @@ swift run --package-path Packages/SonosLAN sonos-probe rooms
 xcodebuild test -project SonosVoiceRemote.xcodeproj -scheme SonosVoiceRemote -destination 'platform=iOS Simulator,name=iPhone 17,OS=latest'
 ```
 
-The shared Xcode scheme runs the app and speaker-package regressions together. Hosted tests use simulated speakers. SwiftPM also runs the protocol tests independently on the Mac. [Original architecture audit](docs/architecture.md) · [Protocol details, recovery and live test procedure](docs/local-playback.md)
+The shared Xcode scheme runs the app and speaker-package regressions together. Hosted tests use simulated speakers. SwiftPM also runs the protocol tests independently on the Mac. [Playback architecture](docs/architecture.md) · [Protocol details, recovery and live test procedure](docs/local-playback.md)

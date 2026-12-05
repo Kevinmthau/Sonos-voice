@@ -1,6 +1,24 @@
 # Sonos Voice Remote architecture
 
-## Starting point
+## Current playback path
+
+MusicKit reads the iPhone's library and supplies playlist entries, catalog identifiers and sorting information. Sonos owns the queue, the linked streaming account and the audio stream. A favorite can play with the iPhone's library access turned off.
+
+| Component | Responsibility |
+| --- | --- |
+| `PlaylistDetail` and `AppleMusicLibrary` | Present the selected room, order and available preview. Preserve each occurrence of a repeated song and carry both library and catalog identifiers into playback preparation. |
+| `LocalSystem` | Track the selected room and its group coordinator. Opening a favorite or a MusicKit playlist uses the same preparation path. It reads the coordinator's queue and favorites, resolves a native resource or matching queue entries, and presents a confirmation naming the affected rooms. Voice resolves the spoken title and uses the same execution path. |
+| `Speaker` and `QueueTrial` in `SonosLAN` | Revalidate the group, source and queue revision. Save the pre-playback state, select the coordinator's queue, enqueue the playlist, verify the added range, apply the requested order and start the first track. Queue and AVTransport actions both operate on the same speaker. |
+| `TrialFile` and recovery history | Persist each intended mutation and its receipt locally. Restore verifies the queue revision and track identities before removing an appended range or moving tracks. A station or live input can be reselected at its current position. |
+| `LocalFirstSonosController` | Route voice and transport commands to the LAN or the configured cloud controller. Spotify Connect, Sonos cloud authentication and OpenAI transcription have separate service clients. |
+
+The selected audio source and the contents of the default queue are independent. A speaker can report a paused station while its queue still contains Apple Music tracks. This was the state observed in Great Room for the reported failure. The original enqueue sequence sent `AddURI` before selecting the queue. The current sequence records the input change first and checks that the speaker selected the queue before sending the playlist.
+
+A speaker's explicit error 800 and a lost network response have different consequences. After an explicit 800 the controller can try the advertised AVTransport enqueue action once, after checking that the queue revision and contents still match. A lost response may mean the speaker already added the playlist. The controller keeps the recovery record and avoids submitting the same playlist again in that transaction. [AVTransport enqueue action and response fields](https://github.com/svrooij/sonos-api-docs/blob/master/docs/services/av-transport.md#addmultipleuristoqueue)
+
+Some personal playlists also return 800 through AVTransport. With library access, the iPhone can resolve each song occurrence using MusicKit and MediaPlayer’s playback store IDs. After verifying that the playlist request added nothing, the speaker receives the songs in the chosen order, in batches of up to 16. Playback begins after the first batch is verified. Each later batch uses the preceding queue revision. Reading back each new range confirms the song IDs and preserves duplicates. The recovery journal covers all accepted batches so a restore can remove the whole appended range.
+
+## Original architecture audit
 
 The audit covers commit `a07f45b`. The Xcode project builds one SwiftUI iPhone app targeting iOS 17+ and one hosted XCTest target. It has no package dependencies. The repository contains the client for the external Sonos authentication broker. The earlier web app and server functions are absent from this revision.
 

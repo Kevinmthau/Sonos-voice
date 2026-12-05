@@ -2,6 +2,7 @@ import Foundation
 import Network
 import Observation
 import SonosLAN
+import UIKit
 
 struct SavedTrial: Identifiable {
     let file: URL
@@ -17,17 +18,64 @@ struct RoomPreset: Codable, Identifiable {
     let members: Set<String>
 }
 
+struct PlaylistPlayback {
+    let source: LocalPlaylist
+    let mode: PlaylistOrder
+    let nativeOrder: NativePlaylistOrder
+    let fallbackTracks: [ApplePlaylistTrack]
+
+    init(source: LocalPlaylist, mode: PlaylistOrder, tracks: [ApplePlaylistTrack], positions: [Int]) throws {
+        guard positions.sorted() == Array(tracks.indices) else { throw ProbeError("The playlist order changed. Open the playlist again.") }
+        self.source = source
+        self.mode = mode
+        fallbackTracks = positions.map { tracks[$0] }
+        switch mode {
+        case .original: nativeOrder = .original
+        case .reverse: nativeOrder = .reverse
+        case .shuffle where tracks.isEmpty: nativeOrder = .shuffle
+        case .shuffle, .newest, .oldest:
+            guard !tracks.isEmpty else { throw ProbeError("Load the playlist in Apple Music to use this order.") }
+            nativeOrder = .matchedEntries(identifiers: tracks.map(\.identifiers), positions: positions)
+        }
+    }
+
+    var fallbackMessage: String {
+        guard !fallbackTracks.isEmpty else { return "" }
+        let unresolved = fallbackTracks.filter { $0.identifiers.isEmpty }.count
+        if unresolved > 0 {
+            return " Apple Music could not identify \(unresolved) of \(fallbackTracks.count) tracks. Sonos will need to open the playlist directly."
+        }
+        return " If Sonos cannot open the playlist, it will load the \(fallbackTracks.count) tracks from Apple Music in the same order."
+    }
+
+    var displayName: String {
+        switch source {
+        case .favorite(let favorite): return "the Sonos favorite “\(favorite.title)”"
+        case .library: return source.title
+        }
+    }
+
+    func play(on player: Speaker, file: URL, progress: @escaping PlaylistProgressHandler) async throws {
+        switch source {
+        case .favorite(let item):
+            try await player.playFavorite(item, order: nativeOrder, fallbackTracks: fallbackTracks, file: file, progress: progress)
+        case .library(let id, let title, _):
+            try await player.playApplePlaylist(id, title: title, order: nativeOrder, fallbackTracks: fallbackTracks, file: file, progress: progress)
+        }
+    }
+}
+
 enum TrialRequest: Identifiable {
     case reverse(QueueSnapshot)
-    case playlist(QueueSnapshot, LocalPlaylist, NativePlaylistOrder, String)
+    case playlist(QueueSnapshot, PlaylistPlayback)
     case rearrange(QueueSnapshot, [Int])
     case observedPlaylist(QueueSnapshot, [Set<String>], [Int], String)
     case restore(SavedTrial)
-    case groupedPlaylist(QueueSnapshot, Set<String>, [String], LocalPlaylist, NativePlaylistOrder, String)
+    case groupedPlaylist(QueueSnapshot, Set<String>, [String], PlaylistPlayback)
 
     var group: RoomGroup {
         switch self {
-        case .reverse(let s), .playlist(let s, _, _, _), .rearrange(let s, _), .observedPlaylist(let s, _, _, _), .groupedPlaylist(let s, _, _, _, _, _): return s.group
+        case .reverse(let s), .playlist(let s, _), .rearrange(let s, _), .observedPlaylist(let s, _, _, _), .groupedPlaylist(let s, _, _, _): return s.group
         case .restore(let trial): return trial.group
         }
     }
@@ -45,18 +93,21 @@ enum TrialRequest: Identifiable {
         let rooms = group.roomNames.joined(separator: ", ")
         switch self {
         case .reverse(let s): return "Save the queue, reverse all \(s.listing.items.count) tracks, and play in \(rooms) at the current volume?"
-        case .playlist(let s, let item, _, let order): return playlistMessage(item.title, snapshot: s, order: order)
+        case .playlist(let s, let playback): return playlistMessage(playback.displayName, snapshot: s, order: playback.mode.title) + playback.fallbackMessage
         case .observedPlaylist(_, let ids, _, let title): return "Save the original queue, move the \(ids.count) tracks from \(title) to the end in the selected order, and start playback in \(rooms)?"
         case .rearrange: return "Save the original queue and apply this track order in \(rooms)?"
-        case .groupedPlaylist(_, _, let names, let item, _, let order):
-            return "Group \(names.joined(separator: ", ")) with \(group.name), switch those rooms to the coordinator’s playback, and start \(item.title) in \(order.lowercased())? Restoring the queue retains the new group."
-        case .restore: return "Restore the saved queue and playback in \(rooms)? A live input resumes at its current position."
+        case .groupedPlaylist(_, _, let names, let playback):
+            return "Group \(names.joined(separator: ", ")) with \(group.name), switch those rooms to the coordinator’s playback, and start \(playback.displayName) in \(playback.mode.title.lowercased())? Restoring the queue retains the new group." + playback.fallbackMessage
+        case .restore: return "Restore the saved queue and playback in \(rooms)? A radio station may return on a different track."
         }
     }
     private func playlistMessage(_ title: String, snapshot: QueueSnapshot, order: String) -> String {
         var message = "Play \(title) in \(group.roomNames.joined(separator: ", ")) in \(order.lowercased())? Your previous queue is saved."
         if !snapshot.hasSelectedQueue, !snapshot.transport.source.isEmpty {
             message += " This switches the room away from its current input."
+            if snapshot.transport.source.hasPrefix("x-sonosapi-radio:") {
+                message += " Restoring the station may start a different track."
+            }
         }
         return message
     }
@@ -65,6 +116,13 @@ enum TrialRequest: Identifiable {
 private struct CachedMusic: Codable, Equatable {
     let title: String?
     let artist: String?
+}
+
+struct PlaylistLoadProgress {
+    let group: RoomGroup
+    let title: String
+    let added: Int
+    let total: Int
 }
 
 @MainActor @Observable
@@ -88,6 +146,9 @@ final class LocalSystem {
     private(set) var presets: [RoomPreset]
     private(set) var online = false
     private(set) var busy = false
+    private(set) var playlistProgress: PlaylistLoadProgress?
+    private var changingPlaylistTransport = false
+    @ObservationIgnored private var playlistTransportTask: Task<Void, Error>?
     private(set) var loading = false
     private(set) var observed = Date()
     var notice: String?
@@ -95,6 +156,7 @@ final class LocalSystem {
     var seed: String { didSet { defaults.set(seed, forKey: "localSonos.seed") } }
     private var selectionVersion = UUID()
     private var reads = 0
+    private var changeVersion = 0
     @ObservationIgnored private var selectionTask: Task<Void, Never>?
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
 
@@ -258,12 +320,13 @@ final class LocalSystem {
         snapshot = nil
         groupVolume = nil
         favorites = []
-        let task = Task { await loadSelection(group, version: version) }
+        let change = changeVersion
+        let task = Task { await loadSelection(group, version: version, change: change) }
         selectionTask = task
         return task
     }
 
-    private func loadSelection(_ group: RoomGroup, version: UUID) async {
+    private func loadSelection(_ group: RoomGroup, version: UUID, change: Int) async {
         do {
             let player = try await coordinator(for: group)
             async let captured = player.snapshot(group)
@@ -273,18 +336,20 @@ final class LocalSystem {
             guard version == selectionVersion else { return }
             if let contents { favorites = contents }
             let latest = try await captured
-            guard version == selectionVersion, !busy else { return }
+            guard version == selectionVersion, change == changeVersion else { return }
             snapshot = latest
             states[selectedID] = latest.transport
             rememberMusic(latest.transport, room: selectedID)
             observed = Date()
             let level = try? await volume
-            guard version == selectionVersion, !busy else { return }
+            guard version == selectionVersion, change == changeVersion else { return }
             groupVolume = level
-        } catch { if version == selectionVersion { notice = error.localizedDescription } }
+        } catch { if version == selectionVersion, change == changeVersion { notice = error.localizedDescription } }
     }
 
     func refreshRooms() async {
+        guard online, !busy else { return }
+        let change = changeVersion
         let session = self.session
         let current = groups
         await withTaskGroup(of: (String, TransportState?, Int?).self) { work in
@@ -299,7 +364,7 @@ final class LocalSystem {
                 }
             }
             for await (id, state, volume) in work {
-                guard groups == current, !busy else { continue }
+                guard online, groups == current, changeVersion == change else { continue }
                 if let state {
                     states[id] = state
                     rememberMusic(state, room: id)
@@ -326,15 +391,26 @@ final class LocalSystem {
             tasks.addTask {
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(12)) } catch { return }
-                    await self.updateSelected(player, group: group)
+                    await self.updateSelected(player, group: group, pollPlayback: true)
                 }
             }
             await tasks.waitForAll()
         }
     }
 
-    private func updateSelected(_ player: Speaker, group: RoomGroup) async {
-        guard !busy, online, group.coordinator.id == selectedID else { return }
+    private func updateSelected(_ player: Speaker, group: RoomGroup, pollPlayback: Bool = false) async {
+        guard online, group.coordinator.id == selectedID else { return }
+        if busy {
+            if pollPlayback, !changingPlaylistTransport, playlistProgress?.group.coordinator.id == player.id {
+                let change = changeVersion
+                let sequence = reads
+                if let live = try? await player.transport(), online, !changingPlaylistTransport,
+                   change == changeVersion, sequence == reads, playlistProgress?.group.coordinator.id == player.id {
+                    publish(live, in: player.id)
+                }
+            }
+            return
+        }
         reads += 1
         let sequence = reads
         let version = selectionVersion
@@ -360,26 +436,38 @@ final class LocalSystem {
         }
     }
 
-    func withChange<T>(_ action: () async throws -> T) async throws -> T {
+    func withChange<T>(mutatesSpeaker: Bool = true, _ action: () async throws -> T) async throws -> T {
         guard !busy else { throw ProbeError("Wait for the current Sonos change to finish.") }
+        if mutatesSpeaker {
+            changeVersion += 1
+            reads += 1
+        }
         busy = true
         defer { busy = false }
         return try await action()
     }
 
-    func run(_ action: () async throws -> Void) async {
-        do { try await withChange(action) } catch { notice = error.localizedDescription }
+    func run(mutatesSpeaker: Bool = true, _ action: () async throws -> Void) async {
+        do { try await withChange(mutatesSpeaker: mutatesSpeaker, action) } catch { notice = error.localizedDescription }
     }
 
     func prepare(_ make: (QueueSnapshot) throws -> TrialRequest) async {
+        await prepareRequest { _, snapshot in try make(snapshot) }
+    }
+
+    private func prepareRequest(_ make: (Speaker, QueueSnapshot) async throws -> TrialRequest) async {
         guard let roomID = selectedMember?.id else { notice = "Choose an available Sonos room first."; return }
         if !online { await discover(force: true) }
         guard online else { return }
         guard selectedMemberID == roomID, let group = selected else { notice = "The room went offline. Choose an available room."; return }
-        await run {
-            let fresh = try await coordinator(for: group).snapshot(group)
+        await run(mutatesSpeaker: false) {
+            let player = try await coordinator(for: group)
+            let fresh = try await player.snapshot(group)
+            let request = try await make(player, fresh)
+            guard online, selected == group, selectedMemberID == roomID else {
+                throw ProbeError("The selected room changed. Choose a room and try again.")
+            }
             snapshot = fresh
-            let request = try make(fresh)
             let reason: String?
             switch request {
             case .reverse: reason = fresh.reverseUnavailable
@@ -391,24 +479,38 @@ final class LocalSystem {
         }
     }
 
-    func preparePlaylist(title: String, musicID: String, playlistIDs: Set<String>, entries: [Set<String>], positions: [Int], order: PlaylistOrder) async {
-        await prepare { snapshot in
-            let native: NativePlaylistOrder
-            switch order {
-            case .original: native = .original
-            case .reverse: native = .reverse
-            case .shuffle where entries.isEmpty: native = .shuffle
-            case .shuffle, .newest, .oldest:
-                guard !entries.isEmpty, positions.count == entries.count else { throw ProbeError("Wait for the playlist order to load.") }
-                native = .matchedEntries(identifiers: entries, positions: positions)
+    func preparePlaylist(title: String, musicID: String, playlistIDs: Set<String>, tracks: [ApplePlaylistTrack],
+                         positions: [Int], order: PlaylistOrder, preferredFavorite: DirectoryItem? = nil,
+                         uniqueLibraryTitle: Bool = false) async {
+        await prepareRequest { player, snapshot in
+            func request(_ source: LocalPlaylist) throws -> TrialRequest {
+                .playlist(snapshot, try PlaylistPlayback(source: source, mode: order, tracks: tracks, positions: positions))
             }
-            let matches = favorites.filter { $0.applePlaylistID.map(playlistIDs.contains) == true }
-            if matches.count == 1 { return .playlist(snapshot, .favorite(matches[0]), native, order.title) }
+            let currentFavorites = try await player.applePlaylistFavorites()
+            if let preferredFavorite {
+                if let exact = currentFavorites.first(where: { $0.id == preferredFavorite.id && $0.identity == preferredFavorite.identity }) {
+                    return try request(.favorite(exact))
+                }
+                // A favorite from another household can be matched by its provider ID.
+                // An opaque URI belongs to the speaker that advertised it.
+                guard let id = preferredFavorite.applePlaylistID, playlistIDs.contains(id) else {
+                    throw ProbeError("This saved favorite is unavailable in \(snapshot.group.name). Choose a favorite for this room or open the playlist in your Apple Music library.")
+                }
+            }
+            let matches: [DirectoryItem]
+            if uniqueLibraryTitle, !playlistIDs.contains(where: { ApplePlaylistID($0) != nil }) {
+                matches = currentFavorites.filter { $0.title.localizedCaseInsensitiveCompare(title) == .orderedSame }
+            } else {
+                matches = currentFavorites.filter { $0.applePlaylistID.map(playlistIDs.contains) == true }
+            }
+            if matches.count > 1 { throw ProbeError("This playlist is saved more than once in Sonos. Choose the favorite for the Apple Music account you want.") }
+            if let favorite = matches.first { return try request(.favorite(favorite)) }
+            let entries = tracks.map(\.identifiers)
             if snapshot.observedSlots(for: entries) != nil, positions.count == entries.count {
                 return .observedPlaylist(snapshot, entries, positions, title)
             }
             if let reference = LocalPlaylist.library(title: title, musicID: musicID, identifiers: playlistIDs) {
-                return .playlist(snapshot, reference, native, order.title)
+                return try request(reference)
             }
             throw ProbeError("Apple Music did not supply a Sonos playlist reference. Save this playlist to Sonos Favorites and refresh Music.")
         }
@@ -416,14 +518,18 @@ final class LocalSystem {
 
     func execute(_ request: TrialRequest) async {
         await run {
+            // Large playlists can take longer to enqueue than the phone's auto-lock interval.
+            let previousIdleTimer = UIApplication.shared.isIdleTimerDisabled
+            UIApplication.shared.isIdleTimerDisabled = true
+            defer { UIApplication.shared.isIdleTimerDisabled = previousIdleTimer }
             let player = try await coordinator(for: request.group)
             switch request {
             case let .reverse(s): try await player.reverse(file: save(s))
-            case let .playlist(s, item, order, _): try await item.play(on: player, order: order, file: save(s))
+            case let .playlist(s, playback): try await play(playback, on: player, from: s)
             case let .observedPlaylist(s, ids, positions, _): try await player.playObservedPlaylist(identifiers: ids, positions: positions, file: save(s))
             case let .rearrange(s, positions): try await player.rearrange(file: save(s), positions: positions)
             case let .restore(trial): try await player.restore(file: trial.file)
-            case let .groupedPlaylist(before, members, _, item, order, _):
+            case let .groupedPlaylist(before, members, _, playback):
                 let current = try await player.snapshot(before.group)
                 guard current.listing.updateID == before.listing.updateID, current.transport.source == before.transport.source,
                       current.transport.state == before.transport.state else { throw ProbeError("The coordinator changed since confirmation.") }
@@ -432,7 +538,7 @@ final class LocalSystem {
                     throw ProbeError("The new group is unavailable.")
                 }
                 let fresh = try await player.snapshot(grouped)
-                try await item.play(on: player, order: order, file: save(fresh))
+                try await play(playback, on: player, from: fresh)
             }
         }
         reloadRecoveries()
@@ -441,9 +547,75 @@ final class LocalSystem {
         await refreshRooms()
     }
 
+    private func play(_ playback: PlaylistPlayback, on player: Speaker, from saved: QueueSnapshot) async throws {
+        let title = playback.source.title
+        let group = saved.group
+        do {
+            try await playback.play(on: player, file: save(saved)) { added, total, initial in
+                await self.updateProgress(group: group, title: title, added: added, total: total, initial: initial)
+            }
+        } catch {
+            playlistProgress = nil
+            _ = await playlistTransportTask?.result
+            throw error
+        }
+        // Finish a listener's last pause/resume before releasing the queue for a new operation.
+        _ = await playlistTransportTask?.result
+        playlistProgress = nil
+    }
+
+    private func updateProgress(group: RoomGroup, title: String, added: Int, total: Int, initial: TransportState?) {
+        playlistProgress = PlaylistLoadProgress(group: group, title: title, added: added, total: total)
+        if let initial {
+            if selectedID == group.coordinator.id { snapshot = nil }
+            publish(initial, in: group.coordinator.id)
+        }
+    }
+
+    private func publish(_ live: TransportState, in roomID: String) {
+        states[roomID] = live
+        rememberMusic(live, room: roomID)
+        if selectedID == roomID { observed = Date() }
+    }
+
+    func canTogglePlayback(in roomID: String) -> Bool {
+        guard online, !changingPlaylistTransport else { return false }
+        if !busy { return true }
+        guard let progress = playlistProgress, progress.group.coordinator.id == roomID else { return false }
+        return progress.added < progress.total && states[roomID]?.source == "x-rincon-queue:\(roomID)#0"
+    }
+
+    func control(_ command: TransportCommand, in group: RoomGroup, enabled: @escaping @MainActor () -> Bool = { true }) async throws {
+        guard busy, let progress = playlistProgress, progress.added < progress.total, progress.group.coordinator.id == group.coordinator.id,
+              command == .play || command == .pause else {
+            try await withChange {
+                let player = try await coordinator(for: group)
+                guard enabled() else { throw CancellationError() }
+                try await player.control(command, group: group)
+            }
+            return
+        }
+        guard !changingPlaylistTransport else { throw ProbeError("Wait for the current playback command to finish.") }
+        reads += 1
+        changingPlaylistTransport = true
+        defer { changingPlaylistTransport = false; playlistTransportTask = nil }
+        let task = Task {
+            let player = try await coordinator(for: progress.group)
+            let live = try await player.transport()
+            guard online, playlistProgress?.group == progress.group, enabled() else { throw CancellationError() }
+            guard live.source == "x-rincon-queue:\(player.id)#0" else { throw ProbeError("The room switched away from this playlist.") }
+            try await player.control(command, group: progress.group)
+            publish(try await player.transport(), in: player.id)
+        }
+        playlistTransportTask = task
+        try await task.value
+    }
+
     func send(_ command: TransportCommand) async {
         guard let group = selected else { return }
-        await run { try await coordinator(for: group).control(command, group: group) }
+        do { try await control(command, in: group) }
+        catch { notice = error.localizedDescription }
+        guard !busy else { return }
         if let player = try? await coordinator(for: group) { await updateSelected(player, group: group) }
     }
 
@@ -529,7 +701,12 @@ extension LocalSystem {
     }
 
     func appleVoicePlaylist(_ query: String, roomID: String?, everywhere: Bool = false,
-                           libraryPlaylists: () async throws -> [LocalPlaylist] = { try await AppleMusicLibrary.voicePlaylists() }) async throws -> SonosCommandResult {
+                            libraryEntries: (LocalPlaylist) async throws -> [(track: ApplePlaylistTrack, date: Date?)] = { item in
+                                let entries = try await AppleMusicLibrary.playbackEntries(for: item)
+                                let tracks = await AppleMusicLibrary.playbackTracks(entries)
+                                return Array(zip(tracks, entries.map(\.libraryAddedDate)))
+                            },
+                            libraryPlaylists: () async throws -> [LocalPlaylist] = { try await AppleMusicLibrary.voicePlaylists() }) async throws -> SonosCommandResult {
         guard canControlVoiceLocally else { throw SonosControllerError.noRoomSelected }
         let id = roomID ?? selectedID
         guard let group = groups.first(where: { $0.members.contains { $0.id == id && !$0.invisible } }) else {
@@ -579,23 +756,25 @@ extension LocalSystem {
         }
         let stored = defaults.string(forKey: "localSonos.playlist.sort.\(item.sortKey)")
         let mode = requestedOrder ?? stored.flatMap(PlaylistOrder.init(rawValue:)) ?? .reverse
-        let order: NativePlaylistOrder
-        switch mode {
-        case .original: order = .original
-        case .reverse: order = .reverse
-        case .shuffle: order = .shuffle
-        case .newest, .oldest:
-            order = try await AppleMusicLibrary.dateOrder(mode, for: item)
+        let entries: [(track: ApplePlaylistTrack, date: Date?)]
+        do {
+            entries = try await libraryEntries(item)
+        } catch {
+            try Task.checkCancellation()
+            if mode == .newest || mode == .oldest { throw error }
+            entries = []
         }
+        let positions = try mode.indices(dates: entries.map(\.date))
+        let playback = try PlaylistPlayback(source: item, mode: mode, tracks: entries.map(\.track), positions: positions)
         let fresh = try await player.snapshot(group)
         if let reason = fresh.playlistTrialUnavailable { throw ProbeError(reason) }
         if everywhere {
             let members = try await player.groups().flatMap(\.members).filter { !$0.invisible }
             guard canControlVoiceLocally else { throw CancellationError() }
-            confirmation = .groupedPlaylist(fresh, Set(members.map(\.id)), members.map(\.name).sorted(), item, order, mode.title)
+            confirmation = .groupedPlaylist(fresh, Set(members.map(\.id)), members.map(\.name).sorted(), playback)
         } else {
             guard canControlVoiceLocally else { throw CancellationError() }
-            confirmation = .playlist(fresh, item, order, mode.title)
+            confirmation = .playlist(fresh, playback)
         }
         return SonosCommandResult(message: "Confirm \(item.title) in \(group.name).", updatedRooms: [])
     }
