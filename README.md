@@ -29,7 +29,7 @@ Local Sonos playback and favorites require no broker, Apple developer-token serv
 
 The app discovers coordinators, supports individual and group volume, grouping, ungrouping and saved group configurations. Foreground AVTransport events refresh the selected room. The app also reads back state periodically and rediscovers speakers when the network changes.
 
-Voice keeps the existing microphone, transcription, parser and Keychain settings. Use your own room and playlist names in commands such as “play Road Trip in reverse in Office” or “set Office to 20.” Playlist and queue edits display a confirmation before writing. Choose Spotify in Voice settings for Spotify search and Connect playback.
+Voice keeps the existing microphone, transcription, parser and Keychain settings. Use your own room and playlist names in commands such as “play Road Trip in reverse in Office” or “set Office to 20.” Playlist and queue edits display a confirmation before writing. Apple Music voice playback uses a playlist saved in Sonos Favorites and requires a local speaker connection. Choose Spotify in Voice settings for Spotify search and Connect playback, or end a request with “on Spotify.”
 
 The original cloud controller is available when local speakers are unreachable. Set these optional integration values through local Xcode build settings. Store the OpenAI API key in Voice settings. Sonos and Spotify tokens and the OpenAI key use the existing Keychain stores.
 

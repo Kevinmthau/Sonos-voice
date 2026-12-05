@@ -14,7 +14,7 @@ enum AppLogger {
     }()
 
     static func write(_ message: String) {
-        logger.log("\(message, privacy: .public)")
+        logger.log("\(message, privacy: .private)")
     }
 
     static func makeLine(_ message: String, date: Date = Date()) -> String {

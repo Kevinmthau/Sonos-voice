@@ -123,6 +123,7 @@ struct SonosAPIErrorResponse: Decodable {
 
 struct CreateGroupRequest: Encodable {
     let playerIds: [String]
+    let musicContextGroupId: String
 }
 
 struct SetVolumeRequest: Encodable {

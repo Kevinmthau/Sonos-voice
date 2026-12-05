@@ -25,10 +25,10 @@ struct LocalPlaybackView: View {
                 .tabItem { Label("Voice", systemImage: "waveform") }.tag(RemoteTab.voice)
         }
         .task(id: scenePhase) { if scenePhase == .active { await local.followNetwork() } }
-        .task(id: "\(local.selectedID)-\(scenePhase == .active)-\(local.online)") {
-            if scenePhase == .active { await local.monitor() }
+        .task(id: scenePhase == .active && local.online ? local.selected : nil) {
+            if scenePhase == .active && local.online { await local.monitor() }
         }
-        .onChange(of: local.online) { _, _ in Task { await voice.refreshRooms() } }
+        .onChange(of: local.online ? local.groups : []) { _, _ in Task { await voice.refreshRooms() } }
         .alert(item: $session.confirmation) { request in
             Alert(title: Text("\(request.button) in \(request.group.name)?"), message: Text(request.message),
                   primaryButton: .default(Text(request.button)) { Task { await local.execute(request) } }, secondaryButton: .cancel())
@@ -159,7 +159,15 @@ private struct QueueView: View {
                     var positions = Array(s.listing.items.indices)
                     positions.move(fromOffsets: from, toOffset: to)
                     editMode = .inactive
-                    local.confirmation = .rearrange(s, positions)
+                    Task {
+                        await local.prepare { fresh in
+                            guard fresh.group == s.group, fresh.listing.updateID == s.listing.updateID,
+                                  fresh.listing.items == s.listing.items else {
+                                throw ProbeError("The displayed queue changed. Check the order and try again.")
+                            }
+                            return .rearrange(fresh, positions)
+                        }
+                    }
                 }.moveDisabled(s.queueEditUnavailable != nil || local.busy)
             }
         }.navigationTitle("Queue")

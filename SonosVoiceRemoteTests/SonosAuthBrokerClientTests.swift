@@ -63,7 +63,7 @@ final class SonosAuthBrokerClientTests: XCTestCase {
 
         do {
             _ = try await client.handleAuthorizationCallback(
-                URL(string: "sonosvoiceremote://auth/sonos?error=access_denied&error_description=Nope")!,
+                URL(string: "sonosvoiceremote://auth/sonos?state=state-123&error=access_denied&error_description=Nope")!,
                 expectedState: "state-123"
             )
             XCTFail("Expected authenticationRequired error.")
@@ -218,4 +218,181 @@ private extension URLRequest {
         }
         return data
     }
+}
+
+extension SonosAuthBrokerClientTests {
+    func testRefreshKeepsExistingTokenWhenBrokerOmitsReplacement() async throws {
+        let session = makeMockSession { request in
+            Self.response(request: request, statusCode: 200, body: #"{"access_token":"fresh-test-access","expires_in":3600}"#)
+        }
+        let result = try await makeClient(session: session).refresh(refreshToken: "test-old-refresh")
+        XCTAssertEqual(result.refreshToken, "test-old-refresh")
+    }
+
+    func testConcurrentRequestsShareAnExpiredTokenRefresh() async throws {
+        let refreshed = expectation(description: "One refresh for both requests")
+        refreshed.assertForOverFulfill = true
+        let session = makeMockSession { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer new-access")
+            return Self.response(request: request, statusCode: 200, body: #"{"households":[]}"#)
+        }
+        let store = SonosTokenStore(store: .init(service: "test.sonos-shared-refresh.\(UUID())"))
+        defer { store.delete() }
+        store.save(.init(accessToken: nil, refreshToken: "old-refresh", expiresAt: nil))
+        let client = SonosHTTPClient(configuration: .fromAppConfiguration(), session: session, tokenStore: store) { token in
+            XCTAssertEqual(token, "old-refresh")
+            refreshed.fulfill()
+            try await Task.sleep(for: .milliseconds(50))
+            return StoredAuthTokens(accessToken: "new-access", refreshToken: "new-refresh", expiresAt: nil)
+        }
+        async let first: SonosAPIHouseholdsResponse = client.send(path: "households", method: "GET")
+        async let second: SonosAPIHouseholdsResponse = client.send(path: "households", method: "GET")
+        _ = try await (first, second)
+        await fulfillment(of: [refreshed], timeout: 1)
+        XCTAssertEqual(store.load()?.refreshToken, "new-refresh")
+    }
+
+    func testCompletedRefreshCannotRestoreTokensAfterDisconnect() async throws {
+        let started = expectation(description: "Refresh started")
+        let (release, signal) = AsyncStream<Void>.makeStream()
+        let store = SonosTokenStore(store: .init(service: "test.sonos-late-refresh.\(UUID())"))
+        defer { store.delete() }
+        store.save(.init(accessToken: nil, refreshToken: "old-refresh", expiresAt: nil))
+        let client = SonosHTTPClient(configuration: .fromAppConfiguration(), session: makeUnexpectedSession(), tokenStore: store) { _ in
+            started.fulfill()
+            for await _ in release { break }
+            return StoredAuthTokens(accessToken: "late-access", refreshToken: "late-refresh", expiresAt: nil)
+        }
+        let pending = Task { () -> SonosAPIHouseholdsResponse in try await client.send(path: "households", method: "GET") }
+        await fulfillment(of: [started], timeout: 2)
+        await client.replaceTokens(with: nil)
+        signal.finish()
+        do {
+            _ = try await pending.value
+            XCTFail("The disconnected request continued")
+        } catch is CancellationError { }
+        XCTAssertNil(store.load())
+    }
+}
+
+extension SonosAuthBrokerClientTests {
+    func testExternalBrowserSignInConsumesStateOnceAndDisconnectInvalidatesIt() async throws {
+        let exchanged = expectation(description: "One broker exchange")
+        exchanged.assertForOverFulfill = true
+        let session = makeMockSession { request in
+            if request.url?.path.hasSuffix("/exchange") == true {
+                exchanged.fulfill()
+                return Self.response(request: request, statusCode: 200, body: #"{"access_token":"test-access","expires_in":3600}"#)
+            }
+            XCTAssertEqual(request.url?.path, "/households")
+            return Self.response(request: request, statusCode: 200, body: #"{"households":[{"id":"test-household"}]}"#)
+        }
+        let store = SonosTokenStore(store: .init(service: "test.sonos-callback.\(UUID())"))
+        defer { store.delete() }
+        let controller = isolatedController(session: session, store: store)
+
+        func callbackForNewSignIn() async throws -> URL {
+            let issued = await controller.authorizationURL()
+            let url = try XCTUnwrap(issued)
+            let state = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "state" }?.value)
+            return try XCTUnwrap(URL(string: "sonosvoiceremote://auth/sonos?code=test-code&state=\(state)"))
+        }
+        let first = try await callbackForNewSignIn()
+        let result = try await controller.handleAuthorizationCallback(first)
+        XCTAssertTrue(result.isReady)
+        await fulfillment(of: [exchanged], timeout: 1)
+        do {
+            _ = try await controller.handleAuthorizationCallback(first)
+            XCTFail("Completed sign-in was reused")
+        } catch SonosControllerError.authenticationRequired { }
+
+        let canceled = try await callbackForNewSignIn()
+        _ = await controller.disconnect()
+        do {
+            _ = try await controller.handleAuthorizationCallback(canceled)
+            XCTFail("Disconnected sign-in was accepted")
+        } catch SonosControllerError.authenticationRequired { }
+        XCTAssertNil(store.load())
+    }
+
+    func testCloudPlayEverywherePreservesSelectedRoomsMusic() async throws {
+        let recorder = GroupContextRecorder()
+        let session = makeMockSession { request in
+            let body: String
+            switch request.url?.path {
+            case "/households":
+                body = #"{"households":[{"id":"house"}]}"#
+            case "/households/house/groups":
+                let groups = recorder.context == nil
+                    ? #"[{"id":"first","coordinatorId":"a","playerIds":["a"]},{"id":"chosen","coordinatorId":"b","playerIds":["b"]}]"#
+                    : #"[{"id":"all","coordinatorId":"b","playerIds":["a","b"]}]"#
+                body = #"{"players":[{"id":"a","name":"Bedroom"},{"id":"b","name":"Office"}],"groups":\#(groups)}"#
+            case "/households/house/groups/createGroup":
+                let context = try XCTUnwrap(request.testJSONBody?["musicContextGroupId"] as? String)
+                recorder.set(context)
+                body = "{}"
+            case "/groups/all/playback/play": body = "{}"
+            case "/players/a/playerVolume", "/players/b/playerVolume": body = #"{"volume":20}"#
+            default:
+                XCTFail("Unexpected route \(request.url?.path ?? "")")
+                body = "{}"
+            }
+            return Self.response(request: request, statusCode: 200, body: body)
+        }
+        let store = SonosTokenStore(store: .init(service: "test.sonos-context.\(UUID())"))
+        defer { store.delete() }
+        store.save(.init(accessToken: "test", refreshToken: nil, expiresAt: nil))
+        let controller = isolatedController(session: session, store: store)
+        let room = SonosRoom(id: "b", name: "Office", playerID: "b", groupID: "stale", householdID: "house")
+        let result = try await controller.playEverywhere(query: nil, from: room)
+        XCTAssertEqual(recorder.context, "chosen")
+        XCTAssertTrue(result.updatedRooms.allSatisfy { $0.groupID == "all" })
+    }
+
+    func testCloudTransportUsesCurrentGroupAndRejectsAChangedHousehold() async throws {
+        let paused = expectation(description: "Paused the selected player's current group")
+        let session = makeMockSession { request in
+            let body: String
+            switch request.url?.path {
+            case "/households": body = #"{"households":[{"id":"house"}]}"#
+            case "/households/house/groups":
+                body = #"{"players":[{"id":"b","name":"Office"}],"groups":[{"id":"current","coordinatorId":"b","playerIds":["b"]}]}"#
+            case "/players/b/playerVolume": body = #"{"volume":20}"#
+            case "/groups/current/playback/pause":
+                paused.fulfill()
+                body = "{}"
+            default:
+                XCTFail("Unexpected route \(request.url?.path ?? "")")
+                body = "{}"
+            }
+            return Self.response(request: request, statusCode: 200, body: body)
+        }
+        let store = SonosTokenStore(store: .init(service: "test.sonos-transport.\(UUID())"))
+        defer { store.delete() }
+        store.save(.init(accessToken: "test", refreshToken: nil, expiresAt: nil))
+        let controller = isolatedController(session: session, store: store)
+        let moved = SonosRoom(id: "b", name: "Office", playerID: "b", groupID: "stale", householdID: "house")
+        _ = try await controller.pause(room: moved)
+        await fulfillment(of: [paused], timeout: 1)
+        let other = SonosRoom(id: "b", name: "Office", playerID: "b", groupID: "current", householdID: "other")
+        do {
+            _ = try await controller.pauseEverywhere(from: other)
+            XCTFail("Paused a household other than the one selected")
+        } catch SonosControllerError.roomNotFound { }
+    }
+
+    private func isolatedController(session: URLSession, store: SonosTokenStore) -> RealSonosController {
+        let configuration = RealSonosConfiguration(controlBaseURL: URL(string: "https://control.test")!,
+                                                   authBrokerBaseURL: URL(string: "https://broker.test")!,
+                                                   iosCallbackURL: AppConfiguration.defaultSonosCallbackURL, selectedHouseholdID: nil)
+        return RealSonosController(configuration: configuration, session: session,
+                                   defaults: UserDefaults(suiteName: "review-tests.\(UUID())")!, tokenStore: store)
+    }
+}
+
+private final class GroupContextRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+    var context: String? { lock.withLock { value } }
+    func set(_ context: String) { lock.withLock { value = context } }
 }

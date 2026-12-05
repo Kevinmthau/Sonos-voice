@@ -8,6 +8,7 @@ struct SonosCommandResult: Equatable, Sendable {
 enum SonosControllerError: LocalizedError, Sendable {
     case noRoomSelected
     case roomNotFound(String)
+    case unavailableLocalRoom(String)
     case householdNotFound(String)
     case notConfigured(String)
     case authenticationRequired(String)
@@ -20,6 +21,8 @@ enum SonosControllerError: LocalizedError, Sendable {
             return "Select a Sonos room before sending a room-specific command."
         case .roomNotFound(let roomName):
             return "Could not find the room named \(roomName)."
+        case .unavailableLocalRoom(let name):
+            return "The cloud household could not identify the selected \(name) speaker. Refresh Voice and choose a room."
         case .householdNotFound(let householdID):
             return "Could not find the Sonos household \(householdID)."
         case .notConfigured(let message):
@@ -49,7 +52,7 @@ protocol SonosControlling {
     func setVolume(room: SonosRoom?, value: Int) async throws -> SonosCommandResult
     func volumeUp(room: SonosRoom?) async throws -> SonosCommandResult
     func volumeDown(room: SonosRoom?) async throws -> SonosCommandResult
-    func groupEverywhere() async throws -> SonosCommandResult
-    func playEverywhere(query: String?) async throws -> SonosCommandResult
-    func pauseEverywhere() async throws -> SonosCommandResult
+    func groupEverywhere(from room: SonosRoom?) async throws -> SonosCommandResult
+    func playEverywhere(query: String?, from room: SonosRoom?) async throws -> SonosCommandResult
+    func pauseEverywhere(from room: SonosRoom?) async throws -> SonosCommandResult
 }

@@ -182,3 +182,43 @@ private struct ExpectedIntent {
     let volumeValue: Int?
     let scope: IntentScope
 }
+
+extension IntentParserTests {
+    func testSongTitlesDoNotTriggerRoomGroupingOrVolumeCommands() {
+        for title in ["Everywhere by Fleetwood Mac", "Turn Up the Music", "Every Room Is Dark"] {
+            let intent = parser.parse("Play \(title) in Kitchen", availableRooms: rooms, selectedRoom: rooms[1])
+            XCTAssertEqual(intent?.action, .play, title)
+            XCTAssertEqual(intent?.scope, .singleRoom, title)
+            XCTAssertEqual(intent?.targetRoom, "Kitchen", title)
+            XCTAssertEqual(intent?.contentQuery, title.lowercased(), title)
+        }
+    }
+
+    func testEverywhereAndProviderAreSeparateTrailingModifiers() {
+        for command in ["play jazz everywhere on Spotify", "play jazz on Spotify in every room"] {
+            let intent = parser.parse(command, availableRooms: rooms, selectedRoom: rooms[1])
+            XCTAssertEqual(intent?.action, .groupAll)
+            XCTAssertEqual(intent?.contentQuery, "jazz")
+            XCTAssertEqual(intent?.musicProvider, .spotify)
+        }
+    }
+
+    func testExplicitTransportRoomsAndNumberedRoomVolumes() {
+        let numbered = SonosRoom(name: "Bedroom 2")
+        let cases: [(String, SonosAction, Int?)] = [
+            ("set Bedroom 2 to 20", .setVolume, 20),
+            ("turn the volume down in Bedroom 2", .volumeDown, nil),
+            ("pause in Bedroom 2", .pause, nil),
+            ("play in Bedroom 2", .resume, nil)
+        ]
+        for (text, action, level) in cases {
+            let intent = parser.parse(text, availableRooms: rooms + [numbered], selectedRoom: rooms[0])
+            XCTAssertEqual(intent?.action, action, text)
+            XCTAssertEqual(intent?.targetRoom, numbered.name, text)
+            XCTAssertEqual(intent?.volumeValue, level, text)
+        }
+        XCTAssertEqual(parser.parse("pause all", availableRooms: rooms, selectedRoom: rooms[0])?.scope, .allRooms)
+        XCTAssertNil(parser.parse("pause in Kitchen everywhere", availableRooms: rooms, selectedRoom: rooms[0]))
+        XCTAssertEqual(parser.parse("turn it up a little in Kitchen", availableRooms: rooms, selectedRoom: rooms[0])?.action, .volumeUp)
+    }
+}

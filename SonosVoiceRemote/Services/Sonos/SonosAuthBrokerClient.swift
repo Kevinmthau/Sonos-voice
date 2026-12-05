@@ -6,7 +6,7 @@ import UIKit
 protocol SonosAuthBrokerClienting: AnyObject {
     func authorizationURL(state: String) throws -> URL
     func authorize() async throws -> StoredAuthTokens
-    func handleAuthorizationCallback(_ url: URL, expectedState: String?) async throws -> StoredAuthTokens
+    func handleAuthorizationCallback(_ url: URL, expectedState: String) async throws -> StoredAuthTokens
     func refresh(refreshToken: String) async throws -> StoredAuthTokens
     func canHandleAuthorizationCallback(_ url: URL) -> Bool
 }
@@ -98,7 +98,7 @@ final class SonosAuthBrokerClient: NSObject, SonosAuthBrokerClienting {
         return try await handleAuthorizationCallback(callback, expectedState: state)
     }
 
-    func handleAuthorizationCallback(_ url: URL, expectedState: String?) async throws -> StoredAuthTokens {
+    func handleAuthorizationCallback(_ url: URL, expectedState: String) async throws -> StoredAuthTokens {
         guard canHandleAuthorizationCallback(url) else {
             throw SonosControllerError.transportFailure("Received an unexpected Sonos authorization callback URL.")
         }
@@ -106,21 +106,20 @@ final class SonosAuthBrokerClient: NSObject, SonosAuthBrokerClienting {
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let items = components?.queryItems ?? []
 
+        let states = items.filter { $0.name == "state" }
+        guard states.count == 1, states[0].value == expectedState, !expectedState.isEmpty else {
+            throw SonosControllerError.authenticationRequired("Sonos sign-in state did not match. Sign in again to continue.")
+        }
         if let error = items.first(where: { $0.name == "error" })?.value {
             let detail = items.first(where: { $0.name == "error_description" })?.value ?? error
             throw SonosControllerError.authenticationRequired(detail)
-        }
-
-        let returnedState = items.first(where: { $0.name == "state" })?.value
-        if let expectedState, returnedState != expectedState {
-            throw SonosControllerError.authenticationRequired("Sonos sign-in state did not match. Sign in again to continue.")
         }
 
         guard let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
             throw SonosControllerError.authenticationRequired("The Sonos callback did not include an authorization code.")
         }
 
-        return try await exchange(code: code, state: returnedState)
+        return try await exchange(code: code, state: expectedState)
     }
 
     func refresh(refreshToken: String) async throws -> StoredAuthTokens {
@@ -132,7 +131,7 @@ final class SonosAuthBrokerClient: NSObject, SonosAuthBrokerClienting {
             path: "sonos/oauth/refresh",
             body: RefreshRequest(refreshToken: refreshToken)
         )
-        return storedTokens(from: response)
+        return storedTokens(from: response, previousRefreshToken: refreshToken)
     }
 
     func canHandleAuthorizationCallback(_ url: URL) -> Bool {
@@ -209,10 +208,10 @@ final class SonosAuthBrokerClient: NSObject, SonosAuthBrokerClienting {
         return url
     }
 
-    private func storedTokens(from response: BrokerTokenResponse) -> StoredAuthTokens {
+    private func storedTokens(from response: BrokerTokenResponse, previousRefreshToken: String? = nil) -> StoredAuthTokens {
         StoredAuthTokens(
             accessToken: response.accessToken,
-            refreshToken: response.refreshToken,
+            refreshToken: response.refreshToken ?? previousRefreshToken,
             expiresAt: Date().addingTimeInterval(TimeInterval(response.expiresIn))
         )
     }

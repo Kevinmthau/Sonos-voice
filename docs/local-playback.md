@@ -11,7 +11,7 @@ probe=Packages/SonosLAN/.build/debug/sonos-probe
 "$probe" favorites
 ```
 
-Set `room` to a coordinator printed by the probe. Inspecting the group saves the full paginated queue, native track references and original transport state. Choose a fresh snapshot filename for each trial. The snapshot and recovery journal contain private household data and belong in the ignored `.sonos-lab` directory.
+Set `room` to a coordinator printed by the probe. Inspecting the group saves the full paginated queue, native track references and original transport state. Choose a fresh snapshot filename for each trial. Keep snapshots and their adjacent recovery journals together. To undo several edits on the same queue, restore the most recent trial first. The probe uses completed journals to verify each revision before restoring an earlier trial. The snapshot and recovery journal contain private household data and belong in the ignored `.sonos-lab` directory.
 
 ```sh
 room='Office'

@@ -376,6 +376,7 @@ enum SpotifyPlaybackError: LocalizedError, Sendable {
     case invalidAuthorizationCallback(String)
     case noSearchResults(String)
     case noMatchingDevice(roomName: String, availableDeviceNames: [String])
+    case ambiguousDevice(String)
     case restrictedDevice(String)
     case premiumRequired
     case rateLimited
@@ -398,6 +399,8 @@ enum SpotifyPlaybackError: LocalizedError, Sendable {
         case .noMatchingDevice(let roomName, let availableDeviceNames):
             let suffix = availableDeviceNames.isEmpty ? "" : " Available devices: \(availableDeviceNames.joined(separator: ", "))."
             return "\(roomName) is not available as a Spotify Connect device. Open Spotify, choose \(roomName) from devices, then try again.\(suffix)"
+        case .ambiguousDevice(let roomName):
+            return "More than one Spotify device matches \(roomName). Give the devices distinct names and try again."
         case .restrictedDevice(let deviceName):
             return "Spotify Connect says \(deviceName) is restricted. Open Spotify on that device and try again."
         case .premiumRequired:

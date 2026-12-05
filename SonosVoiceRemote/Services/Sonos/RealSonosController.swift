@@ -43,8 +43,10 @@ struct RealSonosConfiguration: Sendable {
 @MainActor
 final class RealSonosController: SonosControlling {
     private let configuration: RealSonosConfiguration
-    private let tokenStore: SonosTokenStore
+    private let httpClient: SonosHTTPClient
     private let authBrokerClient: any SonosAuthBrokerClienting
+    private var authorizationGeneration = UUID()
+    private var externalAuthorizationState: String?
     private let topologyService: SonosTopologyService
     private let commandService: SonosCommandService
 
@@ -52,9 +54,9 @@ final class RealSonosController: SonosControlling {
         configuration: RealSonosConfiguration = .fromAppConfiguration(),
         session: URLSession = .shared,
         defaults: UserDefaults = .standard,
+        tokenStore: SonosTokenStore = SonosTokenStore(),
         authBrokerClient: (any SonosAuthBrokerClienting)? = nil
     ) {
-        let tokenStore = SonosTokenStore()
         let resolvedAuthBrokerClient = authBrokerClient ?? SonosAuthBrokerClient(
             baseURL: configuration.authBrokerBaseURL,
             callbackURL: configuration.iosCallbackURL,
@@ -75,7 +77,7 @@ final class RealSonosController: SonosControlling {
         )
 
         self.configuration = configuration
-        self.tokenStore = tokenStore
+        self.httpClient = httpClient
         self.authBrokerClient = resolvedAuthBrokerClient
         self.topologyService = topologyService
         self.commandService = SonosCommandService(httpClient: httpClient, topologyService: topologyService)
@@ -117,13 +119,18 @@ final class RealSonosController: SonosControlling {
     }
 
     func connect() async throws -> SonosConnectionState {
+        let generation = UUID()
+        authorizationGeneration = generation
+        externalAuthorizationState = nil
         do {
             return try await validateConnection(detail: "Connected to Sonos Control API.")
         } catch let error as SonosControllerError {
             switch error {
             case .authenticationRequired:
+                guard generation == authorizationGeneration else { throw CancellationError() }
                 let tokens = try await authBrokerClient.authorize()
-                tokenStore.save(tokens)
+                guard generation == authorizationGeneration else { throw CancellationError() }
+                await httpClient.replaceTokens(with: tokens)
                 return try await validateConnection(detail: "Sonos authorization completed.")
             default:
                 throw error
@@ -132,7 +139,9 @@ final class RealSonosController: SonosControlling {
     }
 
     func disconnect() async -> SonosConnectionState {
-        tokenStore.delete()
+        authorizationGeneration = UUID()
+        externalAuthorizationState = nil
+        await httpClient.replaceTokens(with: nil)
         topologyService.reset()
 
         return .authenticationRequired(configuration.authenticationMessage)
@@ -154,12 +163,26 @@ final class RealSonosController: SonosControlling {
     }
 
     func authorizationURL() async -> URL? {
-        try? authBrokerClient.authorizationURL(state: UUID().uuidString)
+        let state = UUID().uuidString
+        guard let url = try? authBrokerClient.authorizationURL(state: state) else { return nil }
+        authorizationGeneration = UUID()
+        externalAuthorizationState = state
+        return url
     }
 
     func handleAuthorizationCallback(_ url: URL) async throws -> SonosConnectionState {
-        let tokens = try await authBrokerClient.handleAuthorizationCallback(url, expectedState: nil)
-        tokenStore.save(tokens)
+        // ASWebAuthenticationSession handles its own callback. Only a URL issued for an
+        // external browser can complete through the app's onOpenURL entry point.
+        let states = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.filter { $0.name == "state" }
+        guard let state = externalAuthorizationState, authBrokerClient.canHandleAuthorizationCallback(url),
+              states?.count == 1, states?.first?.value == state else {
+            throw SonosControllerError.authenticationRequired("No matching Sonos sign-in is pending.")
+        }
+        let generation = authorizationGeneration
+        externalAuthorizationState = nil
+        let tokens = try await authBrokerClient.handleAuthorizationCallback(url, expectedState: state)
+        guard authorizationGeneration == generation else { throw CancellationError() }
+        await httpClient.replaceTokens(with: tokens)
         return try await validateConnection(detail: "Sonos authorization completed.")
     }
 
@@ -195,16 +218,16 @@ final class RealSonosController: SonosControlling {
         try await commandService.volumeDown(room: room)
     }
 
-    func groupEverywhere() async throws -> SonosCommandResult {
-        try await commandService.groupEverywhere()
+    func groupEverywhere(from room: SonosRoom?) async throws -> SonosCommandResult {
+        try await commandService.groupEverywhere(from: room)
     }
 
-    func playEverywhere(query: String?) async throws -> SonosCommandResult {
-        try await commandService.playEverywhere(query: query)
+    func playEverywhere(query: String?, from room: SonosRoom?) async throws -> SonosCommandResult {
+        try await commandService.playEverywhere(query: query, from: room)
     }
 
-    func pauseEverywhere() async throws -> SonosCommandResult {
-        try await commandService.pauseEverywhere()
+    func pauseEverywhere(from room: SonosRoom?) async throws -> SonosCommandResult {
+        try await commandService.pauseEverywhere(from: room)
     }
 
     private func validateConnection(detail: String) async throws -> SonosConnectionState {

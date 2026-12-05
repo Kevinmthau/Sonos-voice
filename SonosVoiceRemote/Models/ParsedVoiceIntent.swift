@@ -24,6 +24,11 @@ enum IntentScope: String, Codable {
     }
 }
 
+enum VoiceMusicProvider: String, Codable {
+    case appleMusic = "Apple Music"
+    case spotify = "Spotify"
+}
+
 struct ParsedVoiceIntent: Equatable, Codable {
     let originalTranscript: String
     let action: SonosAction
@@ -31,6 +36,7 @@ struct ParsedVoiceIntent: Equatable, Codable {
     let contentQuery: String?
     let volumeValue: Int?
     let scope: IntentScope
+    var musicProvider: VoiceMusicProvider? = nil
 
     var summary: String {
         var fragments = [

@@ -155,3 +155,46 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertTrue(fixture.mutations.isEmpty)
     }
 }
+
+extension QueueTrialTests {
+    func testRestoringLaterTrialsLetsTheOriginalQueueBeRestoredAfterRelaunch() async throws {
+        let fixture = SpeakerFixture()
+        let original = fixture.titles
+        let (player, first) = try await setupTrial(fixture)
+        try await player.reverse(file: first)
+        let afterFirst = fixture.titles
+
+        for index in 0..<2 {
+            let later = directory.appendingPathComponent("later-\(index).json")
+            try TrialFile.save(try await player.snapshot(fixture.group), at: later)
+            try await player.reverse(file: later)
+            try await player.restore(file: later)
+            XCTAssertEqual(fixture.titles, afterFirst)
+        }
+        let relaunched = try await fixture.connect()
+        try await relaunched.restore(file: first)
+        XCTAssertEqual(fixture.titles, original)
+        XCTAssertEqual(fixture.state, "STOPPED")
+        XCTAssertFalse(TrialFile.needsRestore(first))
+    }
+
+    func testIdenticalContentsWithoutACompleteRevisionHistoryCannotAuthorizeRestore() async throws {
+        let fixture = SpeakerFixture()
+        let (player, first) = try await setupTrial(fixture)
+        try await player.reverse(file: first)
+        fixture.revision += 1
+        let later = directory.appendingPathComponent("later.json")
+        try TrialFile.save(try await player.snapshot(fixture.group), at: later)
+        try await player.reverse(file: later)
+        try await player.restore(file: later)
+        let mutations = fixture.mutations
+        do {
+            try await player.restore(file: first)
+            XCTFail("Restored across an unaccounted-for revision")
+        } catch let error as ProbeError {
+            XCTAssertTrue(error.localizedDescription.contains("outside this trial"))
+        }
+        XCTAssertEqual(fixture.mutations, mutations)
+        XCTAssertTrue(TrialFile.needsRestore(first))
+    }
+}

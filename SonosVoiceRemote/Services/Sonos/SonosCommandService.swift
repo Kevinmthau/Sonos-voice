@@ -1,5 +1,6 @@
 import Foundation
 
+@MainActor
 final class SonosCommandService {
     private let httpClient: SonosHTTPClient
     private let topologyService: SonosTopologyService
@@ -10,7 +11,7 @@ final class SonosCommandService {
     }
 
     func play(room: SonosRoom?, query: String?) async throws -> SonosCommandResult {
-        let target = try resolveRoom(from: room)
+        let target = try await resolveRoom(from: room)
         guard let groupID = target.groupID else {
             throw SonosControllerError.transportFailure("The selected Sonos room is missing a group identifier.")
         }
@@ -30,7 +31,7 @@ final class SonosCommandService {
     }
 
     func pause(room: SonosRoom?) async throws -> SonosCommandResult {
-        let target = try resolveRoom(from: room)
+        let target = try await resolveRoom(from: room)
         guard let groupID = target.groupID else {
             throw SonosControllerError.transportFailure("The selected Sonos room is missing a group identifier.")
         }
@@ -45,7 +46,7 @@ final class SonosCommandService {
     }
 
     func skip(room: SonosRoom?) async throws -> SonosCommandResult {
-        let target = try resolveRoom(from: room)
+        let target = try await resolveRoom(from: room)
         guard let groupID = target.groupID else {
             throw SonosControllerError.transportFailure("The selected Sonos room is missing a group identifier.")
         }
@@ -56,7 +57,7 @@ final class SonosCommandService {
     }
 
     func setVolume(room: SonosRoom?, value: Int) async throws -> SonosCommandResult {
-        let target = try resolveRoom(from: room)
+        let target = try await resolveRoom(from: room)
         guard let playerID = target.playerID else {
             throw SonosControllerError.transportFailure("The selected Sonos room is missing a player identifier.")
         }
@@ -80,20 +81,20 @@ final class SonosCommandService {
         try await adjustVolume(room: room, delta: -5, verb: "Lowered")
     }
 
-    func groupEverywhere() async throws -> SonosCommandResult {
-        let topology = try await topologyService.fetchTopology()
+    func groupEverywhere(from room: SonosRoom?) async throws -> SonosCommandResult {
+        let topology = try await topologyService.fetchTopology(includeVolumes: false)
         let playerIDs = topology.rooms.compactMap(\.playerID)
         guard !playerIDs.isEmpty else {
             throw SonosControllerError.transportFailure("No Sonos players were discovered in the selected household.")
         }
 
-        _ = try await createGroup(householdID: topology.household.id, playerIDs: playerIDs)
+        _ = try await createGroup(in: topology, playerIDs: playerIDs, source: room)
         let updatedRooms = try await topologyService.discoverRooms()
         return SonosCommandResult(message: "Grouped all rooms.", updatedRooms: updatedRooms)
     }
 
-    func playEverywhere(query: String?) async throws -> SonosCommandResult {
-        let topology = try await topologyService.fetchTopology()
+    func playEverywhere(query: String?, from room: SonosRoom?) async throws -> SonosCommandResult {
+        let topology = try await topologyService.fetchTopology(includeVolumes: false)
         let playerIDs = topology.rooms.compactMap(\.playerID)
         guard !playerIDs.isEmpty else {
             throw SonosControllerError.transportFailure("No Sonos players were discovered in the selected household.")
@@ -106,7 +107,7 @@ final class SonosCommandService {
             queueContent = nil
         }
 
-        let groupID = try await createGroup(householdID: topology.household.id, playerIDs: playerIDs)
+        let groupID = try await createGroup(in: topology, playerIDs: playerIDs, source: room)
 
         let message: String
         if let queueContent {
@@ -121,8 +122,9 @@ final class SonosCommandService {
         return SonosCommandResult(message: message, updatedRooms: annotated(updatedRooms, query: query, roomName: nil))
     }
 
-    func pauseEverywhere() async throws -> SonosCommandResult {
-        let topology = try await topologyService.fetchTopology()
+    func pauseEverywhere(from room: SonosRoom?) async throws -> SonosCommandResult {
+        let topology = try await topologyService.fetchTopology(includeVolumes: false)
+        _ = try currentRoom(room, in: topology)
         let groupIDs = Set(topology.rooms.compactMap(\.groupID))
 
         for groupID in groupIDs {
@@ -134,7 +136,7 @@ final class SonosCommandService {
     }
 
     private func adjustVolume(room: SonosRoom?, delta: Int, verb: String) async throws -> SonosCommandResult {
-        let target = try resolveRoom(from: room)
+        let target = try await resolveRoom(from: room)
         guard let playerID = target.playerID else {
             throw SonosControllerError.transportFailure("The selected Sonos room is missing a player identifier.")
         }
@@ -150,11 +152,14 @@ final class SonosCommandService {
         return SonosCommandResult(message: "\(verb) \(target.name) to \(resolvedTarget.volume).", updatedRooms: updatedRooms)
     }
 
-    private func createGroup(householdID: String, playerIDs: [String]) async throws -> String {
+    private func createGroup(in topology: SonosTopology, playerIDs: [String], source: SonosRoom?) async throws -> String {
+        let context = try currentRoom(source, in: topology)
+        guard let contextGroup = context.groupID else { throw SonosControllerError.noRoomSelected }
+        let householdID = topology.household.id
         try await httpClient.sendNoContent(
             path: "households/\(householdID)/groups/createGroup",
             method: "POST",
-            body: CreateGroupRequest(playerIds: playerIDs)
+            body: CreateGroupRequest(playerIds: playerIDs, musicContextGroupId: contextGroup)
         )
 
         let response: SonosAPIGroupsResponse = try await httpClient.send(
@@ -229,16 +234,17 @@ final class SonosCommandService {
         })
     }
 
-    private func resolveRoom(from room: SonosRoom?) throws -> SonosRoom {
-        guard let room else {
-            throw SonosControllerError.noRoomSelected
+    private func currentRoom(_ room: SonosRoom?, in topology: SonosTopology) throws -> SonosRoom {
+        guard let room else { throw SonosControllerError.noRoomSelected }
+        guard room.householdID == topology.household.id,
+              let target = topology.rooms.first(where: { $0.id == room.id }) else {
+            throw SonosControllerError.roomNotFound(room.name)
         }
+        return target
+    }
 
-        if let resolved = topologyService.lastKnownRooms.first(where: { $0.id == room.id }) {
-            return resolved
-        }
-
-        return room
+    private func resolveRoom(from room: SonosRoom?) async throws -> SonosRoom {
+        try await currentRoom(room, in: topologyService.fetchTopology(includeVolumes: false))
     }
 
     private func resolveHouseholdID(for room: SonosRoom) throws -> String {

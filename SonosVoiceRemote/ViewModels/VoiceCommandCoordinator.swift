@@ -22,37 +22,43 @@ final class VoiceCommandCoordinator {
         rooms: [SonosRoom],
         selectedRoom: SonosRoom?
     ) async throws -> SonosCommandResult {
-        let resolvedRoom = resolveRoom(named: intent.targetRoom, rooms: rooms, selectedRoom: selectedRoom)
+        guard let resolvedRoom = try resolveRoom(named: intent.targetRoom, rooms: rooms, selectedRoom: selectedRoom) else {
+            throw SonosControllerError.noRoomSelected
+        }
 
-        let spoken = intent.originalTranscript.lowercased()
-        let prefersApple = (UserDefaults.standard.string(forKey: "voice.preferredMusic") ?? "Apple Music") == "Apple Music"
-        if (intent.action == .play || intent.action == .groupAll), let query = sanitizedContentQuery(intent.contentQuery),
-           let local, local.online, UserDefaults.standard.string(forKey: "voice.speakerConnection") != "cloud", !spoken.contains("on spotify"), prefersApple || spoken.contains("apple music") {
-            let result = try await local.appleVoicePlaylist(query, roomName: resolvedRoom?.name, transcript: spoken, everywhere: intent.scope == .allRooms)
-            return SonosCommandResult(message: result.message, updatedRooms: rooms)
+        if (intent.action == .play || intent.action == .groupAll), let query = sanitizedContentQuery(intent.contentQuery) {
+            let saved = UserDefaults.standard.string(forKey: "voice.preferredMusic").flatMap(VoiceMusicProvider.init(rawValue:))
+            let provider = intent.musicProvider ?? (local == nil ? .spotify : saved ?? .appleMusic)
+            if provider == .appleMusic {
+                guard let local, local.canControlVoiceLocally else {
+                    throw SonosControllerError.unsupported("Apple Music playlist playback needs a local Sonos connection. Reconnect to your speakers to play this playlist.")
+                }
+                let result = try await local.appleVoicePlaylist(query, roomID: resolvedRoom.id,
+                                                               everywhere: intent.scope == .allRooms)
+                return SonosCommandResult(message: result.message, updatedRooms: rooms)
+            }
+            if intent.scope == .allRooms {
+                return try await performSpotifyPlaybackEverywhere(query: query, room: resolvedRoom)
+            }
+            return try await performSpotifyPlayback(query: query, room: resolvedRoom, scope: .singleRoom, rooms: rooms)
         }
 
         switch intent.action {
         case .play:
-            if let query = sanitizedContentQuery(intent.contentQuery) {
-                let query = query.replacingOccurrences(of: " on Spotify", with: "", options: .caseInsensitive)
-                return try await performSpotifyPlayback(query: query, room: resolvedRoom, scope: .singleRoom, rooms: rooms)
-            }
-
             if intent.scope == .allRooms {
-                return try await sonosController.playEverywhere(query: intent.contentQuery)
+                return try await sonosController.playEverywhere(query: intent.contentQuery, from: resolvedRoom)
             }
             return try await sonosController.play(room: resolvedRoom, query: intent.contentQuery)
 
         case .pause:
             if intent.scope == .allRooms {
-                return try await sonosController.pauseEverywhere()
+                return try await sonosController.pauseEverywhere(from: resolvedRoom)
             }
             return try await sonosController.pause(room: resolvedRoom)
 
         case .resume:
             if intent.scope == .allRooms {
-                return try await sonosController.playEverywhere(query: nil)
+                return try await sonosController.playEverywhere(query: nil, from: resolvedRoom)
             }
             return try await sonosController.resume(room: resolvedRoom)
 
@@ -69,11 +75,7 @@ final class VoiceCommandCoordinator {
             return try await sonosController.setVolume(room: resolvedRoom, value: intent.volumeValue ?? 20)
 
         case .groupAll:
-            if let query = sanitizedContentQuery(intent.contentQuery) {
-                return try await performSpotifyPlaybackEverywhere(query: query.replacingOccurrences(of: " on Spotify", with: "", options: .caseInsensitive), room: resolvedRoom)
-            }
-
-            return try await sonosController.playEverywhere(query: intent.contentQuery)
+            return try await sonosController.playEverywhere(query: intent.contentQuery, from: resolvedRoom)
         }
     }
 
@@ -83,9 +85,7 @@ final class VoiceCommandCoordinator {
             return nil
         }
 
-        let state = await musicPlaybackService.connectionState()
-        pendingSpotifyConnectionState = state
-        return state
+        return await musicPlaybackService.connectionState()
     }
 
     func takePendingSpotifyConnectionState() -> SpotifyConnectionState? {
@@ -119,12 +119,12 @@ final class VoiceCommandCoordinator {
         room: SonosRoom?
     ) async throws -> SonosCommandResult {
         let preparedPlayback = try await musicPlaybackService.preparePlayback(query: query, room: room)
-        let groupedResult = try await sonosController.groupEverywhere()
+        let groupedResult = try await sonosController.groupEverywhere(from: room)
         let playbackResult: MusicPlaybackResult
         do {
             playbackResult = try await musicPlaybackService.startPlayback(preparedPlayback)
         } catch {
-            _ = await refreshSpotifyConnectionIfAuthenticationRequired(error)
+            pendingSpotifyConnectionState = await refreshSpotifyConnectionIfAuthenticationRequired(error)
             return SonosCommandResult(
                 message: "Grouped all rooms, but Spotify playback failed: \(error.localizedDescription)",
                 updatedRooms: groupedResult.updatedRooms
@@ -142,12 +142,15 @@ final class VoiceCommandCoordinator {
         )
     }
 
-    private func resolveRoom(named roomName: String?, rooms: [SonosRoom], selectedRoom: SonosRoom?) -> SonosRoom? {
+    private func resolveRoom(named roomName: String?, rooms: [SonosRoom], selectedRoom: SonosRoom?) throws -> SonosRoom? {
         guard let roomName else {
             return selectedRoom
         }
 
-        return rooms.first(where: { $0.name.caseInsensitiveCompare(roomName) == .orderedSame }) ?? selectedRoom
+        if let selectedRoom, selectedRoom.name.caseInsensitiveCompare(roomName) == .orderedSame { return selectedRoom }
+        let matches = rooms.filter { $0.name.caseInsensitiveCompare(roomName) == .orderedSame }
+        guard matches.count == 1 else { throw SonosControllerError.roomNotFound(roomName) }
+        return matches[0]
     }
 
     private func annotatedRooms(

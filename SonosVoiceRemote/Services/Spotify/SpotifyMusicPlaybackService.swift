@@ -22,6 +22,7 @@ final class SpotifyMusicPlaybackService: NSObject, MusicPlaybackServicing {
     private var pendingAuthorization: SpotifyAuthorizationRequest?
     private var authorizationExchangeTask: Task<SpotifyConnectionState, Error>?
     private var authorizationExchangeState: String?
+    private var signInGeneration = UUID()
 
     init(
         configuration: SpotifyConfiguration,
@@ -43,7 +44,13 @@ final class SpotifyMusicPlaybackService: NSObject, MusicPlaybackServicing {
             throw SpotifyPlaybackError.configurationRequired(configurationMessage)
         }
 
+        guard authenticationSession == nil, authorizationExchangeTask == nil else {
+            throw SpotifyPlaybackError.authorizationDenied("Spotify sign-in is already in progress.")
+        }
+        let generation = UUID()
+        signInGeneration = generation
         let authorizationRequest = try await apiClient.makeAuthorizationRequest()
+        guard generation == signInGeneration else { throw CancellationError() }
         guard let callbackURLScheme = configuration.callbackURLScheme else {
             throw SpotifyPlaybackError.configurationRequired("SpotifyRedirectURL is invalid.")
         }
@@ -55,23 +62,26 @@ final class SpotifyMusicPlaybackService: NSObject, MusicPlaybackServicing {
         do {
             let callbackURL = try await startAuthenticationSession(
                 authorizationURL: authorizationRequest.authorizationURL,
-                callbackURLScheme: callbackURLScheme
+                callbackURLScheme: callbackURLScheme,
+                generation: generation
             )
+            guard generation == signInGeneration else { throw CancellationError() }
             return try await handleAuthorizationCallback(callbackURL)
         } catch {
-            pendingAuthorization = nil
+            if generation == signInGeneration { pendingAuthorization = nil }
             throw error
         }
     }
 
     func disconnect() async -> SpotifyConnectionState {
-        await apiClient.clearTokens()
+        signInGeneration = UUID()
         pendingAuthorization = nil
         authorizationExchangeTask?.cancel()
         authorizationExchangeTask = nil
         authorizationExchangeState = nil
         authenticationSession?.cancel()
         authenticationSession = nil
+        await apiClient.clearTokens()
         return await connectionState()
     }
 
@@ -86,9 +96,12 @@ final class SpotifyMusicPlaybackService: NSObject, MusicPlaybackServicing {
 
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let items = components?.queryItems ?? []
+        let states = items.filter { $0.name == "state" }
+        guard states.count == 1, let returnedState = states.first?.value, !returnedState.isEmpty else {
+            throw SpotifyPlaybackError.invalidAuthorizationCallback("Spotify sign-in state did not match. Sign in again to continue.")
+        }
 
         if let authorizationExchangeTask {
-            let returnedState = items.first(where: { $0.name == "state" })?.value
             guard returnedState == authorizationExchangeState else {
                 throw SpotifyPlaybackError.invalidAuthorizationCallback("Spotify sign-in state did not match. Sign in again to continue.")
             }
@@ -103,7 +116,6 @@ final class SpotifyMusicPlaybackService: NSObject, MusicPlaybackServicing {
             throw SpotifyPlaybackError.authenticationRequired("Spotify sign-in expired. Sign in again to continue.")
         }
 
-        let returnedState = items.first(where: { $0.name == "state" })?.value
         guard returnedState == pendingAuthorization.state else {
             throw SpotifyPlaybackError.invalidAuthorizationCallback("Spotify sign-in state did not match. Sign in again to continue.")
         }
@@ -128,16 +140,13 @@ final class SpotifyMusicPlaybackService: NSObject, MusicPlaybackServicing {
         }
         authorizationExchangeTask = exchangeTask
 
-        do {
-            let state = try await exchangeTask.value
-            authorizationExchangeTask = nil
-            authorizationExchangeState = nil
-            return state
-        } catch {
-            authorizationExchangeTask = nil
-            authorizationExchangeState = nil
-            throw error
+        defer {
+            if authorizationExchangeState == returnedState {
+                authorizationExchangeTask = nil
+                authorizationExchangeState = nil
+            }
         }
+        return try await exchangeTask.value
     }
 
     func preparePlayback(query: String, room: SonosRoom?) async throws -> PreparedMusicPlayback {
@@ -193,7 +202,8 @@ final class SpotifyMusicPlaybackService: NSObject, MusicPlaybackServicing {
 
     private func startAuthenticationSession(
         authorizationURL: URL,
-        callbackURLScheme: String
+        callbackURLScheme: String,
+        generation: UUID
     ) async throws -> URL {
         try await withCheckedThrowingContinuation { continuation in
             let session = ASWebAuthenticationSession(
@@ -201,7 +211,7 @@ final class SpotifyMusicPlaybackService: NSObject, MusicPlaybackServicing {
                 callbackURLScheme: callbackURLScheme
             ) { [weak self] callbackURL, error in
                 Task { @MainActor in
-                    self?.authenticationSession = nil
+                    if self?.signInGeneration == generation { self?.authenticationSession = nil }
                 }
 
                 if let authError = error as? ASWebAuthenticationSessionError,
@@ -252,75 +262,27 @@ final class SpotifyMusicPlaybackService: NSObject, MusicPlaybackServicing {
             )
         }
 
-        let scoredDevices = devices.compactMap { device -> (device: SpotifyDevice, score: Int)? in
-            let normalizedDeviceName = Self.normalizeDeviceName(device.name)
-            guard !normalizedDeviceName.isEmpty else {
-                return nil
-            }
-
-            if normalizedDeviceName == normalizedRoomName {
-                return (device, 0)
-            }
-
-            if Self.containsTokenSequence(normalizedRoomName, in: normalizedDeviceName) {
-                return (device, 1)
-            }
-
-            if Self.containsTokenSequence(normalizedDeviceName, in: normalizedRoomName) {
-                return (device, 2)
-            }
-
-            return nil
+        let matches = devices.filter { device in
+            let type = device.type.lowercased()
+            return !["computer", "smartphone", "tablet"].contains(type)
+                && Self.normalizeDeviceName(device.name) == normalizedRoomName
         }
-        .sorted { lhs, rhs in
-            if lhs.score == rhs.score {
-                return lhs.device.name < rhs.device.name
-            }
-            return lhs.score < rhs.score
+        let available = matches.filter { !$0.isRestricted && $0.id?.isEmpty == false }
+        if available.count > 1 {
+            throw SpotifyPlaybackError.ambiguousDevice(roomName)
         }
-
-        guard let match = scoredDevices.first(where: {
-            !$0.device.isRestricted && $0.device.id?.isEmpty == false
-        })?.device else {
-            if let restrictedMatch = scoredDevices.first?.device {
-                throw SpotifyPlaybackError.restrictedDevice(restrictedMatch.name)
-            }
-
-            throw SpotifyPlaybackError.noMatchingDevice(
-                roomName: roomName,
-                availableDeviceNames: devices.map(\.name).sorted()
-            )
-        }
-
-        return match
+        if let match = available.first { return match }
+        if let restricted = matches.first { throw SpotifyPlaybackError.restrictedDevice(restricted.name) }
+        throw SpotifyPlaybackError.noMatchingDevice(roomName: roomName, availableDeviceNames: devices.map(\.name).sorted())
     }
 
     private static func normalizeDeviceName(_ value: String) -> String {
-        value
-            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-            .lowercased()
-            .replacingOccurrences(of: "[^a-z0-9\\s]", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "\\bspeaker\\b", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+            .lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty && $0 != "speaker" && $0 != "sonos" }
+            .joined(separator: " ")
     }
 
-    private static func containsTokenSequence(_ needle: String, in haystack: String) -> Bool {
-        let needleTokens = needle.split(separator: " ")
-        let haystackTokens = haystack.split(separator: " ")
-
-        guard !needleTokens.isEmpty, needleTokens.count <= haystackTokens.count else {
-            return false
-        }
-
-        return haystackTokens.indices.contains { startIndex in
-            let endIndex = haystackTokens.index(startIndex, offsetBy: needleTokens.count)
-            guard endIndex <= haystackTokens.endIndex else {
-                return false
-            }
-            return Array(haystackTokens[startIndex..<endIndex]) == needleTokens
-        }
-    }
 }
 
 extension SpotifyMusicPlaybackService: ASWebAuthenticationPresentationContextProviding {

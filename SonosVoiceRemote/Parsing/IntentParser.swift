@@ -6,298 +6,122 @@ protocol IntentParsing {
 
 struct IntentParser: IntentParsing {
     func parse(_ transcript: String, availableRooms: [SonosRoom], selectedRoom: SonosRoom?) -> ParsedVoiceIntent? {
-        let normalizedTranscript = normalize(transcript)
-        guard !normalizedTranscript.isEmpty else {
-            return nil
+        let words = normalize(transcript)
+        guard !words.isEmpty else { return nil }
+        let rooms = availableRooms.map { (room: $0, words: normalize($0.name)) }
+            .filter { !$0.words.isEmpty }
+            .sorted { $0.words.count > $1.words.count }
+
+        if words == "play" || words.hasPrefix("play ") {
+            return play(transcript, payload: String(words.dropFirst(4)).trimmingCharacters(in: .whitespaces),
+                        rooms: rooms, selected: selectedRoom)
         }
 
-        let explicitRoom = matchedRoomName(in: normalizedTranscript, availableRooms: availableRooms)
-        let fallbackRoom = explicitRoom ?? selectedRoom?.name
-
-        if isPauseCommand(normalizedTranscript) {
-            let allRooms = referencesAllRooms(normalizedTranscript)
-            return ParsedVoiceIntent(
-                originalTranscript: transcript,
-                action: .pause,
-                targetRoom: allRooms ? nil : fallbackRoom,
-                contentQuery: nil,
-                volumeValue: nil,
-                scope: allRooms ? .allRooms : .singleRoom
-            )
-        }
-
-        if let setVolumeIntent = parseSetVolume(
-            transcript: transcript,
-            normalizedTranscript: normalizedTranscript,
-            targetRoom: fallbackRoom
-        ) {
-            return setVolumeIntent
-        }
-
-        if isVolumeUpCommand(normalizedTranscript) {
-            return ParsedVoiceIntent(
-                originalTranscript: transcript,
-                action: .volumeUp,
-                targetRoom: fallbackRoom,
-                contentQuery: nil,
-                volumeValue: nil,
-                scope: .singleRoom
-            )
-        }
-
-        if isVolumeDownCommand(normalizedTranscript) {
-            return ParsedVoiceIntent(
-                originalTranscript: transcript,
-                action: .volumeDown,
-                targetRoom: fallbackRoom,
-                contentQuery: nil,
-                volumeValue: nil,
-                scope: .singleRoom
-            )
-        }
-
-        if isSkipCommand(normalizedTranscript) {
-            return ParsedVoiceIntent(
-                originalTranscript: transcript,
-                action: .skip,
-                targetRoom: fallbackRoom,
-                contentQuery: nil,
-                volumeValue: nil,
-                scope: .singleRoom
-            )
-        }
-
-        if isResumeCommand(normalizedTranscript) {
-            let allRooms = referencesAllRooms(normalizedTranscript)
-            return ParsedVoiceIntent(
-                originalTranscript: transcript,
-                action: .resume,
-                targetRoom: allRooms ? nil : fallbackRoom,
-                contentQuery: nil,
-                volumeValue: nil,
-                scope: allRooms ? .allRooms : .singleRoom
-            )
-        }
-
-        if normalizedTranscript == "play" {
-            return ParsedVoiceIntent(
-                originalTranscript: transcript,
-                action: .resume,
-                targetRoom: fallbackRoom,
-                contentQuery: nil,
-                volumeValue: nil,
-                scope: .singleRoom
-            )
-        }
-
-        if let playIntent = parsePlay(
-            transcript: transcript,
-            normalizedTranscript: normalizedTranscript,
-            explicitRoom: explicitRoom,
-            fallbackRoom: fallbackRoom
-        ) {
-            return playIntent
-        }
-
-        return nil
-    }
-
-    private func parseSetVolume(
-        transcript: String,
-        normalizedTranscript: String,
-        targetRoom: String?
-    ) -> ParsedVoiceIntent? {
-        let startsLikeSetVolume = normalizedTranscript.hasPrefix("set ")
-            || normalizedTranscript.contains(" volume ")
-            || normalizedTranscript.hasPrefix("volume ")
-
-        guard startsLikeSetVolume else {
-            return nil
-        }
-
-        guard let value = extractFirstNumber(from: normalizedTranscript) else {
-            return nil
-        }
-
-        return ParsedVoiceIntent(
-            originalTranscript: transcript,
-            action: .setVolume,
-            targetRoom: targetRoom,
-            contentQuery: nil,
-            volumeValue: max(0, min(100, value)),
-            scope: .singleRoom
-        )
-    }
-
-    private func parsePlay(
-        transcript: String,
-        normalizedTranscript: String,
-        explicitRoom: String?,
-        fallbackRoom: String?
-    ) -> ParsedVoiceIntent? {
-        guard normalizedTranscript.hasPrefix("play ") else {
-            return nil
-        }
-
-        if referencesAllRooms(normalizedTranscript) {
-            return ParsedVoiceIntent(
-                originalTranscript: transcript,
-                action: .groupAll,
-                targetRoom: nil,
-                contentQuery: extractAllRoomsPlayQuery(from: normalizedTranscript),
-                volumeValue: nil,
-                scope: .allRooms
-            )
-        }
-
-        let payload = String(normalizedTranscript.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
-        var query = payload
-
-        if let explicitRoom {
-            let normalizedRoom = normalize(explicitRoom)
-            let suffixes = [
-                " in the \(normalizedRoom)",
-                " in \(normalizedRoom)",
-                " on the \(normalizedRoom)",
-                " on \(normalizedRoom)"
-            ]
-
-            for suffix in suffixes where query.hasSuffix(suffix) {
-                query.removeLast(suffix.count)
-                query = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var command = " \(words) "
+        var target: String?
+        for room in rooms {
+            let forms = ["in the ", "in ", "on the ", "on ", "the ", ""]
+            if let range = forms.lazy.compactMap({ command.range(of: " \($0)\(room.words) ") }).first {
+                target = room.room.name
+                command.replaceSubrange(range, with: " ")
                 break
             }
+        }
+        command = command.trimmingCharacters(in: .whitespaces)
+        let everywhere = removeSuffix(["in every room", "in all rooms", "all rooms", "everywhere", "all"], from: &command)
+        guard !everywhere || target == nil else { return nil }
+        let action: SonosAction
+        var volume: Int?
+        switch command {
+        case "pause", "stop": action = .pause
+        case "resume", "continue": action = .resume
+        case "skip", "next", "next song", "skip this":
+            guard !everywhere else { return nil }
+            action = .skip
+        default:
+            guard !everywhere else { return nil }
+            _ = removeSuffix(["a little bit", "a little", "a bit", "please"], from: &command)
+            if let value = volumeArgument(in: command) {
+                action = .setVolume
+                volume = min(100, value)
+            } else if ["turn it up", "turn up", "turn the volume up", "turn up the volume", "volume up", "louder", "make it louder", "increase volume", "increase the volume"].contains(command) {
+                action = .volumeUp
+            } else if ["turn it down", "turn down", "turn the volume down", "turn down the volume", "volume down", "quieter", "make it quieter", "decrease volume", "decrease the volume"].contains(command) {
+                action = .volumeDown
+            } else {
+                return nil
+            }
+        }
+        return ParsedVoiceIntent(originalTranscript: transcript, action: action, targetRoom: everywhere ? nil : target ?? selectedRoom?.name,
+                                 contentQuery: nil, volumeValue: volume, scope: everywhere ? .allRooms : .singleRoom)
+    }
 
-            if query == normalizedRoom {
+    private func play(_ transcript: String, payload: String, rooms: [(room: SonosRoom, words: String)],
+                      selected: SonosRoom?) -> ParsedVoiceIntent? {
+        var query = payload
+        var target: String?
+        var everywhere = false
+        var provider: VoiceMusicProvider?
+
+        // Only trailing command modifiers affect routing. Words inside a song title stay in the query.
+        while !query.isEmpty {
+            if provider == nil, removeSuffix(["on spotify"], from: &query) {
+                provider = .spotify
+            } else if provider == nil, removeSuffix(["on apple music"], from: &query) {
+                provider = .appleMusic
+            } else if !everywhere, ["all", "all rooms"].contains(query) {
                 query = ""
+                everywhere = true
+            } else if !everywhere, removeSuffix(["in every room", "in all rooms", "everywhere"], from: &query) {
+                everywhere = true
+            } else if target == nil, let room = takeRoom(from: &query, rooms: rooms) {
+                target = room.name
+            } else {
+                break
             }
         }
-
-        guard let cleanedQuery = cleanQuery(query), !cleanedQuery.isEmpty else {
-            return ParsedVoiceIntent(
-                originalTranscript: transcript,
-                action: .resume,
-                targetRoom: fallbackRoom,
-                contentQuery: nil,
-                volumeValue: nil,
-                scope: .singleRoom
-            )
-        }
-
-        return ParsedVoiceIntent(
-            originalTranscript: transcript,
-            action: .play,
-            targetRoom: fallbackRoom,
-            contentQuery: cleanedQuery,
-            volumeValue: nil,
-            scope: .singleRoom
-        )
+        guard !everywhere || target == nil else { return nil }
+        let action: SonosAction = everywhere ? .groupAll : (query.isEmpty ? .resume : .play)
+        return ParsedVoiceIntent(originalTranscript: transcript, action: action, targetRoom: everywhere ? nil : target ?? selected?.name,
+                                 contentQuery: query.isEmpty ? nil : query, volumeValue: nil,
+                                 scope: everywhere ? .allRooms : .singleRoom, musicProvider: provider)
     }
 
-    private func extractAllRoomsPlayQuery(from normalizedTranscript: String) -> String? {
-        let noQueryPhrases = [
-            "play everywhere",
-            "play all",
-            "play all rooms",
-            "play in all rooms",
-            "play in every room"
-        ]
-
-        if noQueryPhrases.contains(normalizedTranscript) {
-            return nil
+    private func takeRoom(from query: inout String, rooms: [(room: SonosRoom, words: String)]) -> SonosRoom? {
+        for (room, name) in rooms {
+            if query == name { query = ""; return room }
+            if removeSuffix(["in the \(name)", "in \(name)", "on the \(name)", "on \(name)"], from: &query) { return room }
         }
-
-        let suffixes = [
-            " everywhere",
-            " in all rooms",
-            " in every room"
-        ]
-
-        for suffix in suffixes where normalizedTranscript.hasSuffix(suffix) {
-            let startIndex = normalizedTranscript.index(normalizedTranscript.startIndex, offsetBy: 5)
-            let endIndex = normalizedTranscript.index(normalizedTranscript.endIndex, offsetBy: -suffix.count)
-            let query = normalizedTranscript[startIndex..<endIndex]
-            return cleanQuery(String(query))
-        }
-
         return nil
     }
 
-    private func matchedRoomName(in normalizedTranscript: String, availableRooms: [SonosRoom]) -> String? {
-        let sortedRooms = availableRooms.sorted {
-            normalize($0.name).count > normalize($1.name).count
-        }
-
-        for room in sortedRooms {
-            let normalizedRoom = normalize(room.name)
-            let pattern = "(^|\\b)\(NSRegularExpression.escapedPattern(for: normalizedRoom))(\\b|$)"
-            if normalizedTranscript.range(of: pattern, options: .regularExpression) != nil {
-                return room.name
+    private func removeSuffix(_ phrases: [String], from text: inout String) -> Bool {
+        for phrase in phrases {
+            if text == phrase {
+                text = ""
+                return true
+            }
+            if text.hasSuffix(" " + phrase) {
+                text.removeLast(phrase.count + 1)
+                return true
             }
         }
-
-        return nil
+        return false
     }
 
-    private func cleanQuery(_ query: String) -> String? {
-        let cleaned = normalize(query)
-        return cleaned.isEmpty ? nil : cleaned
-    }
-
-    private func extractFirstNumber(from normalizedTranscript: String) -> Int? {
-        let pattern = "\\b(\\d{1,3})\\b"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
-            return nil
-        }
-
-        let range = NSRange(normalizedTranscript.startIndex..<normalizedTranscript.endIndex, in: normalizedTranscript)
-        guard
-            let match = regex.firstMatch(in: normalizedTranscript, options: [], range: range),
-            let numberRange = Range(match.range(at: 1), in: normalizedTranscript)
-        else {
-            return nil
-        }
-
-        return Int(normalizedTranscript[numberRange])
-    }
-
-    private func isPauseCommand(_ transcript: String) -> Bool {
-        matchesAny(transcript, phrases: ["pause", "pause everywhere", "pause all", "pause all rooms", "stop", "stop everywhere"])
-    }
-
-    private func isResumeCommand(_ transcript: String) -> Bool {
-        matchesAny(transcript, phrases: ["resume", "resume everywhere", "continue", "continue everywhere"])
-    }
-
-    private func isSkipCommand(_ transcript: String) -> Bool {
-        matchesAny(transcript, phrases: ["skip", "next", "next song", "skip this"])
-    }
-
-    private func isVolumeUpCommand(_ transcript: String) -> Bool {
-        containsAny(transcript, phrases: ["turn it up", "turn up", "volume up", "louder", "increase volume"])
-    }
-
-    private func isVolumeDownCommand(_ transcript: String) -> Bool {
-        containsAny(transcript, phrases: ["turn it down", "turn down", "volume down", "quieter", "decrease volume"])
-    }
-
-    private func referencesAllRooms(_ transcript: String) -> Bool {
-        containsAny(transcript, phrases: ["everywhere", "all rooms", "every room"])
+    private func volumeArgument(in command: String) -> Int? {
+        let prefixes = ["set volume to ", "set the volume to ", "set volume ", "set to ", "set ",
+                        "turn the volume to ", "volume to ", "volume "]
+        guard let prefix = prefixes.first(where: command.hasPrefix) else { return nil }
+        var value = String(command.dropFirst(prefix.count))
+        if value.hasSuffix(" percent") { value.removeLast(" percent".count) }
+        guard (1...3).contains(value.count), value.allSatisfy(\.isNumber) else { return nil }
+        return Int(value)
     }
 
     private func normalize(_ text: String) -> String {
-        text
-            .lowercased()
-            .replacingOccurrences(of: "[^a-z0-9\\s]", with: " ", options: .regularExpression)
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func matchesAny(_ transcript: String, phrases: [String]) -> Bool {
-        phrases.contains(transcript)
-    }
-
-    private func containsAny(_ transcript: String, phrases: [String]) -> Bool {
-        phrases.contains { transcript.contains($0) }
+        text.folding(options: [.caseInsensitive], locale: .current).lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }.joined(separator: " ")
     }
 }

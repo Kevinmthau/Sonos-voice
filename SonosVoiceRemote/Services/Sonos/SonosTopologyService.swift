@@ -1,5 +1,6 @@
 import Foundation
 
+@MainActor
 final class SonosTopologyService {
     private let configuration: RealSonosConfiguration
     private let httpClient: SonosHTTPClient
@@ -55,7 +56,7 @@ final class SonosTopologyService {
         return lastKnownRooms
     }
 
-    func fetchTopology() async throws -> SonosTopology {
+    func fetchTopology(includeVolumes: Bool = true) async throws -> SonosTopology {
         let households = try await fetchHouseholds()
         let householdID = resolveSelectedHouseholdID(from: households)
         let response: SonosAPIGroupsResponse = try await httpClient.send(
@@ -64,10 +65,11 @@ final class SonosTopologyService {
         )
 
         let lastRooms = lastKnownRooms
-        let volumeByPlayerID = await fetchVolumes(
+        let volumeByPlayerID = includeVolumes ? await fetchVolumes(
             for: response.players.map(\.id),
             lastKnownRooms: lastRooms
-        )
+        ) : [:]
+        guard persistedSelectedHouseholdID() == householdID else { throw CancellationError() }
 
         let rooms = response.players.map { player in
             let matchingGroup = response.groups.first(where: { $0.playerIds.contains(player.id) })

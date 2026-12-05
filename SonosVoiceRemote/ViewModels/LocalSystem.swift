@@ -65,6 +65,9 @@ final class LocalSystem {
     private let defaults = UserDefaults.standard
     private(set) var groups: [RoomGroup]
     private(set) var selectedID: String
+    private(set) var selectedMemberID: String
+    var voiceEnabled = true
+    var canControlVoiceLocally: Bool { voiceEnabled && online && defaults.string(forKey: "voice.speakerConnection") != "cloud" }
     private(set) var snapshot: QueueSnapshot?
     private var musicCache: [String: CachedMusic]
     private(set) var states: [String: TransportState] = [:]
@@ -86,9 +89,14 @@ final class LocalSystem {
 
     init() {
         musicCache = Self.decode([String: CachedMusic].self, key: "localSonos.musicCache") ?? [:]
-        selectedID = UserDefaults.standard.string(forKey: "localSonos.lastCoordinator") ?? ""
+        let remembered = UserDefaults.standard.string(forKey: "localSonos.lastCoordinator") ?? ""
+        selectedID = remembered
+        let member = UserDefaults.standard.string(forKey: "localSonos.lastMember")
         seed = UserDefaults.standard.string(forKey: "localSonos.seed") ?? ""
-        groups = Self.decode([RoomGroup].self, key: "localSonos.groups") ?? []
+        let cachedGroups = Self.decode([RoomGroup].self, key: "localSonos.groups") ?? []
+        groups = cachedGroups
+        let rememberedGroup = cachedGroups.first { $0.coordinator.id == remembered }
+        selectedMemberID = rememberedGroup?.members.first { !$0.invisible && $0.id == member }?.id ?? remembered
         presets = Self.decode([RoomPreset].self, key: "localSonos.presets") ?? []
         reloadRecoveries()
     }
@@ -165,7 +173,7 @@ final class LocalSystem {
             groups = found
             defaults.set(try? JSONEncoder().encode(found), forKey: "localSonos.groups")
             online = true
-            let retained = selected ?? found.first
+            let retained = found.first { $0.members.contains { $0.id == selectedMemberID && !$0.invisible } } ?? selected ?? found.first
             if let retained { await select(retained) }
             await refreshRooms()
         } catch {
@@ -182,13 +190,35 @@ final class LocalSystem {
 
     func select(_ group: RoomGroup) async {
         guard !busy else { return }
+        let version = beginSelection(group)
+        await loadSelection(group, version: version)
+    }
+
+    func selectVoiceRoom(_ id: String) {
+        guard !busy, let group = groups.first(where: { $0.members.contains { $0.id == id && !$0.invisible } }) else { return }
+        selectedMemberID = id
+        defaults.set(id, forKey: "localSonos.lastMember")
+        guard selectedID != group.coordinator.id else { return }
+        let version = beginSelection(group)
+        Task { await loadSelection(group, version: version) }
+    }
+
+    private func beginSelection(_ group: RoomGroup) -> UUID {
         let version = UUID()
         selectionVersion = version
         selectedID = group.coordinator.id
+        if !group.members.contains(where: { $0.id == selectedMemberID && !$0.invisible }) {
+            selectedMemberID = selectedID
+        }
         defaults.set(selectedID, forKey: "localSonos.lastCoordinator")
+        defaults.set(selectedMemberID, forKey: "localSonos.lastMember")
         snapshot = nil
         groupVolume = nil
         favorites = []
+        return version
+    }
+
+    private func loadSelection(_ group: RoomGroup, version: UUID) async {
         do {
             let player = try await Discovery.coordinator(for: group)
             async let captured = player.snapshot(group)
@@ -275,29 +305,34 @@ final class LocalSystem {
             observed = Date()
             if snapshot?.listing.updateID != revision || snapshot?.transport.source != live.source {
                 let fresh = try await player.snapshot(group)
-                if selectionVersion == version, !busy { snapshot = fresh }
+                if !Task.isCancelled, selectionVersion == version, sequence == reads, !busy { snapshot = fresh }
             }
         } catch {
-            if !Task.isCancelled, version == selectionVersion, !busy { await discover(force: true) }
+            if !Task.isCancelled, version == selectionVersion, sequence == reads, !busy { await discover(force: true) }
         }
     }
 
-    func run(_ action: () async throws -> Void) async {
-        guard !busy else { return }
+    func withChange<T>(_ action: () async throws -> T) async throws -> T {
+        guard !busy else { throw ProbeError("Wait for the current Sonos change to finish.") }
         busy = true
-        do { try await action() } catch { notice = error.localizedDescription }
-        busy = false
+        defer { busy = false }
+        return try await action()
     }
 
-    func prepare(_ make: (QueueSnapshot) -> TrialRequest) async {
+    func run(_ action: () async throws -> Void) async {
+        do { try await withChange(action) } catch { notice = error.localizedDescription }
+    }
+
+    func prepare(_ make: (QueueSnapshot) throws -> TrialRequest) async {
         guard let group = selected else { return }
         await run {
             let fresh = try await Discovery.coordinator(for: group).snapshot(group)
             snapshot = fresh
-            let request = make(fresh)
+            let request = try make(fresh)
             let reason: String?
             switch request {
             case .reverse: reason = fresh.reverseUnavailable
+            case .rearrange: reason = fresh.queueEditUnavailable
             default: reason = fresh.playlistTrialUnavailable
             }
             if let reason { throw ProbeError(reason) }
@@ -420,25 +455,42 @@ extension LocalSystem {
             .components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
     }
 
-    func appleVoicePlaylist(_ query: String, roomName: String?, transcript: String, everywhere: Bool = false) async throws -> SonosCommandResult {
-        let named = groups.first { group in group.roomNames.contains { $0.caseInsensitiveCompare(roomName ?? "") == .orderedSame } }
-        guard let group = named ?? selected else { throw SonosControllerError.noRoomSelected }
+    func appleVoicePlaylist(_ query: String, roomID: String?, everywhere: Bool = false) async throws -> SonosCommandResult {
+        guard canControlVoiceLocally else { throw SonosControllerError.noRoomSelected }
+        let id = roomID ?? selectedID
+        guard let group = groups.first(where: { $0.members.contains { $0.id == id && !$0.invisible } }) else {
+            throw SonosControllerError.noRoomSelected
+        }
         let player = try await Discovery.coordinator(for: group)
         let options = try await player.applePlaylistFavorites()
-        let words = " " + normalized(query) + " "
-        let hits = options.filter { words.contains(" " + normalized($0.title) + " ") }
+        let spoken = normalized(query)
+        var title = spoken
+        var requestedOrder: PlaylistOrder?
+        if !options.contains(where: { normalized($0.title) == spoken }) {
+            let endings: [(PlaylistOrder, [String])] = [
+                (.reverse, ["in reverse order", "in reverse", "reverse order"]),
+                (.original, ["in original order", "original order"]),
+                (.newest, ["newest first", "newest"]), (.oldest, ["oldest first", "oldest"]),
+                (.shuffle, ["on shuffle", "in shuffle order", "shuffled", "shuffle"])
+            ]
+            for (order, phrases) in endings {
+                if let suffix = phrases.first(where: { spoken.hasSuffix(" " + $0) }) {
+                    title = String(spoken.dropLast(suffix.count + 1))
+                    requestedOrder = order
+                    break
+                }
+            }
+        }
+        var hits = options.filter { normalized($0.title) == title }
+        if hits.isEmpty, let prefix = ["the playlist ", "playlist "].first(where: title.hasPrefix) {
+            title = String(title.dropFirst(prefix.count))
+            hits = options.filter { normalized($0.title) == title }
+        }
         guard hits.count == 1, let item = hits.first else {
             throw ProbeError("Name one Apple Music playlist saved in Sonos Favorites, or choose Spotify in Voice settings.")
         }
-        let spoken = normalized(transcript)
-        let preference = PlaylistOrder(rawValue: UserDefaults.standard.string(forKey: "localSonos.playlist.sort.\(item.applePlaylistID ?? item.identity)") ?? "") ?? .reverse
-        let mode: PlaylistOrder
-        if spoken.contains("shuffle") { mode = .shuffle }
-        else if spoken.contains("reverse") { mode = .reverse }
-        else if spoken.contains("original") { mode = .original }
-        else if spoken.contains("newest") { mode = .newest }
-        else if spoken.contains("oldest") { mode = .oldest }
-        else { mode = preference }
+        let stored = defaults.string(forKey: "localSonos.playlist.sort.\(item.applePlaylistID ?? item.identity)")
+        let mode = requestedOrder ?? stored.flatMap(PlaylistOrder.init(rawValue:)) ?? .reverse
         let order: NativePlaylistOrder
         switch mode {
         case .original: order = .original
@@ -451,51 +503,58 @@ extension LocalSystem {
         if let reason = fresh.playlistTrialUnavailable { throw ProbeError(reason) }
         if everywhere {
             let members = try await player.groups().flatMap(\.members).filter { !$0.invisible }
+            guard canControlVoiceLocally else { throw CancellationError() }
             confirmation = .groupedFavorite(fresh, Set(members.map(\.id)), members.map(\.name).sorted(), item, order, mode.title)
         } else {
+            guard canControlVoiceLocally else { throw CancellationError() }
             confirmation = .favorite(fresh, item, order, mode.title)
         }
         return SonosCommandResult(message: "Confirm \(item.title) in \(group.name).", updatedRooms: [])
     }
 
-    func specificVoiceCommand(_ text: String, selectedName: String?) async throws -> String? {
+    func specificVoiceCommand(_ text: String) async throws -> String? {
+        guard canControlVoiceLocally else { return nil }
         let words = normalized(text)
         func room(_ name: String) -> (RoomGroup, RoomMember)? {
-            for group in groups {
-                if let member = group.members.first(where: { normalized($0.name) == name && !$0.invisible }) { return (group, member) }
+            let matches = groups.flatMap { group in
+                group.members.filter { normalized($0.name) == name && !$0.invisible }.map { (group, $0) }
             }
-            return nil
+            return matches.count == 1 ? matches[0] : nil
         }
         if words.hasPrefix("select ") || words.hasPrefix("use ") {
             let name = words.split(separator: " ").dropFirst().joined(separator: " ")
-            guard let (group, _) = room(name) else { throw ProbeError("No room matches \(name).") }
-            await select(group)
-            return "Selected \(group.name)."
+            guard let (_, member) = room(name) else { throw ProbeError("No unique room matches \(name).") }
+            guard !busy else { throw ProbeError("Wait for the current Sonos change to finish.") }
+            selectVoiceRoom(member.id)
+            return "Selected \(member.name)."
         }
         if words.hasPrefix("group "), words.components(separatedBy: " with ").count == 2 {
             let pair = String(words.dropFirst(6)).components(separatedBy: " with ")
             guard let (_, member) = room(pair[0]), let (target, _) = room(pair[1]) else { throw ProbeError("Name two available rooms.") }
-            let player = try await Speaker.connect(member.location)
-            guard player.id == member.id else { throw ProbeError("The room address changed.") }
-            try await player.join(coordinator: target.coordinator)
+            try await withChange {
+                let player = try await Speaker.connect(member.location)
+                guard player.id == member.id, canControlVoiceLocally else { throw ProbeError("The room connection changed.") }
+                try await player.join(coordinator: target.coordinator)
+            }
             await discover(force: true)
             return "Grouped \(member.name) with \(target.name)."
         }
         if words.hasPrefix("ungroup ") {
             guard let (_, member) = room(String(words.dropFirst(8))) else { throw ProbeError("Name an available room.") }
-            let player = try await Speaker.connect(member.location)
-            guard player.id == member.id else { throw ProbeError("The room address changed.") }
-            try await player.leaveGroup()
+            try await withChange {
+                let player = try await Speaker.connect(member.location)
+                guard player.id == member.id, canControlVoiceLocally else { throw ProbeError("The room connection changed.") }
+                try await player.leaveGroup()
+            }
             await discover(force: true)
             return "Ungrouped \(member.name)."
         }
         if words.hasPrefix("reverse the queue") || words.hasPrefix("reverse queue") {
             let needle = words.components(separatedBy: " in ").dropFirst().joined(separator: " in ")
-            let explicit = needle.isEmpty ? selectedName : needle
-            let target = explicit.flatMap { room(normalized($0))?.0 }
-            guard let group = target ?? (needle.isEmpty ? selected : nil) else { throw ProbeError("Name an available room.") }
+            guard let group = needle.isEmpty ? selected : room(needle)?.0 else { throw ProbeError("Name an available room.") }
             let fresh = try await Discovery.coordinator(for: group).snapshot(group)
             if let reason = fresh.reverseUnavailable { throw ProbeError(reason) }
+            guard canControlVoiceLocally else { throw CancellationError() }
             confirmation = .reverse(fresh)
             return "Confirm reversing the queue in \(group.name)."
         }

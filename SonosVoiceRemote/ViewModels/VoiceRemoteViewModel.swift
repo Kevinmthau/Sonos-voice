@@ -4,7 +4,7 @@ import SwiftUI
 @MainActor
 final class VoiceRemoteViewModel: ObservableObject {
     @Published private(set) var rooms: [SonosRoom] = []
-    @Published var selectedRoomID: String = ""
+    @Published private var preferredRoomID: String = ""
     @Published private(set) var connectionState = SonosConnectionState.unavailable("Checking Sonos controller...")
     @Published var selectedHouseholdID: String = ""
     @Published private(set) var transcript = ""
@@ -24,6 +24,8 @@ final class VoiceRemoteViewModel: ObservableObject {
     private let connectionCoordinator: ConnectionCoordinator
     private let voiceCommandCoordinator: VoiceCommandCoordinator
     private var hasLoaded = false
+    private var connectionGeneration = UUID()
+    private var roomRefreshID = UUID()
 
     init(
         speechRecognizer: any SpeechRecognizing,
@@ -48,8 +50,13 @@ final class VoiceRemoteViewModel: ObservableObject {
         )
     }
 
+    var selectedRoomID: String {
+        if let local, rooms.contains(where: { $0.householdID == "lan" }) { return local.selectedMemberID }
+        return preferredRoomID
+    }
+
     var selectedRoom: SonosRoom? {
-        rooms.first(where: { $0.id == selectedRoomID }) ?? rooms.first
+        rooms.first { $0.id == selectedRoomID }
     }
 
     var selectedRoomName: String {
@@ -113,17 +120,23 @@ final class VoiceRemoteViewModel: ObservableObject {
     }
 
     func refreshConnection() async {
+        let generation = connectionGeneration
+        let refresh = roomRefreshID
         let state = await connectionCoordinator.sonosConnectionState()
+        guard generation == connectionGeneration, refresh == roomRefreshID else { return }
         applyConnectionState(state)
     }
 
     func refreshRooms() async {
+        let refresh = UUID()
+        roomRefreshID = refresh
         let state = await connectionCoordinator.sonosConnectionState()
+        guard refresh == roomRefreshID else { return }
         applyConnectionState(state, updateStatus: false)
 
         guard state.isReady else {
             rooms = []
-            selectedRoomID = ""
+            preferredRoomID = ""
             statusText = state.detail
             appendLog(state.detail)
             return
@@ -131,11 +144,12 @@ final class VoiceRemoteViewModel: ObservableObject {
 
         do {
             let discoveredRooms = try await connectionCoordinator.discoverRooms()
+            guard refresh == roomRefreshID else { return }
             rooms = discoveredRooms.sorted { $0.name < $1.name }
             updateSpeechCommandContext()
 
             if selectedRoomID.isEmpty || rooms.contains(where: { $0.id == selectedRoomID }) == false {
-                selectedRoomID = rooms.first?.id ?? ""
+                preferredRoomID = rooms.first?.id ?? ""
             }
 
             statusText = rooms.isEmpty
@@ -143,6 +157,7 @@ final class VoiceRemoteViewModel: ObservableObject {
                 : "Ready. Found \(rooms.count) Sonos room\(rooms.count == 1 ? "" : "s")."
             appendLog(statusText)
         } catch {
+            guard refresh == roomRefreshID else { return }
             statusText = error.localizedDescription
             appendLog("Room discovery failed: \(error.localizedDescription)")
         }
@@ -167,25 +182,38 @@ final class VoiceRemoteViewModel: ObservableObject {
         applySpotifyConnectionState(state, updateStatus: updateStatus)
     }
 
+    private func beginConnectionChange() -> UUID {
+        connectionGeneration = UUID()
+        roomRefreshID = UUID()
+        return connectionGeneration
+    }
+
     func connectSonos() async {
+        let generation = beginConnectionChange()
         do {
             let state = try await connectionCoordinator.connectSonos()
+            guard generation == connectionGeneration else { return }
             applyConnectionState(state)
             statusText = state.detail
             appendLog(state.detail)
             await refreshRooms()
         } catch {
+            guard generation == connectionGeneration else { return }
             statusText = error.localizedDescription
             appendLog("Sonos connection failed: \(error.localizedDescription)")
             let state = await connectionCoordinator.sonosConnectionState()
+            guard generation == connectionGeneration else { return }
             applyConnectionState(state, updateStatus: false)
         }
     }
 
     func disconnectSonos() async {
+        let generation = beginConnectionChange()
         let state = await connectionCoordinator.disconnectSonos()
+        guard generation == connectionGeneration else { return }
+        roomRefreshID = UUID()
         rooms = []
-        selectedRoomID = ""
+        preferredRoomID = ""
         applyConnectionState(state)
         statusText = state.detail
         appendLog(state.detail)
@@ -213,12 +241,15 @@ final class VoiceRemoteViewModel: ObservableObject {
     }
 
     func updateSelectedHousehold(id: String) async {
+        let generation = beginConnectionChange()
         do {
             let state = try await connectionCoordinator.selectHousehold(id: id)
+            guard generation == connectionGeneration else { return }
             applyConnectionState(state)
             appendLog("Selected Sonos household: \(state.selectedHouseholdName)")
             await refreshRooms()
         } catch {
+            guard generation == connectionGeneration else { return }
             statusText = error.localizedDescription
             appendLog("Household selection failed: \(error.localizedDescription)")
         }
@@ -239,16 +270,20 @@ final class VoiceRemoteViewModel: ObservableObject {
             return
         }
 
+        let generation = connectionGeneration
         do {
             let state = try await connectionCoordinator.handleSonosCallback(url)
+            guard generation == connectionGeneration else { return }
             applyConnectionState(state)
             statusText = "Sonos authorization completed."
             appendLog(statusText)
             await refreshRooms()
         } catch {
+            guard generation == connectionGeneration else { return }
             statusText = error.localizedDescription
             appendLog("Sonos authorization failed: \(error.localizedDescription)")
             let state = await connectionCoordinator.sonosConnectionState()
+            guard generation == connectionGeneration else { return }
             applyConnectionState(state, updateStatus: false)
         }
     }
@@ -284,12 +319,11 @@ final class VoiceRemoteViewModel: ObservableObject {
     func processTranscript(_ transcript: String) async {
         let cleanedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         self.transcript = cleanedTranscript
-        if let local, local.online, UserDefaults.standard.string(forKey: "voice.speakerConnection") != "cloud", !isExecuting {
+        if let local, local.canControlVoiceLocally, !isExecuting {
             isExecuting = true
             do {
-                if let message = try await local.specificVoiceCommand(cleanedTranscript, selectedName: selectedRoom?.name) {
+                if let message = try await local.specificVoiceCommand(cleanedTranscript) {
                     await refreshRooms()
-                    if let group = local.selected { updateSelectedRoom(id: group.coordinator.id) }
                     parsedIntent = nil
                     statusText = message
                     isExecuting = false
@@ -314,7 +348,11 @@ final class VoiceRemoteViewModel: ObservableObject {
     }
 
     func updateSelectedRoom(id: String) {
-        selectedRoomID = id
+        if let local, rooms.contains(where: { $0.id == id && $0.householdID == "lan" }) {
+            local.selectVoiceRoom(id)
+        } else {
+            preferredRoomID = id
+        }
         if let selectedRoom {
             appendLog("Selected room: \(selectedRoom.name)")
         }
@@ -424,6 +462,8 @@ final class VoiceRemoteViewModel: ObservableObject {
         }
 
         isExecuting = true
+        defer { isExecuting = false }
+        let generation = connectionGeneration
         statusText = "Executing \(intent.action.displayName)..."
         appendLog("Executing intent: \(intent.summary)")
 
@@ -433,13 +473,16 @@ final class VoiceRemoteViewModel: ObservableObject {
                 rooms: rooms,
                 selectedRoom: selectedRoom
             )
+            let spotifyState = voiceCommandCoordinator.takePendingSpotifyConnectionState()
+            guard generation == connectionGeneration else { return }
             mergeUpdatedRooms(result.updatedRooms)
-            if let spotifyState = voiceCommandCoordinator.takePendingSpotifyConnectionState() {
+            if let spotifyState {
                 applySpotifyConnectionState(spotifyState, updateStatus: false)
             }
             statusText = result.message
             appendLog(result.message)
         } catch {
+            guard generation == connectionGeneration else { return }
             statusText = error.localizedDescription
             appendLog("Execution failed: \(error.localizedDescription)")
             if let spotifyState = await voiceCommandCoordinator.refreshSpotifyConnectionIfAuthenticationRequired(error) {
@@ -447,7 +490,6 @@ final class VoiceRemoteViewModel: ObservableObject {
             }
         }
 
-        isExecuting = false
     }
 
     private func mergeUpdatedRooms(_ updatedRooms: [SonosRoom]) {
@@ -455,7 +497,7 @@ final class VoiceRemoteViewModel: ObservableObject {
         rooms = updatedRooms.sorted { $0.name < $1.name }
         updateSpeechCommandContext()
         if rooms.contains(where: { $0.id == selectedRoomID }) == false {
-            selectedRoomID = rooms.first?.id ?? ""
+            preferredRoomID = rooms.first?.id ?? ""
         }
     }
 

@@ -27,3 +27,14 @@ final class PlaybackOrderTests: XCTestCase {
         XCTAssertThrowsError(try NativePlaylistOrder.matchedEntries(identifiers: [["12"], ["i.ABC"]], positions: [1, 0]).apply(to: [a, b]))
     }
 }
+
+extension PlaybackOrderTests {
+    func testAliasedEntryLeavesAUniqueCatalogSlotForTheNextOccurrence() async throws {
+        let fixture = SpeakerFixture()
+        fixture.titles = ["42", "i.personal"]
+        let player = try await fixture.connect()
+        let snapshot = try await player.snapshot(fixture.group)
+        XCTAssertEqual(snapshot.observedSlots(for: [["42", "i.personal"], ["42"]]), [1, 0])
+        XCTAssertNil(snapshot.observedSlots(for: [["42", "i.personal"], ["42"], ["42"]]))
+    }
+}

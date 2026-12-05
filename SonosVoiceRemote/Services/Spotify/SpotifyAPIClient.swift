@@ -16,6 +16,8 @@ actor SpotifyAPIClient: SpotifyAPIClienting {
     private let session: URLSession
     private let tokenStore: any SpotifyTokenStoring
     private let decoder = JSONDecoder()
+    private var generation = UUID()
+    private var refreshing: Task<Void, Error>?
 
     init(
         configuration: SpotifyConfiguration,
@@ -49,6 +51,8 @@ actor SpotifyAPIClient: SpotifyAPIClienting {
     }
 
     func exchangeAuthorizationCode(_ code: String, codeVerifier: String) async throws {
+        try Task.checkCancellation()
+        let requestGeneration = generation
         if let configurationMessage = configuration.configurationMessage {
             throw SpotifyPlaybackError.configurationRequired(configurationMessage)
         }
@@ -70,6 +74,8 @@ actor SpotifyAPIClient: SpotifyAPIClienting {
         ])
 
         let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
+        guard requestGeneration == generation else { throw CancellationError() }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw SpotifyPlaybackError.transportFailure("Spotify token exchange returned an invalid response.")
         }
@@ -80,6 +86,9 @@ actor SpotifyAPIClient: SpotifyAPIClienting {
         }
 
         let tokenResponse = try decoder.decode(SpotifyOAuthTokenResponse.self, from: data)
+        generation = UUID()
+        refreshing?.cancel()
+        refreshing = nil
         tokenStore.save(
             SpotifyStoredAuthTokens(
                 accessToken: tokenResponse.accessToken,
@@ -127,6 +136,9 @@ actor SpotifyAPIClient: SpotifyAPIClienting {
     }
 
     func clearTokens() async {
+        generation = UUID()
+        refreshing?.cancel()
+        refreshing = nil
         tokenStore.delete()
     }
 
@@ -152,19 +164,23 @@ actor SpotifyAPIClient: SpotifyAPIClienting {
         bodyData: Data? = nil,
         retryOnAuthenticationFailure: Bool = true
     ) async throws -> Response {
+        let requestGeneration = generation
         let request = try await makeRequest(
             path: path,
             method: method,
             queryItems: queryItems,
             bodyData: bodyData
         )
+        guard requestGeneration == generation else { throw CancellationError() }
         let (data, response) = try await session.data(for: request)
+        guard requestGeneration == generation else { throw CancellationError() }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw SpotifyPlaybackError.transportFailure("Spotify returned an invalid response.")
         }
 
         if httpResponse.statusCode == 401 {
-            if retryOnAuthenticationFailure, try await refreshAccessTokenIfPossible() {
+            if retryOnAuthenticationFailure, try await refreshAccessTokenIfPossible(rejected: request) {
+                guard requestGeneration == generation else { throw CancellationError() }
                 return try await send(
                     path: path,
                     method: method,
@@ -174,7 +190,9 @@ actor SpotifyAPIClient: SpotifyAPIClienting {
                 )
             }
 
-            tokenStore.delete()
+            if let token = currentTokens().accessToken, request.value(forHTTPHeaderField: "Authorization") == "Bearer \(token)" {
+                await clearTokens()
+            }
             throw SpotifyPlaybackError.authenticationRequired(SpotifyConnectionState.defaultAuthenticationDetail)
         }
 
@@ -263,12 +281,28 @@ actor SpotifyAPIClient: SpotifyAPIClienting {
         throw SpotifyPlaybackError.authenticationRequired(SpotifyConnectionState.defaultAuthenticationDetail)
     }
 
-    private func refreshAccessTokenIfPossible() async throws -> Bool {
+    private func refreshAccessTokenIfPossible(rejected request: URLRequest? = nil) async throws -> Bool {
         let tokens = currentTokens()
+        if let request, let token = tokens.accessToken,
+           request.value(forHTTPHeaderField: "Authorization") != "Bearer \(token)" { return true }
+        if let refreshing {
+            try await refreshing.value
+            return true
+        }
         guard let refreshToken = tokens.refreshToken, !refreshToken.isEmpty else {
             return false
         }
+        let requestGeneration = generation
+        let task = Task {
+            defer { if generation == requestGeneration { refreshing = nil } }
+            try await performRefresh(tokens: tokens, refreshToken: refreshToken, generation: requestGeneration)
+        }
+        refreshing = task
+        try await task.value
+        return true
+    }
 
+    private func performRefresh(tokens: SpotifyStoredAuthTokens, refreshToken: String, generation requestGeneration: UUID) async throws {
         guard let clientID = configuration.clientID, !clientID.isEmpty else {
             throw SpotifyPlaybackError.configurationRequired("Set SpotifyClientID before refreshing Spotify tokens.")
         }
@@ -284,6 +318,7 @@ actor SpotifyAPIClient: SpotifyAPIClienting {
         ])
 
         let (data, response) = try await session.data(for: request)
+        guard requestGeneration == generation else { throw CancellationError() }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw SpotifyPlaybackError.transportFailure("Spotify token refresh returned an invalid response.")
         }
@@ -305,7 +340,6 @@ actor SpotifyAPIClient: SpotifyAPIClienting {
                 scope: tokenResponse.scope ?? tokens.scope
             )
         )
-        return true
     }
 
     private func currentTokens() -> SpotifyStoredAuthTokens {

@@ -149,7 +149,7 @@ private final class QueueTrial {
     }
 
     /// A queue revision is opaque. Re-read order after the move because AVTransport returns no new revision.
-    private func reconcile() async throws {
+    private func reconcile(allowRestoredTrials: Bool = false) async throws {
         try await checkSource()
         let live = try await player.directory("Q:0")
         if recovery.awaitingAppend == true {
@@ -184,7 +184,37 @@ private final class QueueTrial {
             try save()
             return
         }
+        if allowRestoredTrials, recovery.pendingOrder == nil, live.identities == recovery.order,
+           try restoredTrialsConnect(to: live.updateID) {
+            recovery.revision = live.updateID
+            try save()
+            return
+        }
         throw ProbeError("The queue changed outside this trial. The snapshot is available for inspection.")
+    }
+
+    /// A later, verified restore can return the same queue at a new revision. Each link must
+    /// account for the exact starting revision, group and order. An external edit leaves a gap.
+    private func restoredTrialsConnect(to liveRevision: Int) throws -> Bool {
+        let files = try FileManager.default.contentsOfDirectory(at: journal.deletingLastPathComponent(),
+                                                                includingPropertiesForKeys: nil)
+        var transitions: [(captured: Date, from: Int, to: Int)] = []
+        for file in files where file != journal && file.pathExtension == "recovery" {
+            guard let data = try? Data(contentsOf: file),
+                  let child = try? JSONDecoder().decode(Recovery.self, from: data),
+                  child.restored, child.coordinator == recovery.coordinator, child.captured >= recovery.captured,
+                  child.order == recovery.order,
+                  let before = try? TrialFile.load(file.deletingPathExtension()),
+                  before.captured == child.captured, before.group.hasSamePlayers(as: snapshot.group),
+                  before.listing.identities == recovery.order else { continue }
+            transitions.append((child.captured, before.listing.updateID, child.revision))
+        }
+        var verified: Set<Int> = [recovery.revision]
+        for transition in transitions.sorted(by: { $0.captured < $1.captured }) where verified.contains(transition.from) {
+            if transition.to == liveRevision { return true }
+            verified.insert(transition.to)
+        }
+        return false
     }
 
     func reorder(to desired: [String]) async throws {
@@ -286,7 +316,7 @@ private final class QueueTrial {
     }
 
     func restore() async throws {
-        try await reconcile()
+        try await reconcile(allowRestoredTrials: true)
         let original = recovery.originalTransport
         let current = try await player.transport()
         // Stop/pause before seeking if the original room was quiet.

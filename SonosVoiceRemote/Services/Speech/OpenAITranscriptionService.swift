@@ -94,8 +94,8 @@ final class OpenAITranscriptionService: NSObject, SpeechRecognizing, VoiceComman
 
         let audioSession = AVAudioSession.sharedInstance()
         do {
-            try audioSession.setCategory(.record, mode: .spokenAudio, options: [.duckOthers])
-            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+            try audioSession.setCategory(.playAndRecord, mode: .default, options: [.duckOthers])
+            try audioSession.setActive(true)
         } catch {
             throw SpeechRecognizerError.audioSessionFailure("Unable to start the audio session.")
         }

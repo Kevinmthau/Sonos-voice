@@ -729,3 +729,23 @@ private extension URLRequest {
         return String(data: data, encoding: .utf8)
     }
 }
+
+extension SpotifyIntegrationTests {
+    func testPlaybackRequiresOneMatchingRoomDevice() async {
+        let tracks = [SpotifyTrack(id: "t", name: "Track", uri: "spotify:track:t", artists: [])]
+        let cases = [
+            [SpotifyDevice(id: "office", name: "Office"), SpotifyDevice(id: "phone", name: "Office 2", type: "smartphone")],
+            [SpotifyDevice(id: "one", name: "Office 2"), SpotifyDevice(id: "two", name: "Sonos Office 2")]
+        ]
+        for devices in cases {
+            let api = MockSpotifyAPIClient(tracks: tracks, devices: devices)
+            let service = SpotifyMusicPlaybackService(configuration: makeConfiguration(), apiClient: api)
+            do {
+                _ = try await service.play(query: "track", in: SonosRoom(name: "Office 2"))
+                XCTFail("Transferred playback without a unique speaker match")
+            } catch { }
+            let calls = await api.recordedCalls
+            XCTAssertEqual(calls, [.search(query: "track", market: "US", limit: 5), .devices])
+        }
+    }
+}

@@ -82,12 +82,45 @@ private func matchEntries(_ entries: [Set<String>], items: [DirectoryItem], elig
     for index in items.indices.reversed() where eligible(items[index]) {
         if let id = items[index].appleSongID { slots[id, default: []].append(index) }
     }
-    var matched: [Int] = []
-    for ids in entries {
-        let candidates = ids.compactMap { id in slots[id]?.last.map { (id, $0) } }
-        guard let (id, slot) = candidates.min(by: { $0.1 < $1.1 }) else { return nil }
-        slots[id]?.removeLast()
-        matched.append(slot)
+    var free = slots
+    var owner = [Int?](repeating: nil, count: items.count)
+    var matched = [Int](repeating: -1, count: entries.count)
+
+    for occurrence in entries.indices {
+        // First take the earliest free slot. If an earlier occurrence took the only
+        // compatible one, follow its alternative identifiers to find a free slot.
+        var work = [occurrence]
+        var displacedBy: [Int: Int] = [:]
+        var visitedIDs = Set<String>()
+        var next = 0
+        while next < work.count {
+            let entry = work[next]
+            next += 1
+            let candidates = entries[entry].compactMap { id in free[id]?.last.map { (id, $0) } }
+            if let (id, slot) = candidates.min(by: { $0.1 < $1.1 }) {
+                free[id]?.removeLast()
+                var current = entry
+                var destination = slot
+                while true {
+                    let previous = matched[current]
+                    owner[destination] = current
+                    matched[current] = destination
+                    guard let requester = displacedBy[current] else { break }
+                    current = requester
+                    destination = previous
+                }
+                break
+            }
+            for id in entries[entry].sorted() where visitedIDs.insert(id).inserted {
+                for slot in (slots[id] ?? []).reversed() {
+                    if let occupant = owner[slot], displacedBy[occupant] == nil {
+                        displacedBy[occupant] = entry
+                        work.append(occupant)
+                    }
+                }
+            }
+        }
+        guard matched[occurrence] >= 0 else { return nil }
     }
     return matched
 }

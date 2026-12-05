@@ -104,7 +104,10 @@ private struct GroupEditor: View {
                     Button("Apply") {
                         applying = true
                         Task {
-                            do { try await local.configureGroup(group, members: selected); dismiss() }
+                            do {
+                                try await local.withChange { try await local.configureGroup(group, members: selected) }
+                                dismiss()
+                            }
                             catch { message = error.localizedDescription }
                             await local.discover(force: true)
                             applying = false

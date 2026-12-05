@@ -590,6 +590,7 @@ private actor TestSonosController: SonosControlling {
     private var playEverywhereCallCount = 0
     private var groupEverywhereCallCount = 0
     private let pauseDelay: Duration
+    private let onDiscovery: (@Sendable () -> Void)?
     private let playEverywhereError: SonosControllerError?
     private let household = SonosHousehold(
         id: "test-household",
@@ -602,10 +603,12 @@ private actor TestSonosController: SonosControlling {
         SonosRoom(name: "Living Room", volume: 25, isCoordinator: true, groupName: "Living Room"),
         SonosRoom(name: "Bedroom", volume: 15, isCoordinator: true, groupName: "Bedroom"),
         SonosRoom(name: "Dining Room", volume: 18, isCoordinator: true, groupName: "Dining Room")
-    ], pauseDelay: Duration = .milliseconds(60), playEverywhereError: SonosControllerError? = nil) {
+    ], pauseDelay: Duration = .milliseconds(60), playEverywhereError: SonosControllerError? = nil,
+       onDiscovery: (@Sendable () -> Void)? = nil) {
         self.rooms = seedRooms
         self.groups = seedRooms.map { SonosGroup(id: $0.id, name: $0.name, roomNames: [$0.name]) }
         self.pauseDelay = pauseDelay
+        self.onDiscovery = onDiscovery
         self.playEverywhereError = playEverywhereError
     }
 
@@ -646,6 +649,7 @@ private actor TestSonosController: SonosControlling {
     }
 
     func discoverRooms() async throws -> [SonosRoom] {
+        onDiscovery?()
         try await Task.sleep(for: .milliseconds(120))
         return rooms.sorted { $0.name < $1.name }
     }
@@ -768,7 +772,7 @@ private actor TestSonosController: SonosControlling {
         )
     }
 
-    func groupEverywhere() async throws -> SonosCommandResult {
+    func groupEverywhere(from room: SonosRoom?) async throws -> SonosCommandResult {
         groupEverywhereCallCount += 1
         try await Task.sleep(for: .milliseconds(90))
 
@@ -785,7 +789,7 @@ private actor TestSonosController: SonosControlling {
         return SonosCommandResult(message: "Test Sonos grouped all rooms.", updatedRooms: rooms)
     }
 
-    func playEverywhere(query: String?) async throws -> SonosCommandResult {
+    func playEverywhere(query: String?, from room: SonosRoom?) async throws -> SonosCommandResult {
         playEverywhereCallCount += 1
         if let playEverywhereError {
             throw playEverywhereError
@@ -818,7 +822,7 @@ private actor TestSonosController: SonosControlling {
         return SonosCommandResult(message: message, updatedRooms: rooms)
     }
 
-    func pauseEverywhere() async throws -> SonosCommandResult {
+    func pauseEverywhere(from room: SonosRoom?) async throws -> SonosCommandResult {
         try await Task.sleep(for: .milliseconds(70))
 
         rooms = rooms.map { room in
@@ -851,5 +855,75 @@ private actor TestSonosController: SonosControlling {
         }
 
         update(&rooms[index])
+    }
+}
+
+@MainActor
+final class VoiceRoutingRegressionTests: XCTestCase {
+    func testVoiceUsesRememberedLocalSelection() async throws {
+        let defaults = UserDefaults.standard
+        let old = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        var arguments = old
+        arguments["localSonos.lastCoordinator"] = "office"
+        let storedGroups: [[String: Any]] = ["bedroom", "office"].map { room in
+            let member: [String: Any] = ["id": room, "name": room.capitalized, "location": "http://fixture.invalid/device", "invisible": false]
+            return ["id": room + "-group", "coordinator": member, "members": [member]]
+        }
+        arguments["localSonos.groups"] = try JSONSerialization.data(withJSONObject: storedGroups)
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(old, forName: UserDefaults.argumentDomain) }
+        let local = LocalSystem()
+        XCTAssertEqual(local.selected?.name, "Office")
+        let rooms = ["bedroom", "office"].map { SonosRoom(id: $0, name: $0.capitalized, playerID: $0, groupID: $0 + "-group", householdID: "lan") }
+        let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: TestSonosController(seedRooms: rooms), musicPlaybackService: TestMusicPlaybackService(), intentParser: IntentParser(), local: local)
+        await model.loadIfNeeded()
+        XCTAssertEqual(model.selectedRoomID, local.selectedID)
+    }
+
+    func testAppleMusicRequestWithCloudControllerDoesNotStartSpotify() async {
+        let music = TestMusicPlaybackService()
+        let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: TestSonosController(), musicPlaybackService: music, intentParser: IntentParser())
+        await model.loadIfNeeded()
+        await model.processTranscript("Play Road Trip on Apple Music")
+        XCTAssertEqual(music.startPlaybackCallCount, 0)
+    }
+
+    func testSignInStaysConnectedAfterNextSonosCommand() async {
+        let music = TestMusicPlaybackService(state: .authenticationRequired("expired"))
+        let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: TestSonosController(), musicPlaybackService: music, intentParser: IntentParser())
+        await model.loadIfNeeded()
+        await model.processTranscript("play jazz on Spotify")
+        await model.connectSpotify()
+        XCTAssertEqual(model.spotifyConnectionState.status, .connected)
+        await model.executeManual(.pause)
+        XCTAssertEqual(model.spotifyConnectionState.status, .connected)
+    }
+}
+
+extension VoiceRoutingRegressionTests {
+    func testInFlightDiscoveryCannotRepopulateRoomsAfterDisconnect() async {
+        let started = expectation(description: "Room discovery started")
+        let cloud = TestSonosController(onDiscovery: { started.fulfill() })
+        let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: cloud,
+                                         musicPlaybackService: TestMusicPlaybackService(), intentParser: IntentParser())
+        let discovery = Task { await model.refreshRooms() }
+        await fulfillment(of: [started], timeout: 2)
+        await model.disconnectSonos()
+        await discovery.value
+        XCTAssertTrue(model.rooms.isEmpty)
+        XCTAssertFalse(model.connectionState.isReady)
+    }
+
+    func testCloudFallbackRequiresTheSamePlayerIdentity() async throws {
+        let other = SonosRoom(id: "cloud-office", name: "Office", playerID: "other-player", householdID: "other-house")
+        let cloud = TestSonosController(seedRooms: [other])
+        let controller = LocalFirstSonosController(local: LocalSystem(), cloud: cloud)
+        let localRoom = SonosRoom(id: "local-office", name: "Office", playerID: "original-player", householdID: "lan")
+        do {
+            _ = try await controller.pause(room: localRoom)
+            XCTFail("Controlled a different speaker with the same name")
+        } catch SonosControllerError.unavailableLocalRoom { }
+        let counts = await cloud.commandCounts()
+        XCTAssertEqual(counts.pause, 0)
     }
 }

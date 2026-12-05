@@ -1,10 +1,27 @@
 import Foundation
 
-struct SonosHTTPClient: Sendable {
-    let configuration: RealSonosConfiguration
-    let session: URLSession
-    let tokenStore: SonosTokenStore
-    let refreshTokens: (@Sendable (String) async throws -> StoredAuthTokens)?
+actor SonosHTTPClient {
+    private let configuration: RealSonosConfiguration
+    private let session: URLSession
+    private let tokenStore: SonosTokenStore
+    private let refreshTokens: (@Sendable (String) async throws -> StoredAuthTokens)?
+    private var generation = UUID()
+    private var refreshing: Task<Void, Error>?
+
+    init(configuration: RealSonosConfiguration, session: URLSession, tokenStore: SonosTokenStore,
+         refreshTokens: (@Sendable (String) async throws -> StoredAuthTokens)?) {
+        self.configuration = configuration
+        self.session = session
+        self.tokenStore = tokenStore
+        self.refreshTokens = refreshTokens
+    }
+
+    func replaceTokens(with tokens: StoredAuthTokens?) {
+        generation = UUID()
+        refreshing?.cancel()
+        refreshing = nil
+        if let tokens { tokenStore.save(tokens) } else { tokenStore.delete() }
+    }
 
     func sendNoContent(path: String, method: String) async throws {
         let _: SonosEmptyResponse = try await send(path: path, method: method)
@@ -46,14 +63,18 @@ struct SonosHTTPClient: Sendable {
         bodyData: Data?,
         retryOnAuthenticationFailure: Bool = true
     ) async throws -> Response {
+        let requestGeneration = generation
         let request = try await makeRequest(path: path, method: method, bodyData: bodyData)
+        guard requestGeneration == generation else { throw CancellationError() }
         let (data, response) = try await session.data(for: request)
+        guard requestGeneration == generation else { throw CancellationError() }
         guard let httpResponse = response as? HTTPURLResponse else {
             throw SonosControllerError.transportFailure("The real Sonos API returned an invalid response.")
         }
 
         if httpResponse.statusCode == 401 {
-            if retryOnAuthenticationFailure, try await refreshAccessTokenIfPossible() {
+            if retryOnAuthenticationFailure, try await refreshAccessTokenIfPossible(rejected: request) {
+                guard requestGeneration == generation else { throw CancellationError() }
                 return try await send(
                     path: path,
                     method: method,
@@ -122,8 +143,14 @@ struct SonosHTTPClient: Sendable {
         throw SonosControllerError.authenticationRequired(configuration.authenticationMessage)
     }
 
-    private func refreshAccessTokenIfPossible() async throws -> Bool {
+    private func refreshAccessTokenIfPossible(rejected request: URLRequest? = nil) async throws -> Bool {
         let tokens = currentTokens()
+        if let request, let token = tokens.accessToken,
+           request.value(forHTTPHeaderField: "Authorization") != "Bearer \(token)" { return true }
+        if let refreshing {
+            try await refreshing.value
+            return true
+        }
         guard let refreshToken = tokens.refreshToken, !refreshToken.isEmpty else {
             return false
         }
@@ -132,8 +159,15 @@ struct SonosHTTPClient: Sendable {
             throw SonosControllerError.authenticationRequired("Sonos tokens expired. Sign in again.")
         }
 
-        let refreshedTokens = try await refreshTokens(refreshToken)
-        tokenStore.save(refreshedTokens)
+        let requestGeneration = generation
+        let task = Task {
+            defer { if generation == requestGeneration { refreshing = nil } }
+            let replacement = try await refreshTokens(refreshToken)
+            guard generation == requestGeneration else { throw CancellationError() }
+            tokenStore.save(replacement)
+        }
+        refreshing = task
+        try await task.value
         return true
     }
 
