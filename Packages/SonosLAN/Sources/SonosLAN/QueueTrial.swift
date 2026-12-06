@@ -3,7 +3,7 @@ import Foundation
 /// The first verified range reports the playing track. Following ranges leave current transport controls to the listener.
 public typealias PlaylistProgressHandler = @Sendable (_ added: Int, _ total: Int, _ initialPlayback: TransportState?) async -> Void
 
-/// Sonos refused the playlist container, and no complete song list was available to add the songs one at a time.
+/// Sonos refused the playlist container, and no song in the supplied list could be added one at a time instead.
 /// The previous queue has been restored. songCount is the length of the song list supplied, or 0 when there was none.
 public struct PlaylistRejectedError: LocalizedError {
     public let code: String
@@ -12,6 +12,15 @@ public struct PlaylistRejectedError: LocalizedError {
     public var errorDescription: String? {
         "Sonos could not add this Apple Music playlist (\(code)). Check that it plays with the linked account in the Sonos app."
     }
+}
+
+/// How the controller treats a song Sonos refuses while it adds a playlist one song at a time.
+enum SongRefusal {
+    /// Seconds to wait before each resend. A provider can refuse a playable song temporarily.
+    @TaskLocal static var retryDelays: [Int] = [2, 5, 10]
+    /// A song still refused after its retries is left out. This many refusals in a row point to the
+    /// account or service rather than individual songs, so the load stops and the queue is restored.
+    static let limitInARow = 5
 }
 
 extension Speaker {
@@ -31,8 +40,10 @@ extension Speaker {
         try await playFavorite(favorite, order: reversed ? .reverse : .original, file: file)
     }
 
+    /// Returns the titles of songs left out because Apple Music could not identify them or Sonos refused them.
+    @discardableResult
     public func playFavorite(_ favorite: DirectoryItem, order: NativePlaylistOrder, fallbackTracks: [ApplePlaylistTrack] = [],
-                             file: URL, progress: PlaylistProgressHandler? = nil) async throws {
+                             file: URL, progress: PlaylistProgressHandler? = nil) async throws -> [String] {
         try await playPlaylist(order: order, fallbackTracks: fallbackTracks, file: file, progress: progress) { _ in
             guard let current = try await applePlaylistFavorites().first(where: { $0.id == favorite.id && $0.identity == favorite.identity }),
                   let metadata = current.resourceMetadata, let sid = current.serviceID else {
@@ -42,15 +53,17 @@ extension Speaker {
         }
     }
 
+    /// Returns the titles of songs left out because Apple Music could not identify them or Sonos refused them.
+    @discardableResult
     public func playApplePlaylist(_ id: ApplePlaylistID, title: String = "", order: NativePlaylistOrder,
-                                  fallbackTracks: [ApplePlaylistTrack] = [], file: URL, progress: PlaylistProgressHandler? = nil) async throws {
+                                  fallbackTracks: [ApplePlaylistTrack] = [], file: URL, progress: PlaylistProgressHandler? = nil) async throws -> [String] {
         try await playPlaylist(order: order, fallbackTracks: fallbackTracks, file: file, progress: progress) {
             try await resource(for: id, title: title, appleIDs: $0.appleIDs)
         }
     }
 
     private func playPlaylist(order: NativePlaylistOrder, fallbackTracks: [ApplePlaylistTrack], file: URL, progress: PlaylistProgressHandler?,
-                              resource: (QueueSnapshot) async throws -> PlaylistResource) async throws {
+                              resource: (QueueSnapshot) async throws -> PlaylistResource) async throws -> [String] {
         try await TrialFile.exclusively(at: file) {
             let snapshot = try TrialFile.load(file)
             let reference = try await resource(snapshot)
@@ -63,7 +76,7 @@ extension Speaker {
                 throw ProbeError("This speaker cannot append and restore a playlist queue.")
             }
             let trial = try await QueueTrial.start(player: self, snapshot: snapshot, file: file)
-            try await trial.appendAndPlay(reference, order: order, methods: methods, preview: fallbackTracks, progress: progress)
+            return try await trial.appendAndPlay(reference, order: order, methods: methods, preview: fallbackTracks, progress: progress)
         }
     }
 
@@ -324,8 +337,9 @@ private final class QueueTrial {
         if supportsReceipts { try await reconcile() }
     }
 
+    /// Returns the titles of songs left out. A playlist Sonos expands itself leaves none out.
     func appendAndPlay(_ resource: PlaylistResource, order: NativePlaylistOrder, methods: [PlaylistAppendMethod],
-                       preview: [ApplePlaylistTrack], progress: PlaylistProgressHandler?) async throws {
+                       preview: [ApplePlaylistTrack], progress: PlaylistProgressHandler?) async throws -> [String] {
         let tracks = resource.tracks(preview)
         try await reconcile()
         if methods.contains(.queue) {
@@ -352,8 +366,7 @@ private final class QueueTrial {
                 try await reconcile()
                 if fault.code == "800", method != methods.last { continue }
                 if fault.code == "800", let tracks {
-                    try await appendTracksAndPlay(tracks, serviceID: resource.serviceID, methods: methods, progress: progress)
-                    return
+                    return try await appendTracksAndPlay(tracks, serviceID: resource.serviceID, methods: methods, progress: progress)
                 }
                 try await finishRejectedAppend()
                 if fault.code == "800" { throw PlaylistRejectedError(code: fault.code, songCount: preview.count) }
@@ -391,14 +404,14 @@ private final class QueueTrial {
                 try await removeVerifiedAppend()
                 recovery.receipt = nil
                 try save()
-                try await appendTracksAndPlay(tracks, serviceID: resource.serviceID, methods: methods, progress: progress)
-                return
+                return try await appendTracksAndPlay(tracks, serviceID: resource.serviceID, methods: methods, progress: progress)
             }
             try await finishRejectedAppend()
             throw ProbeError("\(reason) Your previous queue was restored.")
         }
         try await reorder(to: snapshot.listing.identities + ordered.map(\.identity))
         try await playFrom(track: snapshot.listing.items.count + 1, uri: ordered[0].uri)
+        return []
     }
 
     private var queueSource: String { "x-rincon-queue:\(player.id)#0" }
@@ -408,13 +421,17 @@ private final class QueueTrial {
         recovery.receipt = AppendReceipt(first: base + 1, count: total - base, total: total, revision: recovery.revision)
     }
 
-    private func appendTracksAndPlay(_ tracks: [AppleTrackResource], serviceID: String, methods: [PlaylistAppendMethod],
-                                     progress: PlaylistProgressHandler?) async throws {
+    private func appendTracksAndPlay(_ list: AppleTrackList, serviceID: String, methods: [PlaylistAppendMethod],
+                                     progress: PlaylistProgressHandler?) async throws -> [String] {
+        let tracks = list.resources
         var useQueue = !methods.contains(.transport)
         var batchSize = useQueue ? 1 : 16
         var successfulBatches = 0
         var singletonRetries = 0
-        let retryDelays = [2, 5, 10]
+        let retryDelays = SongRefusal.retryDelays
+        var skipped = list.unidentified
+        var refusedInARow = 0
+        var started = false
         var start = 0
         while start < tracks.count {
             if Task.isCancelled {
@@ -460,7 +477,19 @@ private final class QueueTrial {
                     try await reconcile()
                     continue
                 }
+                if fault.code == "800", batch.count == 1, refusedInARow + 1 < SongRefusal.limitInARow {
+                    // Apple Music can keep a song in a playlist after it leaves the catalog. The refused
+                    // request added nothing, as reconcile verified, so continue without that song.
+                    skipped.append(tracks[start].title)
+                    refusedInARow += 1
+                    singletonRetries = 0
+                    start += 1
+                    continue
+                }
                 try await finishRejectedAppend()
+                if fault.code == "800", batch.count == 1 {
+                    throw ProbeError("Sonos refused \(SongRefusal.limitInARow) songs in a row, most recently “\(tracks[start].title)” (track \(start + 1) of \(tracks.count), error \(fault.code)). Your previous queue was restored. Check that Apple Music plays in the Sonos app, then try again.")
+                }
                 throw ProbeError("Sonos could not add “\(tracks[start].title)” (track \(start + 1) of \(tracks.count), error \(fault.code)). Your previous queue was restored. Try again or check this song in the Sonos app.")
             }
             let receipt = try AppendReceipt(first: response.number("FirstTrackNumberEnqueued"), count: response.number("NumTracksAdded"),
@@ -500,13 +529,16 @@ private final class QueueTrial {
             }
             // Start promptly on the first verified range. Later appends only extend
             // the queue, so playback can advance naturally or the listener can pause.
+            // Skipped songs were never added, so the first accepted song is always right after the original queue.
             let initial: TransportState?
-            if start == 0, let first = added.first {
+            if !started, let first = added.first {
                 initial = try await playFrom(track: snapshot.listing.items.count + 1, uri: first.uri)
+                started = true
             } else { initial = nil }
             start += batch.count
             await progress?(start, tracks.count, initial)
             singletonRetries = 0
+            refusedInARow = 0
             successfulBatches += 1
             if methods.contains(.transport), batchSize < 16, successfulBatches >= 4 {
                 // An isolated slow track should not force the rest of a long playlist
@@ -517,6 +549,12 @@ private final class QueueTrial {
             }
         }
         try await reconcile()
+        guard started else {
+            // Every song was left out, so nothing plays. Return the room to its previous state.
+            try await finishRejectedAppend()
+            throw ProbeError("Sonos could not add any of this playlist’s songs. Your previous queue was restored.")
+        }
+        return skipped
     }
 
     private func addURI(_ uri: String, metadata: String) async throws -> Element {

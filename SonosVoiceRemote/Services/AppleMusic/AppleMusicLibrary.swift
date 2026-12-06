@@ -252,7 +252,7 @@ final class AppleMusicLibrary {
         if songCount == 0 {
             return start + " This iPhone could not read the playlist’s songs from Apple Music. Check that this iPhone and Sonos use the same Apple Account, or open the playlist from Library → Playlists in Music."
         }
-        return start + " Apple Music could not identify every one of its \(songCount) songs. Songs that are no longer on Apple Music can cause this."
+        return start + " Apple Music could not identify any of its \(songCount) songs."
     }
 
     static func identifiers(_ playlist: Playlist) -> Set<String> {

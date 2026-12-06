@@ -112,6 +112,36 @@ final class LocalPlaybackFlowTests: XCTestCase {
         XCTAssertTrue(speaker.mutations.isEmpty)
     }
 
+    func testFavoriteSkipsSongsAppleMusicCannotIdentifyAndNamesThem() async throws {
+        let speaker = SpeakerFixture(name: "Great Room")
+        speaker.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(speaker.host, forKey: "localSonos.seed")
+        let history = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: history)
+        }
+        let system = LocalSystem(defaults: defaults, session: speaker.session(), backupDirectory: history)
+        await system.discover()
+        let favorite = try XCTUnwrap(system.favorites.first)
+        let original = speaker.titles
+        // A song that left the Apple Music catalog keeps its place in the playlist but has no ID.
+        let tracks = [ApplePlaylistTrack(identifiers: ["101"], title: "One", artist: ""),
+                      ApplePlaylistTrack(identifiers: [], title: "Gone", artist: ""),
+                      ApplePlaylistTrack(identifiers: ["102"], title: "Two", artist: "")]
+        await system.preparePlaylist(title: favorite.title, musicID: "", playlistIDs: [], tracks: tracks, positions: [0, 1, 2],
+                                     order: .original, preferredFavorite: favorite)
+        let request = try XCTUnwrap(system.confirmation, system.notice ?? "Expected a confirmation")
+        XCTAssertTrue(request.message.contains("load the 2 tracks Apple Music identified in the same order and skip 1"), request.message)
+        system.confirmation = nil
+        await system.execute(request)
+        XCTAssertEqual(speaker.titles, original + ["101", "102"])
+        XCTAssertEqual(speaker.state, "PLAYING")
+        XCTAssertEqual(system.notice, "“\(favorite.title)” is playing without 1 song that Apple Music or Sonos could not supply: “Gone”.")
+    }
+
     func testLibraryIdentifiersIncludeTheCatalogIDsWhenShareURLsAreMissing() throws {
         let playlistData = Data("""
         {"id":"p.private","type":"library-playlists","attributes":{"name":"My Shazam Tracks",

@@ -205,7 +205,7 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertFalse(TrialFile.needsRestore(file))
     }
 
-    func testPartiallyIdentifiedPreviewChecksCountAndKnownTracks() async throws {
+    func testPartiallyIdentifiedPreviewReplacesADifferentExpansionWithKnownTracks() async throws {
         // The requested reverse order is [3, unknown, 1].
         let preview = ["3", "", "1"].map {
             ApplePlaylistTrack(identifiers: $0.isEmpty ? [] : [$0], title: $0, artist: "")
@@ -224,10 +224,14 @@ final class QueueTrialTests: XCTestCase {
                 XCTAssertEqual(fixture.titles, original + ["3", "2", "1"])
                 XCTAssertEqual(fixture.state, "PLAYING")
             } else {
-                do {
-                    try await player.playFavorite(favorite, order: .reverse, fallbackTracks: preview, file: file)
-                    XCTFail("Accepted a playlist that differs from the preview")
-                } catch { XCTAssertTrue(error.localizedDescription.contains("differs")) }
+                // Sonos expanded a different playlist. Its range is removed, and the identified
+                // songs are added in the requested order without the unidentified one.
+                let skipped = try await player.playFavorite(favorite, order: .reverse, fallbackTracks: preview, file: file)
+                XCTAssertEqual(skipped, [""])
+                XCTAssertTrue(fixture.mutations.contains("RemoveTrackRangeFromQueue"))
+                XCTAssertEqual(fixture.titles, original + ["3", "1"])
+                XCTAssertEqual(fixture.state, "PLAYING")
+                try await player.restore(file: file)
                 XCTAssertEqual(fixture.titles, original)
                 XCTAssertEqual(fixture.state, "STOPPED")
                 XCTAssertFalse(TrialFile.needsRestore(file))
@@ -443,27 +447,68 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertEqual(fixture.titles, original)
     }
 
-    func testRejectedOrMismatchedLaterBatchRemovesOnlyAcceptedAppend() async throws {
-        for reject in [true, false] {
-            let fixture = SpeakerFixture()
-            fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
-            if reject { fixture.rejectTrackBatch = 2 } else { fixture.substituteTrackInBatch = 2 }
-            let player = try await fixture.connect()
-            let file = directory.appendingPathComponent(UUID().uuidString + ".json")
-            try TrialFile.save(try await player.snapshot(fixture.group), at: file)
-            let favorites = try await player.applePlaylistFavorites()
-            do {
-                try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: playlistTracks(), file: file)
-                XCTFail("Played an incomplete playlist")
-            } catch {}
-            XCTAssertEqual(fixture.trackBatchSizes, reject ? [16, 2, 1, 1, 1, 1, 1] : [16, 2])
-            XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
-            XCTAssertEqual(fixture.state, "STOPPED")
-            XCTAssertEqual(fixture.track, 2)
-            XCTAssertEqual(fixture.elapsed, "0:00:07")
-            XCTAssertEqual(fixture.mode, "SHUFFLE")
-            XCTAssertFalse(TrialFile.needsRestore(file))
+    func testMismatchedLaterBatchRemovesOnlyAcceptedAppend() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        fixture.substituteTrackInBatch = 2
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        do {
+            try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: playlistTracks(), file: file)
+            XCTFail("Played a different song")
+        } catch {}
+        XCTAssertEqual(fixture.trackBatchSizes, [16, 2])
+        XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
+        XCTAssertEqual(fixture.state, "STOPPED")
+        XCTAssertEqual(fixture.track, 2)
+        XCTAssertEqual(fixture.elapsed, "0:00:07")
+        XCTAssertEqual(fixture.mode, "SHUFFLE")
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testSongsSonosKeepsRefusingAreSkippedAndPlaybackContinues() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        fixture.rejectTrackBatch = 2
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let tracks = playlistTracks()
+        let original = fixture.titles
+        let skipped = try await SongRefusal.$retryDelays.withValue([0, 0, 0]) {
+            try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: tracks, file: file)
         }
+        // Each refused song is tried alone through both services and retried before it is left out.
+        XCTAssertEqual(fixture.trackBatchSizes, [16, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+        XCTAssertEqual(skipped, tracks.suffix(2).map(\.title))
+        XCTAssertEqual(fixture.titles, original + tracks.prefix(16).map { $0.identifiers.first! })
+        XCTAssertEqual(fixture.state, "PLAYING")
+        XCTAssertEqual(fixture.track, original.count + 1)
+        try await player.restore(file: file)
+        XCTAssertEqual(fixture.titles, original)
+        XCTAssertEqual(fixture.state, "STOPPED")
+        XCTAssertEqual(fixture.track, 2)
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testManyRefusedSongsInARowStopAndRestoreTheQueue() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        fixture.rejectTrackBatch = 1
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        do {
+            _ = try await SongRefusal.$retryDelays.withValue([0, 0, 0]) {
+                try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: playlistTracks(), file: file)
+            }
+            XCTFail("Kept skipping after every song was refused")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("refused 5 songs in a row"), error.localizedDescription) }
+        // AVTransport narrows the first batch from 16 songs to 1 (5 requests). Then each of the 5 songs
+        // goes alone through the Queue service and is retried 3 times (4 requests each).
+        XCTAssertEqual(fixture.trackBatchSizes.count, 5 + 4 * 5)
+        XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
+        XCTAssertEqual(fixture.state, "STOPPED")
+        XCTAssertTrue(fixture.mutations.isEmpty)
+        XCTAssertFalse(TrialFile.needsRestore(file))
     }
 
     func testTrackBatchesAdaptToSizeAndUseRevisionGuardedSingletons() async throws {
@@ -567,15 +612,33 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertTrue(TrialFile.needsRestore(file))
     }
 
-    func testCannotEnqueueOnlyPartOfThePlaylistWhenAnIdentifierIsMissing() async throws {
+    func testSongsWithoutAnIdentifierAreSkippedInOrder() async throws {
         let fixture = SpeakerFixture()
         fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
         let (player, file) = try await setupTrial(fixture)
         let favorites = try await player.applePlaylistFavorites()
-        let tracks = playlistTracks() + [ApplePlaylistTrack(identifiers: ["local-file"], title: "Local", artist: "Unknown")]
+        let addressable = playlistTracks()
+        var tracks = addressable
+        tracks.insert(ApplePlaylistTrack(identifiers: ["local-file"], title: "Local", artist: "Unknown"), at: 3)
+        let original = fixture.titles
+        let skipped = try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: tracks, file: file)
+        XCTAssertEqual(skipped, ["Local"])
+        XCTAssertEqual(fixture.trackBatchSizes, [16, 2])
+        XCTAssertEqual(fixture.titles, original + addressable.map { $0.identifiers.first! })
+        try await player.restore(file: file)
+        XCTAssertEqual(fixture.titles, original)
+    }
+
+    func testPlaylistWithNoAddressableSongIsRefusedWithoutChanges() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let tracks = [ApplePlaylistTrack(identifiers: ["local-file"], title: "Local", artist: "Unknown"),
+                      ApplePlaylistTrack(identifiers: [], title: "Unmatched", artist: "Unknown")]
         do {
             try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: tracks, file: file)
-            XCTFail("Ignored unaddressable playlist entry")
+            XCTFail("Played a playlist with no addressable song")
         } catch { XCTAssertEqual((error as? PlaylistRejectedError)?.songCount, tracks.count) }
         XCTAssertTrue(fixture.trackBatchSizes.isEmpty)
         XCTAssertTrue(fixture.mutations.isEmpty)

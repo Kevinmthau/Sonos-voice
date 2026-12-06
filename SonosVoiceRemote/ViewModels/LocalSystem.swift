@@ -55,11 +55,15 @@ struct PlaylistPlayback {
 
     var fallbackMessage: String {
         guard !fallbackTracks.isEmpty else { return "" }
+        let count = fallbackTracks.count
         let unresolved = fallbackTracks.filter { $0.identifiers.isEmpty }.count
-        if unresolved > 0 {
-            return " Apple Music could not identify \(unresolved) of \(fallbackTracks.count) tracks. Sonos will need to open the playlist directly."
+        if unresolved == count {
+            return " Apple Music could not identify these tracks. Sonos will need to open the playlist directly."
         }
-        return " If Sonos cannot open the playlist, it will load the \(fallbackTracks.count) tracks from Apple Music in the same order."
+        if unresolved > 0 {
+            return " If Sonos cannot open the playlist, it will load the \(count - unresolved) tracks Apple Music identified in the same order and skip \(unresolved)."
+        }
+        return " If Sonos cannot open the playlist, it will load the \(count) tracks from Apple Music in the same order."
     }
 
     var displayName: String {
@@ -69,13 +73,22 @@ struct PlaylistPlayback {
         }
     }
 
-    func play(on player: Speaker, file: URL, progress: @escaping PlaylistProgressHandler) async throws {
+    /// Returns the titles of songs left out because Apple Music could not identify them or Sonos refused them.
+    func play(on player: Speaker, file: URL, progress: @escaping PlaylistProgressHandler) async throws -> [String] {
         switch source {
         case .favorite(let item):
-            try await player.playFavorite(item, order: nativeOrder, fallbackTracks: fallbackTracks, file: file, progress: progress)
+            return try await player.playFavorite(item, order: nativeOrder, fallbackTracks: fallbackTracks, file: file, progress: progress)
         case .library(let id, let title, _, _):
-            try await player.playApplePlaylist(id, title: title, order: nativeOrder, fallbackTracks: fallbackTracks, file: file, progress: progress)
+            return try await player.playApplePlaylist(id, title: title, order: nativeOrder, fallbackTracks: fallbackTracks, file: file, progress: progress)
         }
+    }
+
+    /// Names the songs left out of a playlist that is playing, up to five of them.
+    static func skippedNotice(_ titles: [String], playlist: String) -> String {
+        let named = titles.prefix(5).map { "“\($0)”" }.joined(separator: ", ")
+        let more = titles.count > 5 ? ", and \(titles.count - 5) more" : ""
+        let songs = titles.count == 1 ? "1 song" : "\(titles.count) songs"
+        return "“\(playlist)” is playing without \(songs) that Apple Music or Sonos could not supply: \(named)\(more)."
     }
 }
 
@@ -573,8 +586,9 @@ final class LocalSystem {
     private func play(_ playback: PlaylistPlayback, on player: Speaker, from saved: QueueSnapshot) async throws {
         let title = playback.source.title
         let group = saved.group
+        let skipped: [String]
         do {
-            try await playback.play(on: player, file: save(saved)) { added, total, initial in
+            skipped = try await playback.play(on: player, file: save(saved)) { added, total, initial in
                 await self.updateProgress(group: group, title: title, added: added, total: total, initial: initial)
             }
         } catch {
@@ -588,6 +602,7 @@ final class LocalSystem {
         // Finish a listener's last pause/resume before releasing the queue for a new operation.
         _ = await playlistTransportTask?.result
         playlistProgress = nil
+        if !skipped.isEmpty { notice = PlaylistPlayback.skippedNotice(skipped, playlist: title) }
     }
 
     private func updateProgress(group: RoomGroup, title: String, added: Int, total: Int, initial: TransportState?) {

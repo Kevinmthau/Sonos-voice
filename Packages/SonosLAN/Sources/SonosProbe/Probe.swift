@@ -81,9 +81,10 @@ enum Probe {
             case "play-favorite":
                 let matches = try await player.applePlaylistFavorites().filter { $0.title == options["--playlist"] }
                 guard matches.count == 1, let favorite = matches.first else { throw ProbeError("No unique native playlist favorite matches this title.") }
-                try await player.playFavorite(favorite, order: favoriteOrder == "reverse" ? .reverse : .original,
-                                              fallbackTracks: tracks, file: file)
+                let skipped = try await player.playFavorite(favorite, order: favoriteOrder == "reverse" ? .reverse : .original,
+                                                            fallbackTracks: tracks, file: file)
                 print("Verified the playlist range and speaker playback.")
+                if !skipped.isEmpty { print("Skipped \(skipped.count) unavailable songs: \(skipped.joined(separator: "; "))") }
             case "reverse":
                 try await player.reverse(file: file)
                 print("Verified reversed order and speaker playback.")
