@@ -45,7 +45,10 @@ extension DirectoryItem {
         return nil
     }
 
-    public var appleSongID: String? {
+    public var appleSongID: String? { Self.appleSongID(uri: uri) }
+
+    /// The Apple Music song ID in a Sonos track URI, such as `x-sonosapi-hls-static:song%3a123?sid=204`.
+    static func appleSongID(uri: String) -> String? {
         guard let url = URLComponents(string: uri), ["x-sonos-http", "x-sonosapi-hls-static"].contains(url.scheme ?? "") else { return nil }
         let stem = url.path.components(separatedBy: ":")
         guard stem.count == 2, ["song", "librarytrack"].contains(stem[0]) else { return nil }
@@ -169,28 +172,16 @@ extension Speaker {
         if exact.count == 1, let match = exact.first, let metadata = match.resourceMetadata {
             return PlaylistResource(uri: match.uri, metadata: metadata, serviceID: sid)
         }
-        struct Account: Hashable {
-            let descriptor: String
-            let serial: String?
-        }
-        let contexts = Set(favorites.compactMap { item -> Account? in
-            guard item.serviceID == sid, let metadata = item.resourceMetadata,
-                  let desc = try? Element.parse(metadata).descendants("desc").first?.text, !desc.isEmpty else { return nil }
-            let serial = URLComponents(string: item.uri)?.queryItems?.first { $0.name == "sn" }?.value
-            return Account(descriptor: desc, serial: serial)
-        })
-        guard contexts.count <= 1 else {
-            throw ProbeError("Several Apple Music accounts are linked. Save this playlist to Sonos Favorites with the account you want.")
-        }
-        let serviceType = Int(service) * 256 + 7
-        let descriptor = contexts.first?.descriptor ?? "SA_RINCON\(serviceType)_X_#Svc\(serviceType)-0-Token"
+        let saved = try await directory("FV:2").items
+        let account = try await appleAccount(serviceID: sid, favorites: saved, playingSerial: nil)
+        let descriptor = account?.descriptor ?? AppleAccount.genericDescriptor(service: service)
         let metadata = """
         <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="\(playlist.objectID)" parentID="-1" restricted="true"><dc:title>\(Element.escaped(title))</dc:title><upnp:class>object.container.playlistContainer</upnp:class><desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">\(Element.escaped(descriptor))</desc></item></DIDL-Lite>
         """
         var uri = URLComponents()
         uri.scheme = "x-rincon-cpcontainer"
         uri.percentEncodedPath = playlist.objectID
-        if let serial = contexts.first?.serial {
+        if let serial = account?.serial {
             // Preserve the account selector and playlist flags advertised by this household.
             let flags = favorites.compactMap { URLComponents(string: $0.uri)?.queryItems?.first { $0.name == "flags" } }.first
             uri.queryItems = [URLQueryItem(name: "sid", value: sid), flags, URLQueryItem(name: "sn", value: serial)].compactMap { $0 }

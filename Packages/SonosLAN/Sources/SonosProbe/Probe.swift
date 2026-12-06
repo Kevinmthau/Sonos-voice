@@ -13,6 +13,7 @@ enum Probe {
     sonos-probe reverse FILE [--confirm "REVERSE ROOM"]
     sonos-probe play-favorite FILE --playlist NAME --order original|reverse [--tracks JSON] [--confirm "PLAY ROOM"]
     sonos-probe restore FILE [--confirm "RESTORE ROOM"]
+    sonos-probe play-station --room NAME --station ra.ID [--title TEXT] [--confirm "STATION ROOM"]
 
     Inspection is read-only. A saved inspection is required for reverse and restore.
     Room names that contain spaces must be quoted.
@@ -35,7 +36,8 @@ enum Probe {
             "rooms": ["--speaker"], "inspect": ["--speaker", "--room", "--page-size", "--save"],
             "favorites": ["--speaker"], "status": ["--speaker", "--room"], "watch": ["--speaker", "--room", "--seconds"],
             "reverse": ["--confirm", "--speaker"], "restore": ["--confirm", "--speaker"],
-            "play-favorite": ["--confirm", "--speaker", "--playlist", "--order", "--tracks"]
+            "play-favorite": ["--confirm", "--speaker", "--playlist", "--order", "--tracks"],
+            "play-station": ["--confirm", "--speaker", "--room", "--station", "--title"]
         ]
         guard let flags = allowed[command] else { throw ProbeError(help) }
         var args = Array(arguments.dropFirst())
@@ -149,9 +151,26 @@ enum Probe {
                 } catch { await events.close(); throw error }
                 return
             }
+            if command == "play-station" {
+                guard let station = options["--station"].flatMap(AppleStationID.init) else { throw ProbeError("--station ra.ID is required.") }
+                let phrase = "STATION \(group.name)"
+                guard options["--confirm"] == phrase else {
+                    print("This replaces what \(group.roomNames.joined(separator: ", ")) plays with Apple Music station \(station.value). The queue is kept.")
+                    print("Run again with --confirm \"\(phrase)\" to apply.")
+                    return
+                }
+                try await player.playAppleStation(station, title: options["--title"] ?? "Apple Music", group: group)
+                try await Task.sleep(for: .seconds(4))
+                let state = try await player.transport()
+                print("\(group.name) | \(state.state) | \(state.source)")
+                return
+            }
             if command == "status" {
                 let state = try await player.transport()
                 print("\(group.name) | \(state.state) | track \(state.track) | \(state.elapsed) / \(state.duration) | \(state.playMode) | \(state.trackURI.components(separatedBy: ":").first ?? "")")
+                if let quality = try? await player.trackQuality() {
+                    print("Quality | \([quality.label, quality.detail].compactMap { $0 }.joined(separator: " · "))")
+                }
                 return
             }
             guard let size = Int(options["--page-size"] ?? "100") else { throw ProbeError("Invalid --page-size.") }
