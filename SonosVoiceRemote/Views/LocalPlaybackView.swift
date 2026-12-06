@@ -31,8 +31,8 @@ struct LocalPlaybackView: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in voice.scenePhaseChanged(phase) }
         .task(id: scenePhase) { if scenePhase == .active { await local.followNetwork() } }
-        .task(id: scenePhase == .active && local.online ? local.selectedID : nil) {
-            if scenePhase == .active, local.online, !local.selectedID.isEmpty { await local.monitor() }
+        .task(id: scenePhase == .active && local.online ? local.playbackMonitorID : nil) {
+            if scenePhase == .active, local.online, !local.playbackMonitorID.isEmpty { await local.monitor() }
         }
         .onChange(of: local.online ? local.groups : []) { _, _ in Task { await voice.refreshRooms() } }
         .alert(item: Binding(get: {

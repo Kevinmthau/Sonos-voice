@@ -261,11 +261,15 @@ final class LocalSystem {
     @ObservationIgnored private var playlistTransportTask: Task<Void, Error>?
     private(set) var loading = false
     private(set) var playhead: PlaybackClock?
-    /// The position of a seek the speaker has accepted but this clock has not yet shown.
+    /// A seek the speaker accepted. The next sample confirms it only when it is closer to this position than to the clock.
     private var pendingSeek: TimeInterval?
     /// The last positive duration for the current track. A transitional sample that omits it does not clear the scrubber.
     private(set) var trackDuration: Int?
-    private var displayedArtwork: URL?
+    /// Unresolved art URI. It is resolved against the current coordinator, so an address change does not keep the old host.
+    private var artworkPath: String?
+    /// The track `artworkPath` belongs to. A later sample of that track may omit the art URI.
+    private var artworkTrackURI: String?
+    private var artworkTrack: Int?
     var notice: String?
     var confirmation: TrialRequest?
     var seed: String { didSet { defaults.set(seed, forKey: "localSonos.seed") } }
@@ -299,6 +303,12 @@ final class LocalSystem {
 
     var selected: RoomGroup? { groups.first { $0.coordinator.id == selectedID } }
     var selectedMember: RoomMember? { selected?.members.first { $0.id == selectedMemberID && !$0.invisible } }
+    /// Monitoring captures one speaker. The address and membership are part of the identity so a move starts a new subscription.
+    var playbackMonitorID: String {
+        guard let group = selected else { return "" }
+        let members = group.members.map(\.id).sorted().joined(separator: ",")
+        return "\(group.coordinator.id)|\(group.coordinator.location.absoluteString)|\(members)"
+    }
 
     func coordinator(for group: RoomGroup) async throws -> Speaker {
         try await Discovery.coordinator(for: group, session: session)
@@ -321,7 +331,10 @@ final class LocalSystem {
     /// The Apple Music song ID of the selected group's current track.
     var playingSongID: String? { transport?.appleSongID }
     var isPlaying: Bool { transport?.state == "PLAYING" }
-    var artwork: URL? { displayedArtwork }
+    var artwork: URL? {
+        guard let artworkPath, !artworkPath.isEmpty else { return nil }
+        return URL(string: artworkPath, relativeTo: selected?.coordinator.location)?.absoluteURL
+    }
 
     /// The scrubber position. Speaker samples update `playhead` only when they disagree with this clock.
     func playheadPosition(at now: Date) -> Double {
@@ -385,6 +398,11 @@ final class LocalSystem {
         lhs.coordinator.id == rhs.coordinator.id && Set(lhs.members.map(\.id)) == Set(rhs.members.map(\.id))
     }
 
+    private func sameEndpoints(_ lhs: RoomGroup, _ rhs: RoomGroup) -> Bool {
+        let locations = Dictionary(lhs.members.map { ($0.id, $0.location) }, uniquingKeysWith: { first, _ in first })
+        return lhs.members.count == rhs.members.count && rhs.members.allSatisfy { locations[$0.id] == $0.location }
+    }
+
     func discover(force: Bool = false) async {
         if let discoveryTask { await discoveryTask.value; return }
         guard !busy else { return }
@@ -432,8 +450,11 @@ final class LocalSystem {
             groups = flat
             defaults.set(try? JSONEncoder().encode(groups), forKey: "localSonos.groups")
         }
-        guard let target = groups.first(where: { $0.members.contains { $0.id == selectedMemberID && !$0.invisible } }) ?? previous ?? groups.first else { return }
-        let sameRoom = previous.map { samePlaybackGroup($0, target) } ?? false
+        // `previous` is the group from before this topology. It must not win over a room that is still here.
+        let stillHere = groups.first { $0.members.contains { $0.id == selectedMemberID && !$0.invisible } }
+        let sameCoordinator = previous.flatMap { old in groups.first { $0.coordinator.id == old.coordinator.id } }
+        guard let target = stillHere ?? sameCoordinator ?? groups.first else { return }
+        let sameRoom = previous.map { samePlaybackGroup($0, target) && sameEndpoints($0, target) } ?? false
         if !sameRoom || snapshot == nil || reloadSelection { await select(target) }
     }
 
@@ -481,7 +502,9 @@ final class LocalSystem {
             playhead = nil
             pendingSeek = nil
             trackDuration = nil
-            displayedArtwork = nil
+            artworkPath = nil
+            artworkTrackURI = nil
+            artworkTrack = nil
         }
         let change = changeVersion
         let task = Task { await loadSelection(group, version: version, change: change) }
@@ -878,10 +901,11 @@ final class LocalSystem {
         }
         let reported = TransportState.seconds(live.elapsed).map(TimeInterval.init)
         let playing = live.state == "PLAYING"
-        if let pendingSeek, let reported, abs(reported - pendingSeek) <= 2 {
-            self.pendingSeek = nil
-            playhead = PlaybackClock(elapsed: reported, at: now, playing: playing, trackURI: live.trackURI, track: live.track)
-        } else if let existing = playhead {
+        if reconcilePendingSeek(reported, playing: playing, trackURI: live.trackURI, track: live.track, sameTrack: sameTrack, now: now) {
+            showArtwork(for: live)
+            return
+        }
+        if let existing = playhead {
             let next = existing.incorporating(elapsed: reported, playing: playing, trackURI: live.trackURI, track: live.track, now: now)
             if playhead != next { playhead = next }
         } else if let reported {
@@ -890,11 +914,47 @@ final class LocalSystem {
         showArtwork(for: live)
     }
 
+    /// Keeps a seek in place while the speaker is still reporting the position that seek left.
+    /// Returns true when this sample should not also move the clock.
+    private func reconcilePendingSeek(_ reported: TimeInterval?, playing: Bool, trackURI: String, track: Int, sameTrack: Bool, now: Date) -> Bool {
+        guard let pendingSeek else { return false }
+        guard sameTrack else {
+            self.pendingSeek = nil
+            return false
+        }
+        guard let reported else { return false }
+        let seekGap = abs(reported - pendingSeek)
+        let clockGap = playhead.map { abs(reported - $0.position(at: now)) } ?? .greatestFiniteMagnitude
+        if seekGap <= 2, seekGap < clockGap {
+            self.pendingSeek = nil
+            playhead = PlaybackClock(elapsed: reported, at: now, playing: playing, trackURI: trackURI, track: track)
+            return true
+        }
+        guard clockGap <= 2 else {
+            self.pendingSeek = nil
+            return false
+        }
+        if let existing = playhead, existing.playing != playing {
+            playhead = PlaybackClock(elapsed: existing.position(at: now), at: now, playing: playing, trackURI: trackURI, track: track)
+        }
+        return true
+    }
+
     private func showArtwork(for live: TransportState) {
         guard !live.trackURI.isEmpty else { return }
-        let art = currentItem?.artwork ?? live.metadataArtwork
-        guard let art, !art.isEmpty, let url = URL(string: art, relativeTo: selected?.coordinator.location)?.absoluteURL else { return }
-        if displayedArtwork != url { displayedArtwork = url }
+        let art = [currentItem?.artwork, live.metadataArtwork].compactMap { $0 }.first { !$0.isEmpty }
+        let sameTrack = artworkTrackURI == live.trackURI && artworkTrack == live.track
+        guard let art else {
+            // An incomplete sample of the track on screen keeps its cover. A different track without art does not.
+            guard !sameTrack else { return }
+            artworkPath = nil
+            artworkTrackURI = live.trackURI
+            artworkTrack = live.track
+            return
+        }
+        if artworkPath != art { artworkPath = art }
+        artworkTrackURI = live.trackURI
+        artworkTrack = live.track
     }
 
     func canTogglePlayback(in roomID: String) -> Bool {

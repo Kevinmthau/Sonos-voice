@@ -619,4 +619,104 @@ final class LocalPlaybackFlowTests: XCTestCase {
         XCTAssertEqual(system.playhead?.elapsed, 60)
         XCTAssertNotEqual(system.playhead?.at, playhead.at)
     }
+
+    func testADepartedRoomSelectsOneThatRemains() async throws {
+        let kitchen = SpeakerFixture(playerID: "RINCON_KITCHEN", name: "Kitchen")
+        let study = SpeakerFixture(playerID: "RINCON_STUDY", name: "Study")
+        let household = FixtureHousehold([[kitchen], [study]])
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let history = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: history)
+        }
+        defaults.set(kitchen.host, forKey: "localSonos.seed")
+        let system = LocalSystem(defaults: defaults, session: kitchen.session(), backupDirectory: history)
+        await system.discover()
+        XCTAssertEqual(system.selected?.coordinator.id, kitchen.playerID)
+        try household.drop(kitchen.playerID)
+        await system.applyTopology([try await kitchen.connect().groups()])
+        XCTAssertEqual(system.selected?.coordinator.id, study.playerID)
+        XCTAssertEqual(system.selectedMember?.id, study.playerID)
+        XCTAssertNotNil(system.snapshot)
+        XCTAssertNil(system.notice)
+    }
+
+    func testCoordinatorAddressChangeKeepsPlaybackAndRestartsMonitoring() async throws {
+        let speaker = SpeakerFixture(name: "Great Room")
+        speaker.albumArtURI = "/getaa?u=one"
+        let household = FixtureHousehold([[speaker]])
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let history = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: history)
+        }
+        defaults.set(speaker.host, forKey: "localSonos.seed")
+        let system = LocalSystem(defaults: defaults, session: speaker.session(), backupDirectory: history)
+        await system.discover()
+        let playhead = try XCTUnwrap(system.playhead)
+        let monitor = system.playbackMonitorID
+        XCTAssertEqual(system.artwork?.host, speaker.location.host)
+        let alias = "moved-" + UUID().uuidString.lowercased() + ".local"
+        speaker.advertise(at: alias)
+        try household.relocate(speaker.playerID, to: URL(string: "http://\(alias):1400/xml/device_description.xml")!)
+        await system.applyTopology([try await speaker.connect().groups()])
+        XCTAssertEqual(system.playhead, playhead)
+        XCTAssertEqual(system.artwork?.host, alias)
+        XCTAssertEqual(system.snapshot?.group.coordinator.location.host, alias)
+        XCTAssertNotEqual(system.playbackMonitorID, monitor)
+        XCTAssertTrue(system.playbackMonitorID.contains(alias))
+        XCTAssertNil(system.notice)
+    }
+
+    func testArtworkStaysForTheSameTrackAndClearsWhenTheNextHasNone() async throws {
+        let speaker = SpeakerFixture(name: "Great Room")
+        speaker.track = 1
+        speaker.albumArtURI = "/getaa?u=one"
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let history = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: history)
+        }
+        defaults.set(speaker.host, forKey: "localSonos.seed")
+        let system = LocalSystem(defaults: defaults, session: speaker.session(), backupDirectory: history)
+        await system.discover()
+        let art = try XCTUnwrap(system.artwork)
+        XCTAssertTrue(art.absoluteString.contains("getaa"))
+        speaker.albumArtURI = nil
+        await system.discover(force: true)
+        XCTAssertEqual(system.artwork, art)
+        speaker.track = 2
+        await system.discover(force: true)
+        XCTAssertNil(system.artwork)
+        XCTAssertNil(system.notice)
+    }
+
+    func testAStaleSampleDoesNotCancelASmallSeek() async throws {
+        let speaker = SpeakerFixture(name: "Great Room")
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let history = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: history)
+        }
+        defaults.set(speaker.host, forKey: "localSonos.seed")
+        let system = LocalSystem(defaults: defaults, session: speaker.session(), backupDirectory: history)
+        await system.discover()
+        let playhead = try XCTUnwrap(system.playhead)
+        XCTAssertEqual(playhead.elapsed, 7)
+        speaker.stalePositionReads = 1
+        await system.seek(8)
+        XCTAssertEqual(system.playhead, playhead)
+        XCTAssertNil(system.notice)
+        await system.discover(force: true)
+        XCTAssertEqual(system.playhead?.elapsed, 8)
+        XCTAssertEqual(system.playhead?.trackURI, playhead.trackURI)
+    }
 }
