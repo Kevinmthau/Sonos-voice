@@ -205,7 +205,7 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertFalse(TrialFile.needsRestore(file))
     }
 
-    func testPartiallyIdentifiedPreviewReplacesADifferentExpansionWithKnownTracks() async throws {
+    func testPartiallyIdentifiedPreviewRefusesADifferentExpansion() async throws {
         // The requested reverse order is [3, unknown, 1].
         let preview = ["3", "", "1"].map {
             ApplePlaylistTrack(identifiers: $0.isEmpty ? [] : [$0], title: $0, artist: "")
@@ -224,14 +224,12 @@ final class QueueTrialTests: XCTestCase {
                 XCTAssertEqual(fixture.titles, original + ["3", "2", "1"])
                 XCTAssertEqual(fixture.state, "PLAYING")
             } else {
-                // Sonos expanded a different playlist. Its range is removed, and the identified
-                // songs are added in the requested order without the unidentified one.
-                let skipped = try await player.playFavorite(favorite, order: .reverse, fallbackTracks: preview, file: file)
-                XCTAssertEqual(skipped, [""])
-                XCTAssertTrue(fixture.mutations.contains("RemoveTrackRangeFromQueue"))
-                XCTAssertEqual(fixture.titles, original + ["3", "1"])
-                XCTAssertEqual(fixture.state, "PLAYING")
-                try await player.restore(file: file)
+                // Sonos expanded a different playlist. Replacing it with only the identified songs
+                // would drop the unidentified one, so the expansion is refused and the queue restored.
+                do {
+                    try await player.playFavorite(favorite, order: .reverse, fallbackTracks: preview, file: file)
+                    XCTFail("Accepted a playlist that differs from the preview")
+                } catch { XCTAssertTrue(error.localizedDescription.contains("differs"), error.localizedDescription) }
                 XCTAssertEqual(fixture.titles, original)
                 XCTAssertEqual(fixture.state, "STOPPED")
                 XCTAssertFalse(TrialFile.needsRestore(file))
@@ -477,8 +475,9 @@ final class QueueTrialTests: XCTestCase {
         let skipped = try await SongRefusal.$retryDelays.withValue([0, 0, 0]) {
             try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: tracks, file: file)
         }
-        // Each refused song is tried alone through both services and retried before it is left out.
-        XCTAssertEqual(fixture.trackBatchSizes, [16, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+        // Each refused song is tried alone through both services. The first is retried three times
+        // before it is left out; once one song is left out, the next is retried only once.
+        XCTAssertEqual(fixture.trackBatchSizes, [16, 2, 1, 1, 1, 1, 1, 1, 1])
         XCTAssertEqual(skipped, tracks.suffix(2).map(\.title))
         XCTAssertEqual(fixture.titles, original + tracks.prefix(16).map { $0.identifiers.first! })
         XCTAssertEqual(fixture.state, "PLAYING")
@@ -487,6 +486,28 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertEqual(fixture.titles, original)
         XCTAssertEqual(fixture.state, "STOPPED")
         XCTAssertEqual(fixture.track, 2)
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testManyRefusedSongsInARowAfterPlaybackStartsKeepTheQueuedSongsPlaying() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        fixture.rejectTrackBatch = 2
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let tracks = (1...22).map { ApplePlaylistTrack(identifiers: [String($0)], title: "Song \($0)", artist: "An artist") }
+        let original = fixture.titles
+        let skipped = try await SongRefusal.$retryDelays.withValue([0, 0, 0]) {
+            try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: tracks, file: file)
+        }
+        // Songs 17-21 are refused in a row. The first 16 keep playing, and 17-22 are reported as left out.
+        XCTAssertEqual(skipped, tracks.suffix(6).map(\.title))
+        XCTAssertEqual(fixture.titles, original + tracks.prefix(16).map { $0.identifiers.first! })
+        XCTAssertEqual(fixture.state, "PLAYING")
+        XCTAssertEqual(fixture.track, original.count + 1)
+        XCTAssertFalse(fixture.mutations.contains("RemoveTrackRangeFromQueue"))
+        try await player.restore(file: file)
+        XCTAssertEqual(fixture.titles, original)
         XCTAssertFalse(TrialFile.needsRestore(file))
     }
 
@@ -502,9 +523,9 @@ final class QueueTrialTests: XCTestCase {
             }
             XCTFail("Kept skipping after every song was refused")
         } catch { XCTAssertTrue(error.localizedDescription.contains("refused 5 songs in a row"), error.localizedDescription) }
-        // AVTransport narrows the first batch from 16 songs to 1 (5 requests). Then each of the 5 songs
-        // goes alone through the Queue service and is retried 3 times (4 requests each).
-        XCTAssertEqual(fixture.trackBatchSizes.count, 5 + 4 * 5)
+        // AVTransport narrows the first batch from 16 songs to 1 (5 requests). The first song then goes
+        // alone through the Queue service and is retried 3 times (4 requests). The next 4 are retried once.
+        XCTAssertEqual(fixture.trackBatchSizes.count, 5 + 4 + 2 * 4)
         XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
         XCTAssertEqual(fixture.state, "STOPPED")
         XCTAssertTrue(fixture.mutations.isEmpty)

@@ -19,7 +19,8 @@ enum SongRefusal {
     /// Seconds to wait before each resend. A provider can refuse a playable song temporarily.
     @TaskLocal static var retryDelays: [Int] = [2, 5, 10]
     /// A song still refused after its retries is left out. This many refusals in a row point to the
-    /// account or service rather than individual songs, so the load stops and the queue is restored.
+    /// account or service rather than individual songs, so the load stops. Before playback starts the
+    /// queue is restored. After it starts, the songs already queued keep playing and the rest are reported.
     static let limitInARow = 5
 }
 
@@ -400,7 +401,10 @@ private final class QueueTrial {
             let reason = error.localizedDescription
             // Playback has not started. Roll back only our receipted suffix without seeking the original track.
             try await reconcile()
-            if let tracks {
+            // Replace what Sonos expanded only when the song list loses nothing: every entry is
+            // addressable, or Sonos added no tracks at all. Otherwise the replacement would drop
+            // songs Sonos had supplied.
+            if let tracks, tracks.unidentified.isEmpty || suffix.isEmpty {
                 try await removeVerifiedAppend()
                 recovery.receipt = nil
                 try save()
@@ -467,7 +471,10 @@ private final class QueueTrial {
                     useQueue = true
                     continue
                 }
-                if fault.code == "800", batch.count == 1, singletonRetries < retryDelays.count {
+                // Once a song has been left out, later refusals are more likely to be unavailable
+                // songs than a temporary provider fault, so retry them once instead of three times.
+                let retryLimit = skipped.count > list.unidentified.count ? min(1, retryDelays.count) : retryDelays.count
+                if fault.code == "800", batch.count == 1, singletonRetries < retryLimit {
                     let delay = retryDelays[singletonRetries]
                     singletonRetries += 1
                     // A provider can reject a previously playable song temporarily.
@@ -485,6 +492,12 @@ private final class QueueTrial {
                     singletonRetries = 0
                     start += 1
                     continue
+                }
+                if fault.code == "800", batch.count == 1, started {
+                    // The playlist is already playing. Stop loading rather than tearing down what
+                    // the listener hears, and report the songs that were not added.
+                    skipped += tracks[start...].map(\.title)
+                    break
                 }
                 try await finishRejectedAppend()
                 if fault.code == "800", batch.count == 1 {
