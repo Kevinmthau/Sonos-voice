@@ -207,6 +207,10 @@ final class LocalSystem {
     private(set) var states: [String: TransportState] = [:]
     private(set) var volumes: [String: Int] = [:]
     private(set) var groupVolume: Int?
+    /// The stream quality the speaker reported, and the track it was reported for.
+    private var quality: (trackURI: String, value: TrackQuality)?
+    /// The track last asked about and when, so a source that reports no quality is asked at most every 30 seconds.
+    @ObservationIgnored private var qualityAsked: (trackURI: String, at: Date)?
     private(set) var favorites: [DirectoryItem] = []
     private(set) var recoveries: [SavedTrial] = []
     private(set) var presets: [RoomPreset]
@@ -269,6 +273,14 @@ final class LocalSystem {
     }
     var title: String? { transport == nil ? musicCache[selectedID]?.title : currentItem?.title ?? transport?.metadataTitle }
     var artist: String? { transport == nil ? musicCache[selectedID]?.artist : currentItem?.artist ?? transport?.metadataArtist }
+    /// The quality of the selected group's current track, while the speaker reports one for it.
+    var trackQuality: TrackQuality? {
+        guard let quality, let transport, !transport.trackURI.isEmpty, quality.trackURI == transport.trackURI else { return nil }
+        return quality.value
+    }
+    /// The Apple Music song ID of the selected group's current track.
+    var playingSongID: String? { transport?.appleSongID }
+    var isPlaying: Bool { transport?.state == "PLAYING" }
     var artwork: URL? {
         guard let art = currentItem?.artwork ?? transport?.metadataArtwork, !art.isEmpty else { return nil }
         return URL(string: art, relativeTo: selected?.coordinator.location)?.absoluteURL
@@ -392,6 +404,8 @@ final class LocalSystem {
         defaults.set(selectedMemberID, forKey: "localSonos.lastMember")
         snapshot = nil
         groupVolume = nil
+        quality = nil
+        qualityAsked = nil
         favorites = []
         let change = changeVersion
         let task = Task { await loadSelection(group, version: version, change: change) }
@@ -417,6 +431,7 @@ final class LocalSystem {
             let level = try? await volume
             guard version == selectionVersion, change == changeVersion else { return }
             groupVolume = level
+            refreshQuality(player, live: latest.transport, version: version)
         } catch { if version == selectionVersion, change == changeVersion { notice = error.localizedDescription } }
     }
 
@@ -500,6 +515,7 @@ final class LocalSystem {
             states[selectedID] = live
             rememberMusic(live, room: selectedID)
             observed = Date()
+            refreshQuality(player, live: live, version: version)
             if let updated = snapshot?.updatingTransport(live, queueRevision: revision) {
                 snapshot = updated
             } else {
@@ -509,6 +525,31 @@ final class LocalSystem {
         } catch {
             if !Task.isCancelled, version == selectionVersion, sequence == reads, !busy { await discover(force: true) }
         }
+    }
+
+    /// Reads the stream quality once per track, in the background so playback updates never wait for it.
+    /// Older players and some sources report none.
+    private func refreshQuality(_ player: Speaker, live: TransportState, version: UUID) {
+        guard !live.trackURI.isEmpty else { quality = nil; return }
+        if let quality, quality.trackURI == live.trackURI { return }
+        if let asked = qualityAsked, asked.trackURI == live.trackURI, Date().timeIntervalSince(asked.at) < 30 { return }
+        qualityAsked = (live.trackURI, Date())
+        Task {
+            let found = try? await player.trackQuality(trackURI: live.trackURI)
+            guard version == selectionVersion, player.id == selectedID, states[selectedID]?.trackURI == live.trackURI else { return }
+            quality = found.map { (live.trackURI, $0) }
+        }
+    }
+
+    /// Plays an Apple Music station in the selected group. The queue stays as it was.
+    func playStation(_ station: AppleStationID, title: String) async {
+        guard let group = selected else { notice = "Choose an available Sonos room first."; return }
+        guard pendingPlaylist?.group.coordinator.id != group.coordinator.id else {
+            notice = "Wait until \(pendingPlaylist?.title ?? "the playlist") finishes loading, then start the station."
+            return
+        }
+        await run { try await coordinator(for: group).playAppleStation(station, title: title, group: group) }
+        if let player = try? await coordinator(for: group) { await updateSelected(player, group: group) }
     }
 
     func withChange<T>(mutatesSpeaker: Bool = true, _ action: () async throws -> T) async throws -> T {
@@ -851,6 +892,16 @@ final class LocalSystem {
 }
 
 extension LocalSystem {
+    /// Removes one track (1-based) from the selected group's queue, then reloads the queue.
+    func removeTrack(_ track: Int, from snapshot: QueueSnapshot) async {
+        guard pendingPlaylist?.group.coordinator.id != snapshot.group.coordinator.id else {
+            notice = "Wait until \(pendingPlaylist?.title ?? "the playlist") finishes loading, then edit the queue."
+            return
+        }
+        await run { try await coordinator(for: snapshot.group).removeTrack(track, from: snapshot) }
+        if let group = selected, let player = try? await coordinator(for: group) { await updateSelected(player, group: group) }
+    }
+
     func playTrack(_ track: Int, from snapshot: QueueSnapshot) async {
         await run { try await coordinator(for: snapshot.group).playTrack(track, from: snapshot) }
         if let group = selected, let player = try? await coordinator(for: group) { await updateSelected(player, group: group) }

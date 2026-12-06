@@ -380,3 +380,34 @@ private struct PlaybackParameters: Decodable {
         return Set(values.compactMap { $0 }.filter { !$0.isEmpty && $0 != "0" })
     }
 }
+
+extension AppleMusicLibrary {
+    /// The Apple Music station for a song, or for its first artist when the song has none.
+    nonisolated static func station(for song: Song) async throws -> Station? {
+        let detailed = try await song.with([.station, .artists], preferredSource: .catalog)
+        if let station = detailed.station { return station }
+        guard let artist = detailed.artists?.first else { return nil }
+        return try await station(for: artist)
+    }
+
+    nonisolated static func station(for artist: Artist) async throws -> Station? {
+        try await artist.with([.station], preferredSource: .catalog).station
+    }
+
+    /// The station for the song Sonos is playing, from the catalog or library ID in its track URI.
+    nonisolated static func station(songID: String) async throws -> Station? {
+        let song: Song?
+        if songID.hasPrefix("i.") {
+            // Library Song IDs in MusicKit are MediaPlayer persistent IDs, not the i. IDs Sonos uses,
+            // so ask the Apple Music API for the catalog edition of the library song instead.
+            guard let id = songID.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: ".-_"))),
+                  let url = URL(string: "https://api.music.apple.com/v1/me/library/songs/\(id)/catalog") else { return nil }
+            let response = try await MusicDataRequest(urlRequest: URLRequest(url: url)).response()
+            song = try JSONDecoder().decode(MusicItemCollection<Song>.self, from: response.data).first
+        } else {
+            song = try await MusicCatalogResourceRequest<Song>(matching: \.id, equalTo: MusicItemID(songID)).response().items.first
+        }
+        guard let song else { return nil }
+        return try await station(for: song)
+    }
+}

@@ -118,4 +118,23 @@ extension InspectionTests {
         do { try await player.apply(plan); XCTFail("Applied a stale preview") } catch {}
         XCTAssertTrue(office.mutations.isEmpty && study.mutations.isEmpty && extra.mutations.isEmpty)
     }
+
+    func testRemovingATrackChecksTheQueueRevisionFirst() async throws {
+        let fixture = SpeakerFixture()
+        let player = try await fixture.connect()
+        let snapshot = try await player.snapshot(fixture.group)
+        let last = snapshot.listing.items.count
+        fixture.revision += 1
+        do {
+            try await player.removeTrack(last, from: snapshot)
+            XCTFail("A changed queue must not be edited")
+        } catch {}
+        XCTAssertTrue(fixture.mutations.isEmpty)
+        let fresh = try await player.snapshot(fixture.group)
+        let revision = try await player.removeTrack(last, from: fresh)
+        XCTAssertEqual(fixture.mutations, ["RemoveTrackRangeFromQueue"])
+        XCTAssertEqual(revision, fresh.listing.updateID + 1)
+        let after = try await player.snapshot(fixture.group)
+        XCTAssertEqual(after.listing.items.map(\.title), Array(fresh.listing.items.map(\.title).dropLast()))
+    }
 }

@@ -140,3 +140,22 @@ extension Speaker {
         return speaker
     }
 }
+
+extension Speaker {
+    /// Removes one track from the queue, after checking that the queue is still the one the snapshot shows.
+    /// `index` is 1-based. Returns the queue revision after the removal.
+    @discardableResult
+    public func removeTrack(_ index: Int, from snapshot: QueueSnapshot) async throws -> Int {
+        _ = try await currentGroup(snapshot.group)
+        if let reason = snapshot.queueEditUnavailable { throw ProbeError(reason) }
+        guard index >= 1, index <= snapshot.listing.items.count else { throw ProbeError("That track is no longer in the queue.") }
+        try await requireActions(["RemoveTrackRangeFromQueue"], for: "AVTransport")
+        let page = try await directoryPage("Q:0", offset: index - 1, count: 1)
+        guard page.revision == snapshot.listing.updateID, page.items.first?.identity == snapshot.listing.items[index - 1].identity else {
+            throw ProbeError("The queue changed. Refresh it before removing a track.")
+        }
+        let result = try await av("RemoveTrackRangeFromQueue", [("UpdateID", String(page.revision)),
+            ("StartingIndex", String(index)), ("NumberOfTracks", "1")])
+        return try result.number("NewUpdateID")
+    }
+}
