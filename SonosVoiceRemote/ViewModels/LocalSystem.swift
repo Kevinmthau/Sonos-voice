@@ -220,7 +220,19 @@ final class LocalSystem {
     private(set) var pendingPlaylist: PendingPlaylist?
     @ObservationIgnored private var pendingPlaylistTask: Task<Void, Never>?
     /// The pause between windows of a long playlist, which lets transport and queue controls in between.
-    @ObservationIgnored var pendingPlaylistCheckInterval: Duration = .seconds(1)
+    /// How long the loader waits before adding the next window of a long playlist. A new value takes effect at once,
+    /// rather than after a wait already under way.
+    @ObservationIgnored var pendingPlaylistCheckInterval: Duration = .seconds(1) {
+        didSet {
+            guard sleepingLoader != nil, let pending = pendingPlaylist else { return }
+            pendingPlaylistTask?.cancel()
+            pendingPlaylistTask = nil
+            sleepingLoader = nil
+            keepAdding(pending)
+        }
+    }
+    /// Set while the loader is between windows, so changing the interval never interrupts a window being added.
+    @ObservationIgnored private var sleepingLoader: UUID?
     private var changingPlaylistTransport = false
     private var changingVolume = false
     @ObservationIgnored private var playlistTransportTask: Task<Void, Error>?
@@ -717,8 +729,12 @@ final class LocalSystem {
         pendingPlaylistTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let interval = self?.pendingPlaylistCheckInterval else { return }
+                let wait = UUID()
+                self?.sleepingLoader = wait
                 do { try await Task.sleep(for: interval) } catch { return }
-                guard let self, let pending = self.pendingPlaylist else { return }
+                guard let self, self.sleepingLoader == wait else { return }
+                self.sleepingLoader = nil
+                guard let pending = self.pendingPlaylist else { return }
                 await self.addNextWindow(pending)
             }
         }
@@ -727,6 +743,7 @@ final class LocalSystem {
     func stopAddingPlaylist() {
         pendingPlaylistTask?.cancel()
         pendingPlaylistTask = nil
+        sleepingLoader = nil
         guard pendingPlaylist != nil else { return }
         pendingPlaylist = nil
         // A queue change that replaces the playlist keeps the screen awake until it finishes.
