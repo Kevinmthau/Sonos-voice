@@ -56,7 +56,8 @@ struct PlaylistPlayback {
     var fallbackMessage: String {
         guard !fallbackTracks.isEmpty else { return "" }
         let count = fallbackTracks.count
-        let unresolved = fallbackTracks.filter { $0.identifiers.isEmpty }.count
+        // Count with the same rule the song-by-song load uses to leave entries out.
+        let unresolved = fallbackTracks.filter { !$0.isAddressable }.count
         if unresolved == count {
             return " Apple Music could not identify these tracks. Sonos will need to open the playlist directly."
         }
@@ -73,8 +74,8 @@ struct PlaylistPlayback {
         }
     }
 
-    /// Returns the titles of songs left out because Apple Music could not identify them or Sonos refused them.
-    func play(on player: Speaker, file: URL, progress: @escaping PlaylistProgressHandler) async throws -> [String] {
+    /// Returns the songs left out: those Apple Music could not identify or Sonos refused, and those never sent.
+    func play(on player: Speaker, file: URL, progress: @escaping PlaylistProgressHandler) async throws -> PlaylistLoadResult {
         switch source {
         case .favorite(let item):
             return try await player.playFavorite(item, order: nativeOrder, fallbackTracks: fallbackTracks, file: file, progress: progress)
@@ -83,12 +84,27 @@ struct PlaylistPlayback {
         }
     }
 
-    /// Names the songs left out of a playlist that is playing, up to five of them.
-    static func skippedNotice(_ titles: [String], playlist: String) -> String {
-        let named = titles.prefix(5).map { "“\($0)”" }.joined(separator: ", ")
-        let more = titles.count > 5 ? ", and \(titles.count - 5) more" : ""
-        let songs = titles.count == 1 ? "1 song" : "\(titles.count) songs"
-        return "“\(playlist)” is playing without \(songs) that Apple Music or Sonos could not supply: \(named)\(more)."
+    var isFavorite: Bool {
+        if case .favorite = source { return true }
+        return false
+    }
+
+    /// Describes what a playing playlist left out, naming up to five refused songs, or nil when nothing was left out.
+    /// Songs never sent after Sonos refused several in a row are counted apart, since nobody tried them.
+    static func skippedNotice(_ result: PlaylistLoadResult, playlist: String) -> String? {
+        func songs(_ count: Int) -> String { count == 1 ? "1 song" : "\(count) songs" }
+        var sentences: [String] = []
+        let titles = result.skipped
+        if !titles.isEmpty {
+            let named = titles.prefix(5).map { "“\($0)”" }.joined(separator: ", ")
+            let more = titles.count > 5 ? ", and \(titles.count - 5) more" : ""
+            sentences.append("“\(playlist)” is playing without \(songs(titles.count)) that Apple Music or Sonos could not supply: \(named)\(more).")
+        }
+        if !result.notAttempted.isEmpty {
+            let lead = titles.isEmpty ? "“\(playlist)” is playing, but the app stopped" : "The app stopped"
+            sentences.append("\(lead) adding songs after Sonos refused \(PlaylistLoadResult.stopLimit) in a row; \(songs(result.notAttempted.count)) after that \(result.notAttempted.count == 1 ? "was" : "were") not added.")
+        }
+        return sentences.isEmpty ? nil : sentences.joined(separator: " ")
     }
 }
 
@@ -586,23 +602,23 @@ final class LocalSystem {
     private func play(_ playback: PlaylistPlayback, on player: Speaker, from saved: QueueSnapshot) async throws {
         let title = playback.source.title
         let group = saved.group
-        let skipped: [String]
+        let result: PlaylistLoadResult
         do {
-            skipped = try await playback.play(on: player, file: save(saved)) { added, total, initial in
+            result = try await playback.play(on: player, file: save(saved)) { added, total, initial in
                 await self.updateProgress(group: group, title: title, added: added, total: total, initial: initial)
             }
         } catch {
             playlistProgress = nil
             _ = await playlistTransportTask?.result
             if let rejected = error as? PlaylistRejectedError {
-                throw ProbeError(AppleMusicLibrary.rejectionMessage(title: title, code: rejected.code, songCount: rejected.songCount))
+                throw ProbeError(AppleMusicLibrary.rejectionMessage(title: title, rejection: rejected, fromFavorite: playback.isFavorite))
             }
             throw error
         }
         // Finish a listener's last pause/resume before releasing the queue for a new operation.
         _ = await playlistTransportTask?.result
         playlistProgress = nil
-        if !skipped.isEmpty { notice = PlaylistPlayback.skippedNotice(skipped, playlist: title) }
+        if let message = PlaylistPlayback.skippedNotice(result, playlist: title) { notice = message }
     }
 
     private func updateProgress(group: RoomGroup, title: String, added: Int, total: Int, initial: TransportState?) {
@@ -816,7 +832,11 @@ extension LocalSystem {
             entries = try await libraryEntries(item)
         } catch {
             try Task.checkCancellation()
-            if mode == .newest || mode == .oldest { throw error }
+            // A date order needs every song's added date. The reader's own message may offer to let Sonos
+            // open the playlist instead, which a date order cannot use, so explain the order's need here.
+            if mode == .newest || mode == .oldest {
+                throw ProbeError("The app could not read when the songs in “\(item.title)” were added, so it cannot play them \(mode == .newest ? "newest" : "oldest") first. Try another order, or open the playlist in Music.")
+            }
             entries = []
         }
         let positions = try mode.indices(dates: entries.map(\.date))

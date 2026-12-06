@@ -54,8 +54,9 @@ final class SpeakerFixture {
     var emptyTrackBatch: Int?
     var favoriteURI = "x-rincon-cpcontainer:saved%3aplaylist?sid=412&flags=7&sn=household"
     var favoriteClass = "object.container.playlistContainer"
+    var favoriteDescriptor = "opaque-account-reference"
     var favoriteMetadata: String {
-        "<DIDL-Lite xmlns:upnp=\"urn:upnp\"><item><upnp:class>\(favoriteClass)</upnp:class><desc>opaque-account-reference</desc></item></DIDL-Lite>"
+        "<DIDL-Lite xmlns:upnp=\"urn:upnp\"><item><upnp:class>\(favoriteClass)</upnp:class><desc>\(favoriteDescriptor)</desc></item></DIDL-Lite>"
     }
     var resourceSID: [String: String] = [:]
     let lock = NSLock()
