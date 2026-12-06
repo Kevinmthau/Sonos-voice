@@ -580,6 +580,9 @@ final class LocalSystem {
         } catch {
             playlistProgress = nil
             _ = await playlistTransportTask?.result
+            if let rejected = error as? PlaylistRejectedError {
+                throw ProbeError(AppleMusicLibrary.rejectionMessage(title: title, code: rejected.code, songCount: rejected.songCount))
+            }
             throw error
         }
         // Finish a listener's last pause/resume before releasing the queue for a new operation.
@@ -727,9 +730,8 @@ extension LocalSystem {
 
     func appleVoicePlaylist(_ query: String, roomID: String?, everywhere: Bool = false,
                             libraryEntries: (LocalPlaylist) async throws -> [(track: ApplePlaylistTrack, date: Date?)] = { item in
-                                let entries = try await AppleMusicLibrary.playbackEntries(for: item)
-                                let tracks = await AppleMusicLibrary.playbackTracks(entries)
-                                return Array(zip(tracks, entries.map(\.libraryAddedDate)))
+                                let songs = try await AppleMusicLibrary.playbackSongs(for: item)
+                                return songs.map { (track: $0.track, date: $0.added) }
                             },
                             libraryPlaylists: () async throws -> [LocalPlaylist] = { try await AppleMusicLibrary.voicePlaylists() }) async throws -> SonosCommandResult {
         guard canControlVoiceLocally else { throw SonosControllerError.noRoomSelected }

@@ -17,7 +17,7 @@ Each push to `main` starts the **Internal TestFlight** Xcode Cloud workflow. It 
 
 Native playback and queue restoration were verified on Sonos hardware. The speaker continued playing after the controller quit. [LAN test instructions](docs/local-playback.md)
 
-If Sonos rejects a personal playlist, **Connect Apple Music** gives the app access to the individual songs. It can then load them directly onto the speaker in the selected order. For a large playlist, playback starts with the first group of songs. Keep the app open while the remaining songs are added to the speaker’s queue.
+If Sonos rejects a personal playlist, **Connect Apple Music** gives the app access to the individual songs. It can then load them directly onto the speaker in the selected order. A Sonos favorite that matches no playlist on the iPhone is read from Apple Music by its playlist ID. This works when the iPhone and Sonos use the same Apple Account. For a large playlist, playback starts with the first group of songs. Keep the app open while the remaining songs are added to the speaker’s queue.
 
 ## Apple Music and accounts
 

@@ -199,6 +199,13 @@ private struct FavoriteDetail: View {
 }
 
 private struct PlaylistDetail: View {
+    /// Where the track list comes from: the matched library playlist, or the favorite's own
+    /// Apple Music playlist ID when no playlist on this iPhone matches the favorite.
+    private enum TrackSource: Equatable {
+        case playlist(Playlist)
+        case favorite(String)
+    }
+
     @Environment(LocalSystem.self) private var local
     @Environment(AppleMusicLibrary.self) private var library
     let title: String
@@ -206,8 +213,7 @@ private struct PlaylistDetail: View {
     let librarySource: Bool
     let favorite: DirectoryItem?
     @AppStorage private var order: PlaylistOrder
-    @State private var entries: [Playlist.Entry] = []
-    @State private var tracks: [ApplePlaylistTrack] = []
+    @State private var songs: [PlaylistSong] = []
     @State private var positions: [Int] = []
     @State private var error: String?
     @State private var loading: Bool
@@ -219,14 +225,21 @@ private struct PlaylistDetail: View {
         self.favorite = favorite
         let key = favorite?.applePlaylistID ?? favorite?.identity ?? playlist?.id.rawValue ?? title
         _order = AppStorage(wrappedValue: .reverse, "localSonos.playlist.sort.\(key)")
-        _loading = State(initialValue: playlist != nil)
+        _loading = State(initialValue: playlist != nil || favorite?.applePlaylistID != nil)
+    }
+
+    private var source: TrackSource? {
+        if let playlist { return .playlist(playlist) }
+        // Wait for the library so a matching playlist on this iPhone is preferred.
+        guard let id = favorite?.applePlaylistID, library.authorization == .authorized, !library.loading else { return nil }
+        return .favorite(id)
     }
 
     private var usesDates: Bool { order == .newest || order == .oldest }
-    private var hasDates: Bool { entries.contains { $0.libraryAddedDate != nil } }
+    private var hasDates: Bool { songs.contains { $0.added != nil } }
 
     private func sort() {
-        positions = (try? order.indices(dates: entries.map(\.libraryAddedDate))) ?? Array(entries.indices)
+        positions = (try? order.indices(dates: songs.map(\.added))) ?? Array(songs.indices)
     }
 
     private func play() {
@@ -235,7 +248,7 @@ private struct PlaylistDetail: View {
         let musicID = playlist?.id.rawValue ?? favorite?.applePlaylistID ?? ""
         let orderedPositions = positions
         let selectedOrder = order
-        let playlistTracks = tracks
+        let playlistTracks = songs.map(\.track)
         let uniqueLibraryTitle = librarySource && playlist != nil &&
             library.playlists.filter { $0.name.localizedCaseInsensitiveCompare(title) == .orderedSame }.count == 1
         Task {
@@ -283,30 +296,34 @@ private struct PlaylistDetail: View {
                     }
                 }
             }
-            if !entries.isEmpty {
-                let preview = entries
+            if !songs.isEmpty {
+                let preview = songs
                 Section("\(preview.count) tracks") {
                     ForEach(positions, id: \.self) { index in
-                        let entry = preview[index]
-                        MusicLabel(title: entry.title, subtitle: entry.artistName, art: entry.artwork?.url(width: 96, height: 96), icon: "music.note")
+                        let song = preview[index]
+                        MusicLabel(title: song.track.title, subtitle: song.track.artist, art: song.artwork?.url(width: 96, height: 96), icon: "music.note")
                     }
                 }
-            } else if playlist != nil && !loading && error == nil { Text("Apple Music returned an empty track list.") }
+            } else if source != nil && !loading && error == nil { Text("Apple Music returned an empty track list.") }
         }.navigationTitle(title)
-        .task(id: playlist) {
-            entries = []
-            tracks = []
+        .task(id: source) {
+            songs = []
             positions = []
             error = nil
-            loading = playlist != nil
-            guard let playlist else { return }
+            loading = source != nil
+            guard let source else { return }
             do {
-                let loaded = try await AppleMusicLibrary.entries(playlist, library: librarySource)
+                let loaded: [PlaylistSong]
+                switch source {
+                case .playlist(let playlist):
+                    let entries = try await AppleMusicLibrary.entries(playlist, library: librarySource)
+                    try Task.checkCancellation()
+                    loaded = await AppleMusicLibrary.songs(entries)
+                case .favorite(let id):
+                    loaded = try await AppleMusicLibrary.favoriteSongs(id)
+                }
                 try Task.checkCancellation()
-                let resolved = await AppleMusicLibrary.playbackTracks(loaded)
-                try Task.checkCancellation()
-                entries = loaded
-                tracks = resolved
+                songs = loaded
                 sort()
             } catch {
                 guard !Task.isCancelled else { return }

@@ -364,7 +364,13 @@ final class QueueTrialTests: XCTestCase {
         do {
             try await player.playFavorite(try XCTUnwrap(favorites.first), reversed: true, file: file)
             XCTFail("Rejected playlist reported as playing")
-        } catch { XCTAssertTrue(error.localizedDescription.contains("linked account")) }
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("linked account"))
+            // The app explains a refused playlist without a song list differently from other failures.
+            let rejection = try XCTUnwrap(error as? PlaylistRejectedError)
+            XCTAssertEqual(rejection.code, "800")
+            XCTAssertEqual(rejection.songCount, 0)
+        }
         XCTAssertEqual(fixture.source, "x-sonosapi-radio:station")
         XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
         XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
@@ -570,7 +576,7 @@ final class QueueTrialTests: XCTestCase {
         do {
             try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: tracks, file: file)
             XCTFail("Ignored unaddressable playlist entry")
-        } catch {}
+        } catch { XCTAssertEqual((error as? PlaylistRejectedError)?.songCount, tracks.count) }
         XCTAssertTrue(fixture.trackBatchSizes.isEmpty)
         XCTAssertTrue(fixture.mutations.isEmpty)
         XCTAssertFalse(TrialFile.needsRestore(file))

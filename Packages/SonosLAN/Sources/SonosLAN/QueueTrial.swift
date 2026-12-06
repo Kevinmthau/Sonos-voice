@@ -3,6 +3,17 @@ import Foundation
 /// The first verified range reports the playing track. Following ranges leave current transport controls to the listener.
 public typealias PlaylistProgressHandler = @Sendable (_ added: Int, _ total: Int, _ initialPlayback: TransportState?) async -> Void
 
+/// Sonos refused the playlist container, and no complete song list was available to add the songs one at a time.
+/// The previous queue has been restored. songCount is the length of the song list supplied, or 0 when there was none.
+public struct PlaylistRejectedError: LocalizedError {
+    public let code: String
+    public let songCount: Int
+
+    public var errorDescription: String? {
+        "Sonos could not add this Apple Music playlist (\(code)). Check that it plays with the linked account in the Sonos app."
+    }
+}
+
 extension Speaker {
     /// The caller must present the target and get explicit confirmation before either operation.
     public func reverse(file: URL) async throws {
@@ -345,6 +356,7 @@ private final class QueueTrial {
                     return
                 }
                 try await finishRejectedAppend()
+                if fault.code == "800" { throw PlaylistRejectedError(code: fault.code, songCount: preview.count) }
                 throw ProbeError("Sonos could not add this Apple Music playlist (\(fault.code)). Check that it plays with the linked account in the Sonos app.")
             }
         }

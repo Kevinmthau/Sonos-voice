@@ -26,6 +26,18 @@ final class LocalPlaybackFlowTests: XCTestCase {
         XCTAssertEqual(tracks.last?.artist, "Artist")
     }
 
+    func testCloudLibrarySongForAFavoriteCarriesLibraryAndCatalogIDs() throws {
+        // The shape the Apple Music API returns for a library playlist's tracks.
+        let data = Data("""
+        {"id":"i.abc123","type":"library-songs","attributes":{"name":"One","artistName":"Artist",
+          "playParams":{"id":"i.abc123","kind":"song","isLibrary":true,"reporting":true,"catalogId":"1440000001"}}}
+        """.utf8)
+        let track = try JSONDecoder().decode(Track.self, from: data)
+        XCTAssertEqual(AppleMusicLibrary.identifiers(track), ["i.abc123", "1440000001"])
+        XCTAssertEqual(track.title, "One")
+        XCTAssertEqual(track.artistName, "Artist")
+    }
+
     func testFavoritePlaybackPreservesTheChosenResourceAndRevalidatesItBeforeConfirmation() async throws {
         let speaker = SpeakerFixture(name: "Great Room")
         speaker.titles = ["101", "102", "101", "104"]
@@ -69,6 +81,35 @@ final class LocalPlaybackFlowTests: XCTestCase {
         XCTAssertNil(system.confirmation)
         XCTAssertTrue(system.notice?.contains("favorite is unavailable in Great Room") == true)
         XCTAssertEqual(speaker.mutations, mutations)
+    }
+
+    func testRefusedFavoriteWithoutASongListExplainsWhatIsMissing() async throws {
+        let speaker = SpeakerFixture(name: "Great Room")
+        speaker.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(speaker.host, forKey: "localSonos.seed")
+        let history = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: history)
+        }
+        let system = LocalSystem(defaults: defaults, session: speaker.session(), backupDirectory: history)
+        await system.discover()
+        let favorite = try XCTUnwrap(system.favorites.first)
+        let original = speaker.titles
+        // No song list: Apple Music was not connected, or the favorite's songs could not be read.
+        await system.preparePlaylist(title: favorite.title, musicID: "", playlistIDs: [], tracks: [], positions: [],
+                                     order: .reverse, preferredFavorite: favorite)
+        let request = try XCTUnwrap(system.confirmation, system.notice ?? "Expected a confirmation")
+        system.confirmation = nil
+        await system.execute(request)
+        let notice = try XCTUnwrap(system.notice)
+        XCTAssertTrue(notice.hasPrefix("Sonos could not open “\(favorite.title)” (error 800)"), notice)
+        XCTAssertTrue(notice.contains("one at a time"), notice)
+        XCTAssertEqual(speaker.appendRequests, ["AddURI", "AddMultipleURIsToQueue"])
+        XCTAssertEqual(speaker.titles, original)
+        XCTAssertTrue(speaker.mutations.isEmpty)
     }
 
     func testLibraryIdentifiersIncludeTheCatalogIDsWhenShareURLsAreMissing() throws {

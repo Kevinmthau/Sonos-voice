@@ -39,6 +39,19 @@ enum LocalPlaylist {
 
 }
 
+/// One playlist occurrence: what the track list shows and what Sonos needs to add the song.
+struct PlaylistSong {
+    let track: ApplePlaylistTrack
+    let artwork: Artwork?
+    let added: Date?
+}
+
+/// One page of an Apple Music API library playlist's tracks relationship.
+private struct LibraryTrackPage: Decodable {
+    let data: [Track]
+    let next: String?
+}
+
 @MainActor @Observable
 final class AppleMusicLibrary {
     var authorization = MusicAuthorization.currentStatus
@@ -152,20 +165,94 @@ final class AppleMusicLibrary {
         return match
     }
 
-    static func playbackEntries(for item: LocalPlaylist) async throws -> [Playlist.Entry] {
+    static func playbackSongs(for item: LocalPlaylist) async throws -> [PlaylistSong] {
         guard MusicAuthorization.currentStatus == .authorized else { return [] }
         let lists = try await libraryPages(MusicLibraryRequest<Playlist>())
         let playlist: Playlist?
         switch item {
         case .favorite(let favorite):
             playlist = matchingPlaylist(for: favorite, in: lists)
+            if playlist == nil, let id = favorite.applePlaylistID { return try await favoriteSongs(id) }
         case .library(_, _, let musicID, _):
             let cloudIDs = mediaPlaylistIDs()
             let matches = lists.filter { $0.id.rawValue == musicID || !identifiers($0, cloudIDs: cloudIDs).isDisjoint(with: item.providerIDs) }
             playlist = matches.count == 1 ? matches[0] : nil
         }
         guard let playlist else { return [] }
-        return try await entries(playlist, library: true)
+        let loaded = try await entries(playlist, library: true)
+        return await songs(loaded)
+    }
+
+    static func songs(_ entries: [Playlist.Entry]) async -> [PlaylistSong] {
+        let tracks = await playbackTracks(entries)
+        return zip(entries, tracks).map { entry, track in
+            PlaylistSong(track: track, artwork: entry.artwork, added: entry.libraryAddedDate)
+        }
+    }
+
+    /// Reads a Sonos favorite's songs by the Apple Music playlist ID the favorite stores. Use it when no
+    /// playlist in this iPhone's library matches the favorite. A personal playlist ID (p.) belongs to one
+    /// Apple Account, so it resolves only when this iPhone and Sonos use the same account.
+    static func favoriteSongs(_ id: String) async throws -> [PlaylistSong] {
+        guard MusicAuthorization.currentStatus == .authorized, let playlistID = ApplePlaylistID(id) else { return [] }
+        let unavailable = ProbeError("This iPhone could not read the favorite’s songs from Apple Music. Sonos can still try to open the playlist.")
+        if playlistID.value.hasPrefix("p.") {
+            let tracks: [Track]
+            do {
+                tracks = try await cloudLibraryTracks(playlistID.value)
+            } catch {
+                try Task.checkCancellation()
+                throw unavailable
+            }
+            return tracks.map { track -> PlaylistSong in
+                var added: Date?
+                if case .song(let song) = track { added = song.libraryAddedDate }
+                return PlaylistSong(track: ApplePlaylistTrack(identifiers: identifiers(track), title: track.title, artist: track.artistName),
+                                    artwork: track.artwork, added: added)
+            }
+        }
+        let request = MusicCatalogResourceRequest<Playlist>(matching: \.id, equalTo: MusicItemID(playlistID.value))
+        let found: Playlist?
+        do {
+            found = try await request.response().items.first
+        } catch {
+            try Task.checkCancellation()
+            throw unavailable
+        }
+        guard let found else { throw unavailable }
+        let loaded = try await entries(found, library: false)
+        return await songs(loaded)
+    }
+
+    /// The Apple Music API returns a cloud library playlist's songs in playlist order, 100 at a time.
+    private static func cloudLibraryTracks(_ id: String) async throws -> [Track] {
+        var tracks: [Track] = []
+        while true {
+            try Task.checkCancellation()
+            var components = URLComponents()
+            components.scheme = "https"
+            components.host = "api.music.apple.com"
+            components.path = "/v1/me/library/playlists/\(id)/tracks"
+            components.queryItems = [URLQueryItem(name: "limit", value: "100"), URLQueryItem(name: "offset", value: String(tracks.count))]
+            guard let url = components.url else { throw ProbeError("The Apple Music playlist reference is invalid.") }
+            let response = try await MusicDataRequest(urlRequest: URLRequest(url: url)).response()
+            let page = try JSONDecoder().decode(LibraryTrackPage.self, from: response.data)
+            tracks.append(contentsOf: page.data)
+            if page.next == nil { return tracks }
+            guard !page.data.isEmpty else { throw ProbeError("Apple Music returned an incomplete playlist.") }
+        }
+    }
+
+    /// Explains why Sonos refused a playlist and why the app could not add its songs one at a time instead.
+    static func rejectionMessage(title: String, code: String, songCount: Int) -> String {
+        let start = "Sonos could not open “\(title)” (error \(code)), and the app could not add its songs one at a time instead."
+        if MusicAuthorization.currentStatus != .authorized {
+            return start + " Connect Apple Music in Music so the app can read the playlist’s songs, then try again."
+        }
+        if songCount == 0 {
+            return start + " This iPhone could not read the playlist’s songs from Apple Music. Check that this iPhone and Sonos use the same Apple Account, or open the playlist from Library → Playlists in Music."
+        }
+        return start + " Apple Music could not identify every one of its \(songCount) songs. Songs that are no longer on Apple Music can cause this."
     }
 
     static func identifiers(_ playlist: Playlist) -> Set<String> {
@@ -194,6 +281,11 @@ final class AppleMusicLibrary {
     nonisolated static func identifiers(_ entry: Playlist.Entry) -> Set<String> {
         if case .song(let song) = entry.item { return identifiers(song) }
         return PlaybackParameters(entry.playParameters)?.serviceIDs(kind: "song") ?? []
+    }
+
+    nonisolated static func identifiers(_ track: Track) -> Set<String> {
+        if case .song(let song) = track { return identifiers(song) }
+        return PlaybackParameters(track.playParameters)?.serviceIDs(kind: "song") ?? []
     }
 
     nonisolated static func identifiers(_ song: Song) -> Set<String> {
