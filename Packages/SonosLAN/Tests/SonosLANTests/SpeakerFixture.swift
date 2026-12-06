@@ -16,6 +16,8 @@ final class SpeakerFixture {
     var state = "STOPPED"
     var roomVolume = 21
     var groupVolume = 32
+    /// The next group-volume read fails once, then later reads succeed.
+    var failGroupVolume = false
     var sourceAllowsSeek = true
     var transportActionsFault: String?
     var seekUnits: [String] = []
@@ -267,7 +269,12 @@ final class SpeakerFixture {
             }
             if loseResponseAfterMove { loseResponseAfterMove = false; throw URLError(.networkConnectionLost) }
         case "GetVolume": output = [("CurrentVolume", String(roomVolume))]
-        case "GetGroupVolume": output = [("CurrentVolume", String(groupVolume))]
+        case "GetGroupVolume":
+            if failGroupVolume {
+                failGroupVolume = false
+                return (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>800</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+            }
+            output = [("CurrentVolume", String(groupVolume))]
         case "SetVolume":
             guard try input.value("Channel") == "Master" else { throw ProbeError("Invalid channel") }
             roomVolume = try input.number("DesiredVolume")

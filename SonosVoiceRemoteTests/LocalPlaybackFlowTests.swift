@@ -575,4 +575,48 @@ final class LocalPlaybackFlowTests: XCTestCase {
         XCTAssertEqual(system.selected?.coordinator.id, kitchen.playerID)
         XCTAssertEqual(system.selectedMember?.id, office.playerID)
     }
+
+    func testPlaybackClockKeepsASampleThatAgreesWithIt() {
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        let clock = PlaybackClock(elapsed: 10, at: start, playing: true, trackURI: "song", track: 1)
+        let later = start.addingTimeInterval(12)
+        XCTAssertEqual(clock.incorporating(elapsed: 22, playing: true, trackURI: "song", track: 1, now: later), clock)
+        XCTAssertEqual(clock.incorporating(elapsed: nil, playing: true, trackURI: "song", track: 1, now: later), clock)
+        XCTAssertEqual(clock.incorporating(elapsed: 0, playing: true, trackURI: "", track: 0, now: later), clock)
+        let seek = clock.incorporating(elapsed: 40, playing: true, trackURI: "song", track: 1, now: later)
+        XCTAssertEqual(seek.elapsed, 40)
+        XCTAssertEqual(seek.at, later)
+        let next = clock.incorporating(elapsed: 1, playing: true, trackURI: "other", track: 2, now: later)
+        XCTAssertEqual(next.trackURI, "other")
+        XCTAssertEqual(next.elapsed, 1)
+        XCTAssertFalse(clock.incorporating(elapsed: 12, playing: false, trackURI: "song", track: 1, now: later).playing)
+    }
+
+    func testRefreshingTheSameRoomKeepsTheQueueVolumeAndPlayhead() async throws {
+        let speaker = SpeakerFixture(name: "Great Room")
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let history = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: history)
+        }
+        defaults.set(speaker.host, forKey: "localSonos.seed")
+        let system = LocalSystem(defaults: defaults, session: speaker.session(), backupDirectory: history)
+        await system.discover()
+        let volume = try XCTUnwrap(system.groupVolume)
+        let queue = try XCTUnwrap(system.snapshot).listing.items.count
+        let playhead = try XCTUnwrap(system.playhead)
+        XCTAssertEqual(playhead.elapsed, 7)
+        speaker.elapsed = "0:00:08"
+        speaker.failGroupVolume = true
+        await system.discover(force: true)
+        XCTAssertEqual(system.groupVolume, volume)
+        XCTAssertEqual(system.snapshot?.listing.items.count, queue)
+        XCTAssertEqual(system.playhead, playhead)
+        speaker.elapsed = "0:01:00"
+        await system.discover(force: true)
+        XCTAssertEqual(system.playhead?.elapsed, 60)
+        XCTAssertNotEqual(system.playhead?.at, playhead.at)
+    }
 }

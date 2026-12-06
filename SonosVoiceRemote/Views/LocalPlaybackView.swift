@@ -31,8 +31,8 @@ struct LocalPlaybackView: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in voice.scenePhaseChanged(phase) }
         .task(id: scenePhase) { if scenePhase == .active { await local.followNetwork() } }
-        .task(id: scenePhase == .active && local.online ? local.selected : nil) {
-            if scenePhase == .active && local.online { await local.monitor() }
+        .task(id: scenePhase == .active && local.online ? local.selectedID : nil) {
+            if scenePhase == .active, local.online, !local.selectedID.isEmpty { await local.monitor() }
         }
         .onChange(of: local.online ? local.groups : []) { _, _ in Task { await voice.refreshRooms() } }
         .alert(item: Binding(get: {
@@ -70,7 +70,10 @@ struct LocalPlaybackView: View {
                 Button { Task { await local.send(playing ? .pause : .play) } } label: {
                     Image(systemName: playing ? "pause.fill" : "play.fill").frame(width: 44, height: 44)
                 }.buttonStyle(.plain).accessibilityLabel(playing ? "Pause" : "Resume").disabled(!local.canTogglePlayback(in: local.selectedID))
-            }.padding(.horizontal).padding(.vertical, 5).background(.regularMaterial)
+            }
+            .padding(.horizontal)
+            .frame(height: 52)
+            .background(.regularMaterial)
         }
     }
 }
@@ -115,7 +118,8 @@ struct NowPlayingView: View {
     @Environment(LocalSystem.self) private var local
     @State private var editingProgress: Double?
     var body: some View {
-        // Everything fits on one screen: the artwork takes whatever height the controls leave.
+        // The artwork takes the space the controls leave. Those controls keep a constant height,
+        // so a speaker update cannot resize the art and shift the screen.
         VStack(spacing: 14) {
             ArtworkTile(url: local.artwork, icon: "hifispeaker")
                 .aspectRatio(1, contentMode: .fit)
@@ -123,68 +127,109 @@ struct NowPlayingView: View {
                 .frame(minHeight: 96)
                 .layoutPriority(-1)
             VStack(alignment: .leading, spacing: 4) {
-                Text(local.title ?? "Nothing playing").font(.title2.bold()).lineLimit(2).minimumScaleFactor(0.8)
-                if let artist = local.artist { Text(artist).font(.headline).foregroundStyle(.secondary).lineLimit(1) }
-                if let quality = local.trackQuality { QualityBadge(quality: quality).padding(.top, 2) }
-            }.frame(maxWidth: .infinity, alignment: .leading)
-            if let state = local.transport, let duration = TransportState.seconds(state.duration), duration > 0 {
-                TimelineView(.periodic(from: .now, by: 1)) { tick in
-                    let saved = Double(TransportState.seconds(state.elapsed) ?? 0)
-                    let delta = state.state == "PLAYING" ? max(0, tick.date.timeIntervalSince(local.observed)) : 0
-                    let value = editingProgress ?? min(Double(duration), saved + delta)
-                    VStack(spacing: 0) {
-                        Slider(value: Binding(get: { value }, set: { editingProgress = $0 }), in: 0...Double(duration)) { editing in
-                            if !editing, let target = editingProgress { editingProgress = nil; Task { await local.seek(Int(target)) } }
-                        }.accessibilityLabel("Track position").disabled(local.busy)
-                        HStack { Text(clock(Int(value))); Spacer(); Text(clock(duration)) }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    }
+                ReservedLines(font: .title2.bold(), lines: 2) {
+                    Text(local.title ?? "Nothing playing").font(.title2.bold()).lineLimit(2).minimumScaleFactor(0.8)
                 }
-            }
+                ReservedLines(font: .headline, lines: 1) {
+                    Text(local.artist ?? "").font(.headline).foregroundStyle(.secondary).lineLimit(1)
+                }
+                QualitySlot(quality: local.trackQuality).padding(.top, 2)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            scrubber
             HStack {
                 Spacer(); transportButton(.previous, "backward.end.fill", "Previous track"); Spacer()
-                if local.transport?.state == "PLAYING" { transportButton(.pause, "pause.fill", "Pause") }
-                else { transportButton(.play, "play.fill", "Play") }
+                let playing = local.transport?.state == "PLAYING"
+                transportButton(playing ? .pause : .play, playing ? "pause.fill" : "play.fill", playing ? "Pause" : "Play")
                 Spacer(); transportButton(.next, "forward.end.fill", "Next track"); Spacer()
             }.font(.title)
-            if let level = local.groupVolume { VolumeControl(label: "Group volume", level: level) { value in Task { await local.volume(value) } } }
-            if let snapshot = local.snapshot {
-                HStack(spacing: 10) {
-                    NavigationLink { QueueView() } label: {
-                        Label("Queue · \(snapshot.listing.items.count) tracks", systemImage: "list.bullet").frame(maxWidth: .infinity)
-                    }.buttonStyle(.bordered)
-                    Menu {
-                        Button { Task { await local.prepare { .reverse($0) } } } label: {
-                            Label("Reverse queue and play", systemImage: "arrow.up.arrow.down")
-                        }.disabled(snapshot.reverseUnavailable != nil || local.busy)
-                        if !local.recoveries.isEmpty {
-                            Section("Restore a queue") {
-                                ForEach(local.recoveries) { trial in
-                                    Button("\(trial.group.name) · \(trial.date.formatted(date: .abbreviated, time: .shortened))") {
-                                        local.confirmation = .restore(trial)
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis").frame(minWidth: 24, minHeight: 20)
-                    }.buttonStyle(.bordered).accessibilityLabel("More queue actions")
-                }
-                if let reason = snapshot.reverseUnavailable, local.recoveries.isEmpty {
-                    Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-            if let progress = local.playlistProgress { PlaylistLoadStatus(progress: progress) }
-            else if local.busy { ProgressView("Updating Sonos…") }
-            else if let pending = local.pendingPlaylist {
-                Text("\(pending.next.added) of \(pending.next.total) songs from \(pending.title) are queued in \(pending.group.name). Keep the app open while the rest are added.")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(3)
-            }
+            groupVolumeRow
+            queueRow
         }
         .padding(.horizontal)
         .padding(.bottom, 8)
+        .overlay(alignment: .bottom) { playbackStatus }
         .navigationTitle("Now Playing")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .topBarTrailing) { RoomMenu() } }
+    }
+
+    private var scrubber: some View {
+        let duration = local.trackDuration ?? 0
+        let range = duration > 0 ? 0...Double(duration) : 0...1
+        return TimelineView(.periodic(from: .now, by: 1)) { tick in
+            let value = editingProgress ?? (duration > 0 ? local.playheadPosition(at: tick.date) : 0)
+            VStack(spacing: 0) {
+                Slider(value: Binding(get: { value }, set: { editingProgress = $0 }), in: range) { editing in
+                    guard duration > 0, !editing, let target = editingProgress else { return }
+                    editingProgress = nil
+                    Task { await local.seek(Int(target)) }
+                }
+                .accessibilityLabel("Track position")
+                .disabled(local.busy || !local.online || duration == 0)
+                HStack {
+                    Text(clock(Int(value))); Spacer(); Text(clock(duration))
+                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            .transaction { $0.animation = nil }
+        }
+    }
+
+    private var groupVolumeRow: some View {
+        let level = local.groupVolume
+        return VolumeControl(label: "Group volume", level: level ?? 0) { value in Task { await local.volume(value) } }
+            .disabled(level == nil || !local.online)
+            .opacity(level == nil ? 0 : 1)
+            .accessibilityHidden(level == nil)
+    }
+
+    private var queueRow: some View {
+        let snapshot = local.snapshot
+        return HStack(spacing: 10) {
+            if let snapshot {
+                NavigationLink { QueueView() } label: {
+                    Label("Queue · \(snapshot.listing.items.count) tracks", systemImage: "list.bullet").lineLimit(1).frame(maxWidth: .infinity)
+                }.buttonStyle(.bordered)
+            } else {
+                Button {} label: {
+                    Label("Queue", systemImage: "list.bullet").lineLimit(1).frame(maxWidth: .infinity)
+                }.buttonStyle(.bordered).disabled(true)
+            }
+            Menu {
+                if let reason = snapshot?.reverseUnavailable { Text(reason) }
+                Button { Task { await local.prepare { .reverse($0) } } } label: {
+                    Label("Reverse queue and play", systemImage: "arrow.up.arrow.down")
+                }.disabled(snapshot?.reverseUnavailable != nil || local.busy || snapshot == nil)
+                if !local.recoveries.isEmpty {
+                    Section("Restore a queue") {
+                        ForEach(local.recoveries) { trial in
+                            Button("\(trial.group.name) · \(trial.date.formatted(date: .abbreviated, time: .shortened))") {
+                                local.confirmation = .restore(trial)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis").frame(minWidth: 24, minHeight: 20)
+            }
+            .buttonStyle(.bordered)
+            .disabled(snapshot == nil)
+            .accessibilityLabel("More queue actions")
+        }
+    }
+
+    @ViewBuilder private var playbackStatus: some View {
+        if let progress = local.playlistProgress {
+            PlaylistLoadStatus(progress: progress)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.regularMaterial)
+        } else if let pending = local.pendingPlaylist {
+            Text("\(pending.next.added) of \(pending.next.total) songs from \(pending.title) are queued in \(pending.group.name). Keep the app open while the rest are added.")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(3)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(.regularMaterial)
+        }
     }
 
     private func transportButton(_ command: TransportCommand, _ icon: String, _ label: String) -> some View {

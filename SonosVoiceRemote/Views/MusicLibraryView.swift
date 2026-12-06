@@ -139,14 +139,48 @@ struct MusicLabel: View {
     }
 }
 
-/// The animated speaker shown beside the track the selected room is playing.
+/// The speaker shown beside the track the selected room is playing.
 struct PlayingIndicator: View {
-    @Environment(LocalSystem.self) private var local
     var body: some View {
         Image(systemName: "speaker.wave.2.fill")
             .foregroundStyle(.tint)
-            .symbolEffect(.variableColor.iterative, isActive: local.isPlaying)
             .accessibilityHidden(true)
+    }
+}
+
+/// Two text rows that stay the same height when the string wraps or is missing.
+struct ReservedLines<Content: View>: View {
+    var font: Font
+    var lines: Int
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Text(Array(repeating: " ", count: max(lines, 1)).joined(separator: "\n"))
+                .font(font)
+                .lineLimit(lines)
+                .fixedSize(horizontal: false, vertical: true)
+                .hidden()
+                .accessibilityHidden(true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            content()
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+    }
+}
+
+/// A quality badge row that keeps its height before the speaker has reported a format.
+struct QualitySlot: View {
+    let quality: TrackQuality?
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            QualityBadge(quality: TrackQuality(bitDepth: 24, sampleRate: 96_000, lossless: true, immersive: false))
+                .hidden()
+                .accessibilityHidden(true)
+            if let quality { QualityBadge(quality: quality) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -210,14 +244,16 @@ private struct NowPlayingSection: View {
                 HStack(spacing: 12) {
                     ArtworkTile(url: local.artwork, icon: "hifispeaker").frame(width: 56, height: 56)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(title).font(.headline).lineLimit(2)
-                        if let artist = local.artist, !artist.isEmpty {
-                            Text(artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                        ReservedLines(font: .headline, lines: 2) {
+                            Text(title).font(.headline).lineLimit(2)
                         }
-                        if let quality = local.trackQuality { QualityBadge(quality: quality) }
+                        ReservedLines(font: .subheadline, lines: 1) {
+                            Text(local.artist ?? "").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        QualitySlot(quality: local.trackQuality)
                     }
                     Spacer(minLength: 0)
-                    if local.isPlaying { PlayingIndicator() }
+                    PlayingIndicator().opacity(local.isPlaying ? 1 : 0).accessibilityHidden(!local.isPlaying)
                 }
                 if let id = local.playingSongID {
                     StationButton(label: "Create Station from This Song", subject: title) {
@@ -233,11 +269,16 @@ struct ArtworkTile: View {
     let url: URL?
     var icon = "music.note"
     var body: some View {
-        AsyncImage(url: url) { phase in
-            if let image = phase.image { image.resizable().aspectRatio(contentMode: .fill) } else {
-                ZStack { Color(.secondarySystemFill); Image(systemName: icon).foregroundStyle(.secondary) }
+        ZStack {
+            Color(.secondarySystemFill)
+            Image(systemName: icon).foregroundStyle(.secondary)
+            AsyncImage(url: url) { phase in
+                if let image = phase.image { image.resizable().scaledToFill() }
             }
-        }.clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityHidden(true)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .accessibilityHidden(true)
     }
 }
 
