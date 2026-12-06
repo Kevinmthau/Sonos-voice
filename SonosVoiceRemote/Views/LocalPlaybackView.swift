@@ -162,6 +162,10 @@ struct NowPlayingView: View {
                 }
                 if let progress = local.playlistProgress { PlaylistLoadStatus(progress: progress) }
                 else if local.busy { ProgressView("Updating Sonos…") }
+                else if let pending = local.pendingPlaylist {
+                    Text("\(pending.next.added) of \(pending.next.total) songs from \(pending.title) are queued in \(pending.group.name). Keep the app open while the rest are added.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }.padding()
         }.navigationTitle("Now Playing")
         .toolbar { ToolbarItem(placement: .topBarTrailing) { RoomMenu() } }

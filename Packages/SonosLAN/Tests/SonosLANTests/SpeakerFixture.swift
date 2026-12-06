@@ -224,10 +224,11 @@ final class SpeakerFixture {
         case "RemoveTrackRangeFromQueue":
             let start = try input.number("StartingIndex") - 1
             let count = try input.number("NumberOfTracks")
-            guard try input.number("UpdateID") == revision, start >= 0, start + count == titles.count else { throw ProbeError("Unsafe remove") }
+            // Only the appended tail, or with Sonos shuffle everything before the new playlist, is removed.
+            guard try input.number("UpdateID") == revision, start >= 0, start + count == titles.count || (start == 0 && count < titles.count) else { throw ProbeError("Unsafe remove") }
             mutations.append(action)
             if stopWhenRemovingCurrentTrack, track > start { state = "STOPPED" }
-            titles.removeLast(count)
+            titles.removeSubrange(start..<(start + count))
             revision += 1
             output = [("NewUpdateID", String(revision))]
         case "Browse":

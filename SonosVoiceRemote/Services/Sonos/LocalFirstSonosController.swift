@@ -78,7 +78,7 @@ final class LocalFirstSonosController: SonosControlling {
 
     private func volumeChange(_ room: SonosRoom?, set: (Int) -> Int) async throws -> SonosCommandResult {
         let (_, member) = try target(room)
-        let value = try await local.withChange {
+        let value = try await local.withVolumeChange {
             let speaker = try await Speaker.connect(member.location, session: local.session)
             guard speaker.id == member.id else { throw ProbeError("The room address changed.") }
             let value = min(100, max(0, set(try await speaker.volume())))

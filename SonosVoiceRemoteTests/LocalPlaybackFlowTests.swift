@@ -1,5 +1,6 @@
 import MusicKit
 import SonosLAN
+import UIKit
 import XCTest
 @testable import SonosVoiceRemote
 
@@ -348,6 +349,7 @@ final class LocalPlaybackFlowTests: XCTestCase {
             try? FileManager.default.removeItem(at: history)
         }
         let system = LocalSystem(defaults: defaults, session: speaker.session(), backupDirectory: history)
+        system.pendingPlaylistCheckInterval = .milliseconds(20)
         await system.discover()
         let favorite = try XCTUnwrap(system.favorites.first)
         let tracks = (101...612).map { ApplePlaylistTrack(identifiers: [String($0)], title: String($0), artist: "Artist") }
@@ -377,7 +379,94 @@ final class LocalPlaybackFlowTests: XCTestCase {
         XCTAssertNil(system.notice)
         XCTAssertNil(system.playlistProgress)
         XCTAssertEqual(system.transport?.state, "PAUSED_PLAYBACK")
+        // Only the first 100 songs are queued. The rest waits for the listener.
+        XCTAssertEqual(speaker.titles.count, 4 + 100)
+        let pending = try XCTUnwrap(system.pendingPlaylist)
+        XCTAssertEqual(pending.next.remaining, tracks.count - 100)
+        XCTAssertFalse(system.busy)
+        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
+        // The rest is added a window at a time straight away, without moving playback.
+        let finished = ContinuousClock.now.advanced(by: .seconds(15))
+        while system.pendingPlaylist != nil, ContinuousClock.now < finished { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNil(system.pendingPlaylist)
+        XCTAssertNil(system.notice)
         XCTAssertEqual(speaker.titles.count, 4 + tracks.count)
+        XCTAssertEqual(speaker.track, 5)
+        XCTAssertEqual(speaker.state, "PAUSED_PLAYBACK")
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
+    }
+
+    func testShuffleUsesSonosShuffleAndFallsBackToAddingSongsWhenRefused() async throws {
+        for refused in [false, true] {
+            let speaker = SpeakerFixture(name: "Great Room")
+            if refused { speaker.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"] }
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defaults.set(speaker.host, forKey: "localSonos.seed")
+            let history = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+            defer {
+                defaults.removePersistentDomain(forName: suite)
+                try? FileManager.default.removeItem(at: history)
+            }
+            let system = LocalSystem(defaults: defaults, session: speaker.session(), backupDirectory: history)
+            await system.discover()
+            let favorite = try XCTUnwrap(system.favorites.first)
+            let tracks = (101...110).map { ApplePlaylistTrack(identifiers: [String($0)], title: String($0), artist: "Artist") }
+            await system.preparePlaylist(title: favorite.title, musicID: "", playlistIDs: [], tracks: tracks,
+                                         positions: Array(tracks.indices), order: .shuffle, preferredFavorite: favorite)
+            let request = try XCTUnwrap(system.confirmation)
+            system.confirmation = nil
+            XCTAssertTrue(request.message.contains("can't be restored"))
+            await system.execute(request)
+            XCTAssertNil(system.notice)
+            XCTAssertEqual(speaker.state, "PLAYING")
+            if refused {
+                // The app adds the songs in its own shuffle after the earlier queue, which it can restore.
+                XCTAssertEqual(speaker.titles.count, 4 + tracks.count)
+                XCTAssertEqual(Set(speaker.titles.dropFirst(4)), Set(tracks.map { $0.identifiers.first! }))
+                XCTAssertEqual(speaker.mode, "NORMAL")
+                XCTAssertEqual(system.recoveries.count, 1)
+            } else {
+                XCTAssertEqual(speaker.titles, speaker.expandedPlaylistTitles)
+                XCTAssertEqual(speaker.mode, "SHUFFLE_NOREPEAT")
+                XCTAssertTrue(system.recoveries.isEmpty)
+            }
+        }
+    }
+
+    func testSwitchingSourceStopsAddingTheRestOfAPlaylist() async throws {
+        let speaker = SpeakerFixture(name: "Great Room")
+        speaker.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        speaker.responseLimit = 100
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(speaker.host, forKey: "localSonos.seed")
+        let history = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: history)
+        }
+        let system = LocalSystem(defaults: defaults, session: speaker.session(), backupDirectory: history)
+        system.pendingPlaylistCheckInterval = .milliseconds(200)
+        await system.discover()
+        let favorite = try XCTUnwrap(system.favorites.first)
+        let tracks = (101...400).map { ApplePlaylistTrack(identifiers: [String($0)], title: String($0), artist: "Artist") }
+        await system.preparePlaylist(title: favorite.title, musicID: "", playlistIDs: [], tracks: tracks,
+                                     positions: Array(tracks.indices), order: .original, preferredFavorite: favorite)
+        let request = try XCTUnwrap(system.confirmation)
+        system.confirmation = nil
+        await system.execute(request)
+        XCTAssertNotNil(system.pendingPlaylist)
+        XCTAssertEqual(speaker.titles.count, 4 + 100)
+        // Between windows the queue lock is free for other changes.
+        try await system.withChange(mutatesSpeaker: false) {}
+        speaker.source = "x-sonosapi-radio:other"
+        let stopped = ContinuousClock.now.advanced(by: .seconds(8))
+        while system.pendingPlaylist != nil, ContinuousClock.now < stopped { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNil(system.pendingPlaylist)
+        XCTAssertNil(system.notice)
+        XCTAssertEqual(speaker.titles.count, 4 + 100)
+        XCTAssertFalse(UIApplication.shared.isIdleTimerDisabled)
     }
 
     func testSelectingAGroupedRoomPlaysAnUnfavoritedLibraryPlaylistAndRestoresItsIdleGroup() async throws {

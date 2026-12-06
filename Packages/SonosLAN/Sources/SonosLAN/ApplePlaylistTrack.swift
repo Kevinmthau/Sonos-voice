@@ -30,7 +30,7 @@ public struct ApplePlaylistTrack: Codable, Sendable {
     }
 }
 
-struct AppleTrackResource {
+struct AppleTrackResource: Sendable, Equatable {
     let uri: String
     let metadata: String
     let identifiers: Set<String>

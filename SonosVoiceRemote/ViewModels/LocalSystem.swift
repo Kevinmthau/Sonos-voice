@@ -84,6 +84,17 @@ struct PlaylistPlayback {
         }
     }
 
+    /// Shuffle lets Sonos open the playlist and shuffle it, replacing the queue without saving it.
+    var usesSonosShuffle: Bool { mode == .shuffle }
+
+    /// Returns the playing state, or nil when Sonos refuses the playlist and the app should add the songs itself.
+    func shuffleOnSpeaker(_ player: Speaker, snapshot: QueueSnapshot) async throws -> TransportState? {
+        switch source {
+        case .favorite(let item): return try await player.shuffleFavorite(item, snapshot: snapshot)
+        case .library(let id, let title, _, _): return try await player.shuffleApplePlaylist(id, title: title, snapshot: snapshot)
+        }
+    }
+
     var isFavorite: Bool {
         if case .favorite = source { return true }
         return false
@@ -136,16 +147,20 @@ enum TrialRequest: Identifiable {
         let rooms = group.roomNames.joined(separator: ", ")
         switch self {
         case .reverse(let s): return "Save the queue, reverse all \(s.listing.items.count) tracks, and play in \(rooms) at the current volume?"
-        case .playlist(let s, let playback): return playlistMessage(playback.displayName, snapshot: s, order: playback.mode.title) + playback.fallbackMessage
+        case .playlist(let s, let playback): return playlistMessage(playback.displayName, snapshot: s, order: playback.mode) + (playback.usesSonosShuffle ? "" : playback.fallbackMessage)
         case .observedPlaylist(_, let ids, _, let title): return "Save the original queue, move the \(ids.count) tracks from \(title) to the end in the selected order, and start playback in \(rooms)?"
         case .rearrange: return "Save the original queue and apply this track order in \(rooms)?"
         case .groupedPlaylist(_, _, let names, let playback):
-            return "Group \(names.joined(separator: ", ")) with \(group.name), switch those rooms to the coordinator’s playback, and start \(playback.displayName) in \(playback.mode.title.lowercased())? Restoring the queue retains the new group." + playback.fallbackMessage
+            return "Group \(names.joined(separator: ", ")) with \(group.name), switch those rooms to the coordinator’s playback, and start \(playback.displayName) in \(playback.mode.title.lowercased())? " + (playback.usesSonosShuffle ? "This replaces the current queue, which can't be restored." : "Restoring the queue retains the new group." + playback.fallbackMessage)
         case .restore: return "Restore the saved queue and playback in \(rooms)? A radio station may return on a different track."
         }
     }
-    private func playlistMessage(_ title: String, snapshot: QueueSnapshot, order: String) -> String {
-        var message = "Play \(title) in \(group.roomNames.joined(separator: ", ")) in \(order.lowercased())? Your previous queue is saved."
+    private func playlistMessage(_ title: String, snapshot: QueueSnapshot, order: PlaylistOrder) -> String {
+        let rooms = group.roomNames.joined(separator: ", ")
+        if order == .shuffle {
+            return "Shuffle \(title) in \(rooms)? This replaces the current queue, which can't be restored."
+        }
+        var message = "Play \(title) in \(rooms) in \(order.title.lowercased())? Your previous queue is saved."
         if !snapshot.hasSelectedQueue, !snapshot.transport.source.isEmpty {
             message += " This switches the room away from its current input."
             if snapshot.transport.source.hasPrefix("x-sonosapi-radio:") {
@@ -166,6 +181,13 @@ struct PlaylistLoadProgress {
     let title: String
     let added: Int
     let total: Int
+}
+
+/// A long playlist whose remaining songs are added a window at a time as playback nears the end of the queue.
+struct PendingPlaylist {
+    let group: RoomGroup
+    let title: String
+    let next: PlaylistContinuation
 }
 
 @MainActor @Observable
@@ -191,7 +213,12 @@ final class LocalSystem {
     private(set) var online = false
     private(set) var busy = false
     private(set) var playlistProgress: PlaylistLoadProgress?
+    private(set) var pendingPlaylist: PendingPlaylist?
+    @ObservationIgnored private var pendingPlaylistTask: Task<Void, Never>?
+    /// The pause between windows of a long playlist, which lets transport and queue controls in between.
+    @ObservationIgnored var pendingPlaylistCheckInterval: Duration = .seconds(1)
     private var changingPlaylistTransport = false
+    private var changingVolume = false
     @ObservationIgnored private var playlistTransportTask: Task<Void, Error>?
     private(set) var loading = false
     private(set) var observed = Date()
@@ -495,6 +522,15 @@ final class LocalSystem {
         return try await action()
     }
 
+    /// Volume uses rendering control, not the queue, so it may run while a playlist loads or another change is under way.
+    func withVolumeChange<T>(_ action: () async throws -> T) async throws -> T {
+        guard !changingVolume else { throw ProbeError("Wait for the current volume change to finish.") }
+        reads += 1
+        changingVolume = true
+        defer { changingVolume = false }
+        return try await action()
+    }
+
     func run(mutatesSpeaker: Bool = true, _ action: () async throws -> Void) async {
         do { try await withChange(mutatesSpeaker: mutatesSpeaker, action) } catch { notice = error.localizedDescription }
     }
@@ -566,13 +602,15 @@ final class LocalSystem {
 
     func execute(_ request: TrialRequest) async {
         await run {
+            // Any new queue change replaces a playlist still being added.
+            stopAddingPlaylist()
             // Pruning holds the history directory lock. Serialize it with new queue transactions.
             await historyTask?.value
             defer { reloadRecoveries() }
             // Large playlists can take longer to enqueue than the phone's auto-lock interval.
-            let previousIdleTimer = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = true
-            defer { UIApplication.shared.isIdleTimerDisabled = previousIdleTimer }
+            // Stay awake while the rest of a long playlist is still being added.
+            defer { UIApplication.shared.isIdleTimerDisabled = pendingPlaylist != nil }
             let player = try await coordinator(for: request.group)
             switch request {
             case let .reverse(s): try await player.reverse(file: save(s))
@@ -599,9 +637,18 @@ final class LocalSystem {
         await refreshRooms()
     }
 
-    private func play(_ playback: PlaylistPlayback, on player: Speaker, from saved: QueueSnapshot) async throws {
+    private func play(_ playback: PlaylistPlayback, on player: Speaker, from confirmed: QueueSnapshot) async throws {
         let title = playback.source.title
-        let group = saved.group
+        let group = confirmed.group
+        var saved = confirmed
+        if playback.usesSonosShuffle {
+            if let state = try await playback.shuffleOnSpeaker(player, snapshot: confirmed) {
+                publish(state, in: group.coordinator.id)
+                return
+            }
+            // Sonos refused the playlist. Add the songs in the app's shuffle instead, from the room as it is now.
+            saved = try await player.snapshot(group)
+        }
         let result: PlaylistLoadResult
         do {
             result = try await playback.play(on: player, file: save(saved)) { added, total, initial in
@@ -619,6 +666,63 @@ final class LocalSystem {
         _ = await playlistTransportTask?.result
         playlistProgress = nil
         if let message = PlaylistPlayback.skippedNotice(result, playlist: title) { notice = message }
+        if let next = result.continuation { keepAdding(PendingPlaylist(group: group, title: title, next: next)) }
+    }
+
+    private func keepAdding(_ pending: PendingPlaylist) {
+        pendingPlaylist = pending
+        UIApplication.shared.isIdleTimerDisabled = true
+        guard pendingPlaylistTask == nil else { return }
+        pendingPlaylistTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let interval = self?.pendingPlaylistCheckInterval else { return }
+                do { try await Task.sleep(for: interval) } catch { return }
+                guard let self, let pending = self.pendingPlaylist else { return }
+                await self.addNextWindow(pending)
+            }
+        }
+    }
+
+    func stopAddingPlaylist() {
+        pendingPlaylistTask?.cancel()
+        pendingPlaylistTask = nil
+        guard pendingPlaylist != nil else { return }
+        pendingPlaylist = nil
+        // A queue change that replaces the playlist keeps the screen awake until it finishes.
+        if !busy { UIApplication.shared.isIdleTimerDisabled = false }
+    }
+
+    /// Adds the next window, releasing the queue lock in between so controls stay usable.
+    /// Tries again on the next tick while another change is under way or the room cannot be reached.
+    private func addNextWindow(_ pending: PendingPlaylist) async {
+        guard online, !busy, let player = try? await coordinator(for: pending.group),
+              let live = try? await player.transport(), pendingPlaylist?.next == pending.next, !busy else { return }
+        guard live.source == "x-rincon-queue:\(player.id)#0" else {
+            // The room is playing something else, so the playlist is over.
+            stopAddingPlaylist()
+            return
+        }
+        do {
+            let result = try await withChange {
+                defer { playlistProgress = nil }
+                let result = try await player.continuePlaylist(pending.next) { added, total, _ in
+                    await self.updateProgress(group: pending.group, title: pending.title, added: added, total: total, initial: nil)
+                }
+                _ = await playlistTransportTask?.result
+                return result
+            }
+            guard pendingPlaylist?.next == pending.next else { return }
+            if let next = result.continuation {
+                pendingPlaylist = PendingPlaylist(group: pending.group, title: pending.title, next: next)
+            } else {
+                stopAddingPlaylist()
+            }
+            if let message = PlaylistPlayback.skippedNotice(result, playlist: pending.title) { notice = message }
+        } catch {
+            guard pendingPlaylist?.next == pending.next else { return }
+            stopAddingPlaylist()
+            notice = "Stopped adding the rest of “\(pending.title)”. \(error.localizedDescription)"
+        }
     }
 
     private func updateProgress(group: RoomGroup, title: String, added: Int, total: Int, initial: TransportState?) {
@@ -678,7 +782,7 @@ final class LocalSystem {
 
     func volume(_ level: Int, room: RoomMember? = nil) async {
         guard let group = selected else { return }
-        await run {
+        do { try await withVolumeChange {
             if let room {
                 let speaker = try await Speaker.connect(room.location, session: session)
                 guard speaker.id == room.id else { throw ProbeError("The room address changed.") }
@@ -689,7 +793,7 @@ final class LocalSystem {
                 try await player.changeVolume(level, group: group)
                 groupVolume = try await player.volume(group: true)
             }
-        }
+        } } catch { notice = error.localizedDescription }
     }
 
     func seek(_ seconds: Int) async {

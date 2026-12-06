@@ -38,16 +38,39 @@ public struct PlaylistLoadResult: Sendable, Equatable {
     public var skipped: [String]
     /// Songs never sent, because Sonos refused `stopLimit` songs in a row after playback had started.
     public var notAttempted: [String]
+    /// The songs not yet sent from a long playlist added song by song, which the caller adds later with
+    /// `Speaker.continuePlaylist`. Nil when nothing is left to add.
+    public var continuation: PlaylistContinuation?
 
     /// How many refusals in a row stop a load.
     public static var stopLimit: Int { SongRefusal.limitInARow }
 
-    public init(skipped: [String] = [], notAttempted: [String] = []) {
+    public init(skipped: [String] = [], notAttempted: [String] = [], continuation: PlaylistContinuation? = nil) {
         self.skipped = skipped
         self.notAttempted = notAttempted
+        self.continuation = continuation
     }
 
     public var isComplete: Bool { skipped.isEmpty && notAttempted.isEmpty }
+}
+
+/// The part of a long playlist not yet added to the queue. The app adds it a window at a time after playback starts. Each later window extends the recovery journal of the
+/// load that started the playlist, so restoring that load removes every window and returns the previous queue.
+public struct PlaylistContinuation: Sendable, Equatable {
+    /// The snapshot file of the load that started the playlist.
+    public let file: URL
+    public let coordinatorID: String
+    /// The queue length, including any songs queued before the playlist, after the songs added so far.
+    public let queueLength: Int
+    /// Songs handled so far, including those left out, out of the songs that could be asked for.
+    public let added: Int
+    public let total: Int
+    let tracks: [AppleTrackResource]
+    let serviceID: String
+    fileprivate let methods: [PlaylistAppendMethod]
+
+    public var remaining: Int { tracks.count }
+
 }
 
 /// How the controller treats a song Sonos refuses while it adds a playlist one song at a time.
@@ -65,6 +88,8 @@ enum SongRefusal {
 enum DirectLoad {
     /// Playlists longer than this are not reordered one move at a time.
     static let minimumSongs = 100
+    /// Songs added before a song-by-song load returns and leaves the rest for later. Each later window adds as many.
+    static let window = 100
 
     /// Only for an order other than the playlist's own, and only when no song would be left out.
     static func applies(order: NativePlaylistOrder, preview: [ApplePlaylistTrack], tracks: AppleTrackList) -> Bool {
@@ -130,6 +155,99 @@ extension Speaker {
         }
     }
 
+    /// Adds the next window of a playlist this speaker started, after checking that the queue still ends
+    /// where the previous window left it. Playback is left alone; a failure stops adding without removing what plays.
+    public func continuePlaylist(_ next: PlaylistContinuation, progress: PlaylistProgressHandler? = nil) async throws -> PlaylistLoadResult {
+        guard next.coordinatorID == id else { throw ProbeError("The playlist belongs to another room.") }
+        return try await TrialFile.exclusively(at: next.file) {
+            let snapshot = try TrialFile.load(next.file)
+            let trial = try QueueTrial.resume(player: self, snapshot: snapshot, file: next.file)
+            return try await trial.appendNext(next, progress: progress)
+        }
+    }
+
+    /// Plays a favorite with Sonos shuffle. See `shuffle(_:snapshot:)`.
+    public func shuffleFavorite(_ favorite: DirectoryItem, snapshot: QueueSnapshot) async throws -> TransportState? {
+        guard let current = try await applePlaylistFavorites().first(where: { $0.id == favorite.id && $0.identity == favorite.identity }),
+              let metadata = current.resourceMetadata, let sid = current.serviceID else {
+            throw ProbeError("The Apple Music favorite changed. Refresh Music and try again.")
+        }
+        return try await shuffle(PlaylistResource(uri: current.uri, metadata: metadata, serviceID: sid), snapshot: snapshot)
+    }
+
+    /// Plays an Apple Music playlist with Sonos shuffle. See `shuffle(_:snapshot:)`.
+    public func shuffleApplePlaylist(_ id: ApplePlaylistID, title: String = "", snapshot: QueueSnapshot) async throws -> TransportState? {
+        try await shuffle(resource(for: id, title: title, appleIDs: snapshot.appleIDs), snapshot: snapshot)
+    }
+
+    /// Lets Sonos open the playlist in one request, removes everything queued before it, and plays it in
+    /// Sonos's own shuffle from a random song. The previous queue is not saved and cannot be restored.
+    /// Returns nil when Sonos refuses the playlist or adds no songs; the queue then still holds what it had,
+    /// and the room is back on the station or input it was playing.
+    private func shuffle(_ resource: PlaylistResource, snapshot: QueueSnapshot) async throws -> TransportState? {
+        _ = try await currentGroup(snapshot.group)
+        try await requireActions(["SetPlayMode", "Seek", "Play", "RemoveTrackRangeFromQueue", "SetAVTransportURI"], for: "AVTransport")
+        let queueActions = try await advertisedActions(for: "Queue")
+        let avActions = try await advertisedActions(for: "AVTransport")
+        var methods: [PlaylistAppendMethod] = []
+        if queueActions.contains("AddURI") { methods.append(.queue) }
+        if avActions.contains("AddMultipleURIsToQueue") { methods.append(.transport) }
+        guard !methods.isEmpty else { throw ProbeError("This speaker cannot add a playlist to its queue.") }
+        let queueSource = "x-rincon-queue:\(id)#0"
+        let original = try await transport()
+        let switched = original.source != queueSource
+        if switched {
+            _ = try await av("SetAVTransportURI", [("CurrentURI", queueSource), ("CurrentURIMetaData", "")])
+        }
+        // Sonos refused the playlist or added nothing: return the room to its station or input, so the
+        // caller's fallback snapshot, and any restore from it, keeps the room's original source.
+        func refused() async throws -> TransportState? {
+            if switched, !original.source.isEmpty {
+                _ = try await av("SetAVTransportURI", [("CurrentURI", original.source), ("CurrentURIMetaData", original.sourceMetadata)])
+                if original.state == "PLAYING" { _ = try await av("Play", [("Speed", "1")]) }
+            }
+            return nil
+        }
+        let before = try await directoryPage("Q:0", offset: 0, count: 1)
+        var response: Element?
+        for method in methods {
+            do {
+                switch method {
+                case .queue:
+                    response = try await soap("Queue", "AddURI", [
+                        ("QueueID", "0"), ("UpdateID", String(before.revision)),
+                        ("EnqueuedURI", resource.uri), ("EnqueuedURIMetaData", resource.metadata),
+                        ("DesiredFirstTrackNumberEnqueued", "0"), ("EnqueueAsNext", "0")
+                    ])
+                case .transport:
+                    response = try await av("AddMultipleURIsToQueue", [
+                        ("UpdateID", String(before.revision)), ("NumberOfURIs", "1"),
+                        ("EnqueuedURIs", resource.uri), ("EnqueuedURIsMetaData", resource.metadata),
+                        ("ContainerURI", ""), ("ContainerMetaData", ""),
+                        ("DesiredFirstTrackNumberEnqueued", "0"), ("EnqueueAsNext", "0")
+                    ])
+                }
+                break
+            } catch let fault as SOAPFault where fault.code == "800" { continue }
+        }
+        guard let response else { return try await refused() }
+        let first = try response.number("FirstTrackNumberEnqueued")
+        let count = try response.number("NumTracksAdded")
+        let length = try response.number("NewQueueLength")
+        guard count > 0 else { return try await refused() }
+        guard first == before.total + 1, length == before.total + count else {
+            throw ProbeError("Sonos added the playlist somewhere unexpected. Check the queue in the Sonos app.")
+        }
+        if before.total > 0 {
+            _ = try await av("RemoveTrackRangeFromQueue", [("UpdateID", try response.value("NewUpdateID")),
+                ("StartingIndex", "1"), ("NumberOfTracks", String(before.total))])
+        }
+        _ = try await av("SetPlayMode", [("NewPlayMode", "SHUFFLE_NOREPEAT")])
+        _ = try await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(Int.random(in: 1...count)))])
+        _ = try await av("Play", [("Speed", "1")])
+        return try await transport()
+    }
+
     public func rearrange(file: URL, positions: [Int]) async throws {
         try await TrialFile.exclusively(at: file) {
             let snapshot = try TrialFile.load(file)
@@ -172,7 +290,7 @@ struct AppendReceipt: Codable {
     let revision: Int
 }
 
-private enum PlaylistAppendMethod: String {
+private enum PlaylistAppendMethod: String, Sendable {
     case queue = "AddURI"
     case transport = "AddMultipleURIsToQueue"
 }
@@ -484,9 +602,28 @@ private final class QueueTrial {
         recovery.receipt = AppendReceipt(first: base + 1, count: total - base, total: total, revision: recovery.revision)
     }
 
+    func appendNext(_ next: PlaylistContinuation, progress: PlaylistProgressHandler?) async throws -> PlaylistLoadResult {
+        let live = try await reconcile()
+        guard live.items.count == next.queueLength, recovery.playbackIntent == true else {
+            throw ProbeError("The queue changed after the playlist started.")
+        }
+        return try await appendTracksAndPlay(AppleTrackList(resources: next.tracks, unidentified: []), serviceID: next.serviceID,
+                                             methods: next.methods, progress: progress, continuing: next)
+    }
+
+    /// Adds up to `DirectLoad.window` songs once playback has started and returns the rest as a continuation.
+    /// When `continuing` is set, playback is already under way: a failure stops adding but leaves the queue alone.
     private func appendTracksAndPlay(_ list: AppleTrackList, serviceID: String, methods: [PlaylistAppendMethod],
-                                     progress: PlaylistProgressHandler?) async throws -> PlaylistLoadResult {
+                                     progress: PlaylistProgressHandler?, continuing: PlaylistContinuation? = nil) async throws -> PlaylistLoadResult {
         let tracks = list.resources
+        let extending = continuing != nil
+        let offset = continuing?.added ?? 0
+        let overall = continuing?.total ?? tracks.count
+        // An extension never restores: the listener is already hearing the songs queued before it.
+        func abandon() async throws { if !extending { try await finishRejectedAppend() } }
+        func failure(_ reason: String) -> ProbeError {
+            ProbeError(extending ? "\(reason) The songs already queued keep playing." : "\(reason) Your previous queue was restored.")
+        }
         var useQueue = !methods.contains(.transport)
         var batchSize = useQueue ? 1 : 16
         var successfulBatches = 0
@@ -495,18 +632,22 @@ private final class QueueTrial {
         var skipped = list.unidentified
         var notAttempted: [String] = []
         var refusedInARow = 0
-        var started = false
+        var started = extending
         var start = 0
         while start < tracks.count {
+            // Once playback has started, leave the rest for a later window.
+            if started, start >= DirectLoad.window { break }
             if Task.isCancelled {
                 // No request is in flight between batches. Restore only after the journal matches.
                 try await Task.detached {
                     try await self.reconcile()
-                    try await self.finishRejectedAppend()
+                    if !extending { try await self.finishRejectedAppend() }
                 }.value
                 throw CancellationError()
             }
-            let batch = tracks[start..<min(start + batchSize, tracks.count)]
+            // End the first window on its last song rather than a whole batch past it.
+            let windowEnd = start < DirectLoad.window ? DirectLoad.window : tracks.count
+            let batch = tracks[start..<min(start + batchSize, tracks.count, windowEnd)]
             try await checkSource()
             let base = recovery.order.count
             recovery.batchInFlight = true
@@ -560,11 +701,11 @@ private final class QueueTrial {
                     notAttempted = tracks[(start + 1)...].map(\.title)
                     break
                 }
-                try await finishRejectedAppend()
+                try await abandon()
                 if fault.code == "800", batch.count == 1 {
                     throw ProbeError("Sonos refused \(SongRefusal.limitInARow) songs in a row, most recently “\(tracks[start].title)” (track \(start + 1) of \(tracks.count), error \(fault.code)). Your previous queue was restored. Check that Apple Music plays in the Sonos app, then try again.")
                 }
-                throw ProbeError("Sonos could not add “\(tracks[start].title)” (track \(start + 1) of \(tracks.count), error \(fault.code)). Your previous queue was restored. Try again or check this song in the Sonos app.")
+                throw failure("Sonos could not add “\(tracks[start].title)” (track \(offset + start + 1) of \(overall), error \(fault.code)).")
             }
             let receipt = try AppendReceipt(first: response.number("FirstTrackNumberEnqueued"), count: response.number("NumTracksAdded"),
                                             total: response.number("NewQueueLength"), revision: response.number("NewUpdateID"))
@@ -572,8 +713,8 @@ private final class QueueTrial {
             try save()
             if receipt.count == 0 {
                 try await reconcile()
-                try await finishRejectedAppend()
-                throw ProbeError("Sonos added no tracks from this batch. Your previous queue was restored.")
+                try await abandon()
+                throw failure("Sonos added no tracks from this batch.")
             }
             guard receipt.first == base + 1, receipt.total == base + receipt.count,
                   receipt.revision != 0, receipt.revision != recovery.revision else {
@@ -598,8 +739,9 @@ private final class QueueTrial {
             try save()
             guard added.count == batch.count, zip(added, batch).allSatisfy({ $1.matches($0, serviceID: serviceID) }) else {
                 try await reconcile()
-                try await finishRejectedAppend()
-                throw ProbeError("Sonos returned different tracks from the Apple Music playlist. The appended tracks were removed.")
+                try await abandon()
+                throw ProbeError(extending ? "Sonos returned different tracks from the Apple Music playlist."
+                                 : "Sonos returned different tracks from the Apple Music playlist. The appended tracks were removed.")
             }
             // Start promptly on the first verified range. Later appends only extend
             // the queue, so playback can advance naturally or the listener can pause.
@@ -610,7 +752,7 @@ private final class QueueTrial {
                 started = true
             } else { initial = nil }
             start += batch.count
-            await progress?(start, tracks.count, initial)
+            await progress?(offset + start, overall, initial)
             singletonRetries = 0
             refusedInARow = 0
             successfulBatches += 1
@@ -628,7 +770,11 @@ private final class QueueTrial {
             try await finishRejectedAppend()
             throw ProbeError("Sonos could not add any of this playlist’s songs. Your previous queue was restored.")
         }
-        return PlaylistLoadResult(skipped: skipped, notAttempted: notAttempted)
+        let rest = start < tracks.count && notAttempted.isEmpty
+            ? PlaylistContinuation(file: journal.deletingPathExtension(), coordinatorID: player.id, queueLength: recovery.order.count,
+                                   added: offset + start, total: overall, tracks: Array(tracks[start...]), serviceID: serviceID, methods: methods)
+            : nil
+        return PlaylistLoadResult(skipped: skipped, notAttempted: notAttempted, continuation: rest)
     }
 
     private func addURI(_ uri: String, metadata: String) async throws -> Element {
