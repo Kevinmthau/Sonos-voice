@@ -200,8 +200,14 @@ extension Speaker {
         return found
     }
 
-    func currentSourceCanSeek() async throws -> Bool {
-        let actions = try await av("GetCurrentTransportActions").value("Actions")
+    func currentSourceCanSeek() async throws -> Bool? {
+        let actions: String
+        do {
+            actions = try await av("GetCurrentTransportActions").value("Actions")
+        } catch let fault as SOAPFault where fault.code == "401" {
+            // Invalid Action: this player cannot report source-specific transport capabilities.
+            return nil
+        }
         let tokens = actions.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
         return tokens.contains("x_dlna_seektime") || tokens.contains("seektime") || tokens.contains("seek")
     }

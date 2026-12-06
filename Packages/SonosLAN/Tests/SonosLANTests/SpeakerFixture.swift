@@ -17,6 +17,7 @@ final class SpeakerFixture {
     var roomVolume = 21
     var groupVolume = 32
     var sourceAllowsSeek = true
+    var transportActionsFault: String?
     var seekUnits: [String] = []
     var track = 2
     var elapsed = "0:00:07"
@@ -129,6 +130,9 @@ final class SpeakerFixture {
             let currentURI = source.hasPrefix("http") ? source : uri(title)
             output = [("Track", String(track)), ("TrackURI", currentURI), ("TrackMetaData", "<opaque/>"), ("RelTime", elapsed), ("TrackDuration", "0:03:00")]
         case "GetCurrentTransportActions":
+            if let code = transportActionsFault {
+                return (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>\(code)</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+            }
             let actions = sourceAllowsSeek ? "Play, Pause, X_DLNA_SeekTime, Next, X_DLNA_SeekTrackNr" : "Play, Next, X_DLNA_SeekTrackNr"
             output = [("Actions", actions)]
         case "GetTransportInfo": output = [("CurrentTransportState", state)]

@@ -275,12 +275,50 @@ final class QueueTrialTests: XCTestCase {
             try TrialFile.save(before, at: file)
             let favorites = try await player.applePlaylistFavorites()
             try await player.playFavorite(try XCTUnwrap(favorites.first), reversed: false, file: file)
+            try removeSavedSeekCapability(from: file)
             fixture.seekUnits = []
             try await player.restore(file: file)
             XCTAssertEqual(fixture.seekUnits, allowsSeek ? ["REL_TIME"] : [])
             XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
             XCTAssertEqual(fixture.elapsed, allowsSeek ? before.transport.elapsed : "0:00:00")
         }
+    }
+
+    func testUnavailableSeekCapabilityProtectsNewTrialsAndAllowsLegacyRestore() async throws {
+        let fixture = SpeakerFixture()
+        fixture.source = "https://audio.example/episode.mp3"
+        fixture.state = "PAUSED_PLAYBACK"
+        fixture.transportActionsFault = "401"
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let favorite = try XCTUnwrap(favorites.first)
+        do {
+            try await player.playFavorite(favorite, reversed: false, file: file)
+            XCTFail("Switched away from an input with unknown seek support")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("playback position")) }
+        XCTAssertEqual(fixture.mutations, [])
+        XCTAssertFalse(TrialFile.needsRestore(file))
+
+        fixture.transportActionsFault = nil
+        try await player.playFavorite(favorite, reversed: false, file: file)
+        try removeSavedSeekCapability(from: file)
+        fixture.transportActionsFault = "501"
+        do {
+            try await player.restore(file: file)
+            XCTFail("Closed legacy recovery after a temporary action failure")
+        } catch { XCTAssertTrue(TrialFile.needsRestore(file)) }
+        fixture.transportActionsFault = "401"
+        try await player.restore(file: file)
+        XCTAssertEqual(fixture.source, "https://audio.example/episode.mp3")
+        XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    private func removeSavedSeekCapability(from file: URL) throws {
+        let journal = file.appendingPathExtension("recovery")
+        var record = try JSONDecoder().decode(Recovery.self, from: Data(contentsOf: journal))
+        record.originalSourceCanSeek = nil
+        try TrialFile.write(record, at: journal, replace: true)
     }
 
     func testLostAppendReceiptDoesNotDeleteUnownedTracks() async throws {

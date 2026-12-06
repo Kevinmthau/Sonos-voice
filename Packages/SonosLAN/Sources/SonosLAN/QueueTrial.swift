@@ -110,6 +110,7 @@ struct Recovery: Codable {
     let originalTransport: TransportState
     var order: [String]
     var revision: Int
+    var originalSourceCanSeek: Bool?
     // Written before dispatch. A lost SOAP response can mean the move actually happened.
     var pendingOrder: [String]?
     var pendingRevision: Int?
@@ -150,6 +151,9 @@ private final class QueueTrial {
         }
         let fresh = try await player.snapshot(snapshot.group)
         if let reason = fresh.playlistTrialUnavailable { throw ProbeError(reason) }
+        if !fresh.hasSelectedQueue, fresh.transport.hasTimedSource, fresh.sourceCanSeek == nil {
+            throw ProbeError("Sonos could not confirm whether this input can restore its playback position. Try again or choose a different room.")
+        }
         guard fresh.listing.updateID == snapshot.listing.updateID, fresh.listing.identities == snapshot.listing.identities,
               fresh.transport.source == snapshot.transport.source, fresh.transport.state == snapshot.transport.state,
               fresh.transport.playMode == snapshot.transport.playMode, fresh.transport.track == snapshot.transport.track,
@@ -160,7 +164,7 @@ private final class QueueTrial {
             throw ProbeError("The queue or playback state changed since inspection. Save a fresh inspection.")
         }
         let record = Recovery(captured: snapshot.captured, coordinator: player.id, originalTransport: fresh.transport,
-                              order: fresh.listing.identities, revision: fresh.listing.updateID)
+                              order: fresh.listing.identities, revision: fresh.listing.updateID, originalSourceCanSeek: fresh.sourceCanSeek)
         try TrialFile.write(record, at: journal, replace: false)
         return QueueTrial(player, snapshot, journal, record)
     }
@@ -631,10 +635,13 @@ private final class QueueTrial {
             }
             // Legacy snapshots have no capability field. A live source can advertise an
             // elapsed time for the current song even though its stream cannot seek.
-            var seekPosition = snapshot.sourceCanSeek == true
-            if snapshot.sourceCanSeek == nil, !snapshot.hasSelectedQueue, original.hasTimedSource {
-                seekPosition = try await player.currentSourceCanSeek()
+            var canSeek = recovery.originalSourceCanSeek ?? snapshot.sourceCanSeek
+            if canSeek == nil, !snapshot.hasSelectedQueue, original.hasTimedSource {
+                // Older trials promised to restore the input and state even on players
+                // without this action. A transport failure still leaves the journal pending.
+                canSeek = try await player.currentSourceCanSeek()
             }
+            let seekPosition = canSeek == true
             if seekPosition {
                 let selected = try await player.transport()
                 if selected.trackURI != original.trackURI, original.track > 0 {
