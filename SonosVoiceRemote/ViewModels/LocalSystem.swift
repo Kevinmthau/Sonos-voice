@@ -553,6 +553,7 @@ final class LocalSystem {
             case let .restore(trial): try await player.restore(file: trial.file)
             case let .groupedPlaylist(before, members, _, playback):
                 let current = try await player.snapshot(before.group)
+                if let reason = current.playlistTrialUnavailable { throw ProbeError(reason) }
                 guard current.listing.updateID == before.listing.updateID, current.transport.source == before.transport.source,
                       current.transport.state == before.transport.state else { throw ProbeError("The coordinator changed since confirmation.") }
                 try await configureGroup(before.group, members: members)

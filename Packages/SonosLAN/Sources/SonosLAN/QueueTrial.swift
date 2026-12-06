@@ -42,7 +42,6 @@ extension Speaker {
                               resource: (QueueSnapshot) async throws -> PlaylistResource) async throws {
         try await TrialFile.exclusively(at: file) {
             let snapshot = try TrialFile.load(file)
-            if let reason = snapshot.playlistTrialUnavailable { throw ProbeError(reason) }
             let reference = try await resource(snapshot)
             let queueActions = try await advertisedActions(for: "Queue")
             let avActions = try await advertisedActions(for: "AVTransport")
@@ -151,9 +150,6 @@ private final class QueueTrial {
         }
         let fresh = try await player.snapshot(snapshot.group)
         if let reason = fresh.playlistTrialUnavailable { throw ProbeError(reason) }
-        if !fresh.hasSelectedQueue, fresh.transport.hasTimedSource, fresh.sourceCanSeek == nil {
-            throw ProbeError("Sonos could not confirm whether this input can restore its playback position. Try again or choose a different room.")
-        }
         guard fresh.listing.updateID == snapshot.listing.updateID, fresh.listing.identities == snapshot.listing.identities,
               fresh.transport.source == snapshot.transport.source, fresh.transport.state == snapshot.transport.state,
               fresh.transport.playMode == snapshot.transport.playMode, fresh.transport.track == snapshot.transport.track,
@@ -585,13 +581,18 @@ private final class QueueTrial {
         }
     }
 
+    private var reconciledEmptyAppend: Bool {
+        recovery.awaitingAppend == false && recovery.receipt == nil && recovery.batchReceipt == nil &&
+            recovery.batchInFlight != true && recovery.pendingOrder == nil && recovery.order == snapshot.listing.identities &&
+            recovery.temporarySourceIntent != true && recovery.playbackIntent != true
+    }
+
     func restore() async throws {
         isRestoring = true
-        try await reconcile(forRestore: true)
-        // The append can already have been reconciled before a restart. Leave subsequent
-        // playback alone when the journal proves we never switched inputs or started playback.
-        if recovery.awaitingAppend == false, recovery.receipt == nil, recovery.order == snapshot.listing.identities,
-           recovery.temporarySourceIntent != true, recovery.playbackIntent != true {
+        // A verified empty append with no transport commands needs only a journal update.
+        // The listener may already have changed sources since the append was reconciled.
+        if !reconciledEmptyAppend { try await reconcile(forRestore: true) }
+        if reconciledEmptyAppend {
             recovery.restored = true
             try save()
             return
@@ -644,14 +645,15 @@ private final class QueueTrial {
             let seekPosition = canSeek == true
             if seekPosition {
                 let selected = try await player.transport()
-                if selected.trackURI != original.trackURI, original.track > 0 {
+                if original.track > 0, selected.track != original.track || selected.trackURI != original.trackURI {
                     _ = try await player.av("Seek", [("Unit", "TRACK_NR"), ("Target", String(original.track))])
                 }
                 _ = try await player.av("Seek", [("Unit", "REL_TIME"), ("Target", original.elapsed)])
             }
             try await verify { state in
                 if seekPosition {
-                    guard state.trackURI == original.trackURI, let elapsed = TransportState.seconds(state.elapsed),
+                    guard original.track == 0 || state.track == original.track,
+                          state.trackURI == original.trackURI, let elapsed = TransportState.seconds(state.elapsed),
                           let saved = TransportState.seconds(original.elapsed), abs(elapsed - saved) <= 2 else { return false }
                 }
                 return state.source == original.source && (original.source.isEmpty || state.playMode == original.playMode)

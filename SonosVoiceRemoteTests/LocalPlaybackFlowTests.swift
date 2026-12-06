@@ -115,6 +115,41 @@ final class LocalPlaybackFlowTests: XCTestCase {
         XCTAssertTrue(speaker.mutations.isEmpty)
     }
 
+    func testGroupedPlaylistChecksTheOriginalInputBeforeMovingRooms() async throws {
+        let study = SpeakerFixture(playerID: "RINCON_STUDY", name: "Study")
+        let den = SpeakerFixture(playerID: "RINCON_DEN", name: "Den")
+        let home = FixtureHousehold([[study], [den]])
+        let initialGroups = home.topology
+        study.source = "https://audio.example/podcast"
+        study.state = "PAUSED_PLAYBACK"
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults.set(study.host, forKey: "localSonos.seed")
+        let history = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: history)
+        }
+        let system = LocalSystem(defaults: defaults, session: study.session(), backupDirectory: history)
+        await system.discover()
+        func prepare() async throws {
+            _ = try await system.appleVoicePlaylist("saved playlist", roomID: study.playerID, everywhere: true,
+                                                    libraryEntries: { _ in [] }, libraryPlaylists: { [] })
+        }
+        try await prepare()
+        let request = try XCTUnwrap(system.confirmation)
+        system.confirmation = nil
+        study.transportActionsFault = "401"
+        await system.execute(request)
+        XCTAssertEqual(home.topology, initialGroups)
+        XCTAssertTrue(den.mutations.isEmpty && study.mutations.isEmpty)
+        do {
+            try await prepare()
+            XCTFail("Offered a group change with an unrestorable input")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("playback position")) }
+        XCTAssertNil(system.confirmation)
+    }
+
     func testVoicePrefersAnExactLibraryTitleAndDetectsAmbiguityAcrossSources() async throws {
         let speaker = SpeakerFixture()
         speaker.favoriteURI = "x-rincon-cpcontainer:1006206clibraryplaylist%3ap.favorite?sid=412&sn=household"

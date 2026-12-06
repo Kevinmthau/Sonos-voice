@@ -278,7 +278,7 @@ final class SpeakerFixture {
             mutations.append(action)
         case "SetAVTransportURI":
             source = try input.value("CurrentURI")
-            if source.hasPrefix("http") { elapsed = "0:00:00"; state = "STOPPED" }
+            if source.hasPrefix("http") { track = 1; elapsed = "0:00:00"; state = "STOPPED" }
             if let newMode = modeOnSelectingSource[source] { mode = newMode }
             if source.hasPrefix("x-sonos-htastream:") { state = "PLAYING" }
             if source.hasPrefix("x-rincon:") { try household?.move(playerID, to: String(source.dropFirst("x-rincon:".count))) }

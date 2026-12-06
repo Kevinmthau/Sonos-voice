@@ -121,6 +121,9 @@ public struct QueueSnapshot: Codable, Sendable {
 
     public var playlistTrialUnavailable: String? {
         guard listing.items.isEmpty || listing.updateID != 0 else { return "The speaker supplied no usable queue revision." }
+        if !hasSelectedQueue, transport.hasTimedSource, sourceCanSeek == nil {
+            return "Sonos could not confirm whether this input can restore its playback position. Try again or choose a different room."
+        }
         if unpositionedQueue { return nil }
         if !hasSelectedQueue, !transport.source.isEmpty, ["PLAYING", "PAUSED_PLAYBACK", "STOPPED"].contains(transport.state) { return nil }
         return queueEditUnavailable

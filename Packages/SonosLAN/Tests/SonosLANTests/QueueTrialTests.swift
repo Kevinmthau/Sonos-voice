@@ -198,6 +198,7 @@ final class QueueTrialTests: XCTestCase {
         fixture.state = "PLAYING"
         fixture.track = 3
         fixture.elapsed = "0:01:23"
+        fixture.source = "x-sonosapi-radio:new-station"
         try await player.restore(file: file)
         XCTAssertTrue(fixture.mutations.isEmpty)
         XCTAssertEqual(fixture.elapsed, "0:01:23")
@@ -249,6 +250,7 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertEqual(fixture.source, before.transport.source)
         XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
         XCTAssertEqual(fixture.elapsed, "0:01:42")
+        XCTAssertEqual(fixture.track, before.transport.track)
         XCTAssertFalse(TrialFile.needsRestore(file))
     }
 
@@ -278,7 +280,7 @@ final class QueueTrialTests: XCTestCase {
             try removeSavedSeekCapability(from: file)
             fixture.seekUnits = []
             try await player.restore(file: file)
-            XCTAssertEqual(fixture.seekUnits, allowsSeek ? ["REL_TIME"] : [])
+            XCTAssertEqual(fixture.seekUnits, allowsSeek ? ["TRACK_NR", "REL_TIME"] : [])
             XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
             XCTAssertEqual(fixture.elapsed, allowsSeek ? before.transport.elapsed : "0:00:00")
         }
