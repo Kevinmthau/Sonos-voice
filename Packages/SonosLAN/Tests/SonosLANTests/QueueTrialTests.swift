@@ -490,6 +490,41 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertFalse(TrialFile.needsRestore(file))
     }
 
+    func testLongPlaylistInAnotherOrderIsAddedSongBySongWithoutReordering() async throws {
+        let fixture = SpeakerFixture()
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        // The preview is already in the chosen (reverse) order.
+        let tracks = (1...120).reversed().map { ApplePlaylistTrack(identifiers: [String($0)], title: "Song \($0)", artist: "An artist") }
+        let original = fixture.titles
+        let result = try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: tracks, file: file)
+        XCTAssertTrue(result.isComplete)
+        // Sonos is never asked to expand the playlist, so no queue reorder is needed.
+        XCTAssertTrue(fixture.appendRequests.isEmpty)
+        XCTAssertFalse(fixture.mutations.contains("ReorderTracksInQueue"))
+        XCTAssertEqual(fixture.trackBatchSizes.first, 16)
+        XCTAssertEqual(fixture.titles, original + tracks.map { $0.identifiers.first! })
+        XCTAssertEqual(fixture.state, "PLAYING")
+        XCTAssertEqual(fixture.track, original.count + 1)
+        try await player.restore(file: file)
+        XCTAssertEqual(fixture.titles, original)
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testLongPlaylistStillAsksSonosFirstInItsOwnOrderOrWhenASongIsUnaddressable() {
+        let tracks = (1...120).map { ApplePlaylistTrack(identifiers: [String($0)], title: "Song \($0)", artist: "") }
+        let resource = PlaylistResource(uri: "x-rincon-cpcontainer:saved%3aplaylist?sid=412&flags=7&sn=household",
+                                        metadata: "<DIDL-Lite><item><desc>account</desc></item></DIDL-Lite>", serviceID: "412")
+        let complete = try! XCTUnwrap(resource.tracks(tracks))
+        XCTAssertTrue(DirectLoad.applies(order: .reverse, preview: tracks, tracks: complete))
+        XCTAssertFalse(DirectLoad.applies(order: .original, preview: tracks, tracks: complete))
+        let short = Array(tracks.prefix(DirectLoad.minimumSongs))
+        XCTAssertFalse(DirectLoad.applies(order: .reverse, preview: short, tracks: try! XCTUnwrap(resource.tracks(short))))
+        var partial = tracks
+        partial[5] = ApplePlaylistTrack(identifiers: [], title: "Unknown", artist: "")
+        XCTAssertFalse(DirectLoad.applies(order: .reverse, preview: partial, tracks: try! XCTUnwrap(resource.tracks(partial))))
+    }
+
     func testManyRefusedSongsInARowAfterPlaybackStartsKeepTheQueuedSongsPlaying() async throws {
         let fixture = SpeakerFixture()
         fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]

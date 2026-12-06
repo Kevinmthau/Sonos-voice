@@ -61,6 +61,18 @@ enum SongRefusal {
     static let limitInARow = 5
 }
 
+/// When a playlist is added song by song instead of letting Sonos expand it and then reordering the queue.
+enum DirectLoad {
+    /// Playlists longer than this are not reordered one move at a time.
+    static let minimumSongs = 100
+
+    /// Only for an order other than the playlist's own, and only when no song would be left out.
+    static func applies(order: NativePlaylistOrder, preview: [ApplePlaylistTrack], tracks: AppleTrackList) -> Bool {
+        if case .original = order { return false }
+        return preview.count > minimumSongs && tracks.unidentified.isEmpty && tracks.resources.count == preview.count
+    }
+}
+
 extension Speaker {
     /// The caller must present the target and get explicit confirmation before either operation.
     public func reverse(file: URL) async throws {
@@ -393,6 +405,12 @@ private final class QueueTrial {
             _ = try await player.av("SetAVTransportURI", [("CurrentURI", queueSource), ("CurrentURIMetaData", "")])
             try await verify { $0.source == self.queueSource }
             try await reconcile()
+        }
+        // Putting an expanded playlist in another order takes about one speaker request per song, and
+        // playback waits for all of them: minutes for a playlist of thousands. When every song can be
+        // added on its own, add them in the chosen order instead, so playback starts after the first batch.
+        if let tracks, DirectLoad.applies(order: order, preview: preview, tracks: tracks) {
+            return try await appendTracksAndPlay(tracks, serviceID: resource.serviceID, methods: methods, progress: progress)
         }
         for method in methods {
             do {
