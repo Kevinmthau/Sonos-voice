@@ -23,6 +23,13 @@ struct LocalPlaybackView: View {
                 .safeAreaInset(edge: .bottom, spacing: 0) { miniPlayer }
                 .tabItem { Label("Voice", systemImage: "waveform") }.tag(RemoteTab.voice)
         }
+        .onChange(of: tab) { _, current in
+            if current != .voice { voice.cancelRecording() }
+        }
+        .onChange(of: local.busy) { _, busy in
+            if !busy { voice.reconcileCloudRoomOnLAN() }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in voice.scenePhaseChanged(phase) }
         .task(id: scenePhase) { if scenePhase == .active { await local.followNetwork() } }
         .task(id: scenePhase == .active && local.online ? local.selected : nil) {
             if scenePhase == .active && local.online { await local.monitor() }

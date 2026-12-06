@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 @testable import SonosVoiceRemote
 
+@MainActor
 final class OpenAITranscriptionServiceTests: XCTestCase {
     func testMissingAPIKeyDoesNotCallOpenAI() async throws {
         let service = makeService(

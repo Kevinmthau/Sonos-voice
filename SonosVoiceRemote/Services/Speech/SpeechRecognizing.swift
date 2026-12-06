@@ -40,6 +40,7 @@ enum SpeechRecognizerError: LocalizedError {
     }
 }
 
+@MainActor
 protocol SpeechRecognizing: AnyObject {
     var sourceDescription: String { get }
     var usesDeferredTranscription: Bool { get }
@@ -49,11 +50,12 @@ protocol SpeechRecognizing: AnyObject {
     func startTranscribing(
         onUpdate: @escaping @Sendable (String) -> Void,
         onError: @escaping @Sendable (String) -> Void
-    ) async throws
+    ) throws
     func stopTranscribing() async throws -> String?
     func cancelTranscribing()
 }
 
+@MainActor
 protocol VoiceCommandContextUpdating: AnyObject {
     func updateCommandContext(roomNames: [String])
 }

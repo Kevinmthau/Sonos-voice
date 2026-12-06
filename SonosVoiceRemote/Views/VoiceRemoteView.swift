@@ -70,6 +70,7 @@ struct VoiceRemoteView: View {
                     connectionAction
 
                     Button {
+                        viewModel.cancelRecording()
                         settingsArePresented = true
                     } label: {
                         Image(systemName: "gearshape.fill")

@@ -41,6 +41,7 @@ final class OpenAITranscriptionService: NSObject, SpeechRecognizing, VoiceComman
     private let requestBuilder: OpenAITranscriptionRequestBuilder
     private let apiKeyStore: any OpenAIAPIKeyStoring
     private let session: URLSession
+    private var recordingError: (@Sendable (String) -> Void)?
     private var audioRecorder: AVAudioRecorder?
     private var recordingURL: URL?
     private var roomNames: [String] = []
@@ -84,9 +85,8 @@ final class OpenAITranscriptionService: NSObject, SpeechRecognizing, VoiceComman
     func startTranscribing(
         onUpdate: @escaping @Sendable (String) -> Void,
         onError: @escaping @Sendable (String) -> Void
-    ) async throws {
-        let permissionState = await currentPermissionState()
-        guard permissionState == .granted else {
+    ) throws {
+        guard microphonePermissionState() == .granted else {
             throw SpeechRecognizerError.permissionsDenied
         }
 
@@ -111,11 +111,12 @@ final class OpenAITranscriptionService: NSObject, SpeechRecognizing, VoiceComman
 
         do {
             let recorder = try AVAudioRecorder(url: url, settings: settings)
-            recorder.isMeteringEnabled = true
+            recorder.delegate = self
             guard recorder.record() else {
                 throw SpeechRecognizerError.audioSessionFailure("Unable to start recording from the microphone.")
             }
 
+            recordingError = onError
             audioRecorder = recorder
             recordingURL = url
             onUpdate("")
@@ -131,31 +132,34 @@ final class OpenAITranscriptionService: NSObject, SpeechRecognizing, VoiceComman
             return nil
         }
 
-        audioRecorder?.stop()
-        audioRecorder = nil
+        stopRecorder()
         recordingURL = nil
-        cleanupAudioSession()
 
         defer {
             try? FileManager.default.removeItem(at: url)
         }
 
-        let transcript = try await uploadRecording(at: url)
+        let transcript = try await uploadRecording(at: url, roomNames: roomNames)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return transcript.isEmpty ? nil : transcript
     }
 
     func transcribeRecording(at url: URL) async throws -> String {
-        try await uploadRecording(at: url)
+        try await uploadRecording(at: url, roomNames: roomNames)
     }
 
     func cancelTranscribing() {
-        audioRecorder?.stop()
-        audioRecorder = nil
-        if let recordingURL {
-            try? FileManager.default.removeItem(at: recordingURL)
-        }
+        stopRecorder()
+        if let recordingURL { try? FileManager.default.removeItem(at: recordingURL) }
         recordingURL = nil
+    }
+
+    private func stopRecorder() {
+        guard let recorder = audioRecorder else { return }
+        recorder.delegate = nil
+        recorder.stop()
+        audioRecorder = nil
+        recordingError = nil
         cleanupAudioSession()
     }
 
@@ -163,11 +167,12 @@ final class OpenAITranscriptionService: NSObject, SpeechRecognizing, VoiceComman
         self.roomNames = roomNames
     }
 
-    private func uploadRecording(at url: URL) async throws -> String {
+    nonisolated private func uploadRecording(at url: URL, roomNames: [String]) async throws -> String {
         guard let apiKey = apiKeyStore.loadAPIKey() else {
             throw SpeechRecognizerError.missingOpenAIAPIKey
         }
 
+        try Task.checkCancellation()
         let audioData = try Data(contentsOf: url)
         guard !audioData.isEmpty else {
             throw SpeechRecognizerError.audioSessionFailure("No speech audio was captured.")
@@ -232,6 +237,21 @@ final class OpenAITranscriptionService: NSObject, SpeechRecognizing, VoiceComman
         } catch {
             AppLogger.write("Failed to deactivate audio session: \(error.localizedDescription)")
         }
+    }
+}
+
+extension OpenAITranscriptionService: AVAudioRecorderDelegate {
+    nonisolated func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+        Task { @MainActor in
+            guard audioRecorder === recorder else { return }
+            let notify = recordingError
+            cancelTranscribing()
+            notify?("Recording was interrupted. Record the command again.")
+        }
+    }
+
+    nonisolated func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
+        audioRecorderDidFinishRecording(recorder, successfully: false)
     }
 }
 

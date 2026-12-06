@@ -63,6 +63,19 @@ final class IntentParserTests: XCTestCase {
         XCTAssertEqual(intent?.volumeValue, 100)
     }
 
+    func testNegativeVolumeNeverBecomesPositive() {
+        for value in ["-90", "−90", "- 90", "minus 90"] {
+            XCTAssertNil(parser.parse("set Kitchen to \(value)%", availableRooms: rooms, selectedRoom: rooms[0]))
+        }
+        for command in ["set Kitchen to-90", "set-90", "set-90 in Kitchen", "set Kitchen-90", "set Kitchen to –90"] {
+            XCTAssertNil(parser.parse(command, availableRooms: rooms, selectedRoom: rooms[0]), command)
+        }
+        let studio = SonosRoom(name: "Studio-2")
+        let numbered = parser.parse("set Studio 2 to 9", availableRooms: [studio], selectedRoom: nil)
+        XCTAssertEqual(numbered?.targetRoom, studio.name)
+        XCTAssertEqual(numbered?.volumeValue, 9)
+    }
+
     func testPlayJazzInTheKitchenParses() {
         let intent = parser.parse("Play jazz in the kitchen", availableRooms: rooms, selectedRoom: rooms[1])
 

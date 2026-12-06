@@ -133,6 +133,156 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertFalse(TrialFile.needsRestore(file))
     }
 
+    func testEmptyExpansionRestoresTheOriginalInput() async throws {
+        let fixture = SpeakerFixture()
+        fixture.source = "x-sonosapi-radio:station"
+        fixture.state = "PLAYING"
+        fixture.expandedPlaylistTitles = []
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        do {
+            try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, file: file)
+            XCTFail("An empty playlist cannot play")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("empty Apple Music playlist")) }
+        XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
+        XCTAssertEqual(fixture.source, "x-sonosapi-radio:station")
+        XCTAssertEqual(fixture.state, "PLAYING")
+        XCTAssertFalse(fixture.mutations.contains("RemoveTrackRangeFromQueue"))
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testEmptyExpansionFallsBackAndEmptyLaterBatchRollsBackTheAcceptedRange() async throws {
+        let fixture = SpeakerFixture()
+        fixture.expandedPlaylistTitles = []
+        fixture.emptyTrackBatch = 2
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        do {
+            try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: playlistTracks(), file: file)
+            XCTFail("An incomplete batch cannot finish the playlist")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("no tracks from this batch")) }
+        XCTAssertEqual(fixture.trackBatchSizes, [16, 2])
+        XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
+        XCTAssertEqual(fixture.state, "STOPPED")
+        XCTAssertEqual(fixture.track, 2)
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testInterruptedZeroCountReceiptRequiresTheExactQueueAndRevision() async throws {
+        let fixture = SpeakerFixture()
+        let (player, file) = try await setupTrial(fixture)
+        let before = try TrialFile.load(file)
+        let receipt = AppendReceipt(first: 0, count: 0, total: before.listing.items.count, revision: before.listing.updateID)
+        let record = Recovery(captured: before.captured, coordinator: player.id, originalTransport: before.transport,
+                              order: before.listing.identities, revision: before.listing.updateID,
+                              awaitingAppend: true, receipt: receipt)
+        try TrialFile.write(record, at: file.appendingPathExtension("recovery"), replace: false)
+        fixture.revision += 1
+        do { try await player.restore(file: file); XCTFail("Accepted an external revision") } catch {}
+        XCTAssertTrue(TrialFile.needsRestore(file))
+        fixture.revision = receipt.revision
+        fixture.state = "PLAYING"
+        try await player.restore(file: file)
+        XCTAssertTrue(fixture.mutations.isEmpty)
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testRestoreAfterAnEmptyAppendWasAlreadyReconciledLeavesNewPlaybackAlone() async throws {
+        let fixture = SpeakerFixture()
+        let (player, file) = try await setupTrial(fixture)
+        let before = try TrialFile.load(file)
+        fixture.revision += 1
+        let record = Recovery(captured: before.captured, coordinator: player.id, originalTransport: before.transport,
+                              order: before.listing.identities, revision: fixture.revision, awaitingAppend: false)
+        try TrialFile.write(record, at: file.appendingPathExtension("recovery"), replace: false)
+        fixture.state = "PLAYING"
+        fixture.track = 3
+        fixture.elapsed = "0:01:23"
+        try await player.restore(file: file)
+        XCTAssertTrue(fixture.mutations.isEmpty)
+        XCTAssertEqual(fixture.elapsed, "0:01:23")
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testPartiallyIdentifiedPreviewChecksCountAndKnownTracks() async throws {
+        // The requested reverse order is [3, unknown, 1].
+        let preview = ["3", "", "1"].map {
+            ApplePlaylistTrack(identifiers: $0.isEmpty ? [] : [$0], title: $0, artist: "")
+        }
+        for returned in [["1", "3"], ["4", "2", "3"], ["1", "2", "3"]] {
+            let fixture = SpeakerFixture()
+            fixture.expandedPlaylistTitles = returned
+            let original = fixture.titles
+            let player = try await fixture.connect()
+            let file = directory.appendingPathComponent(UUID().uuidString)
+            try TrialFile.save(try await player.snapshot(fixture.group), at: file)
+            let favorites = try await player.applePlaylistFavorites()
+            let favorite = try XCTUnwrap(favorites.first)
+            if returned == ["1", "2", "3"] {
+                try await player.playFavorite(favorite, order: .reverse, fallbackTracks: preview, file: file)
+                XCTAssertEqual(fixture.titles, original + ["3", "2", "1"])
+                XCTAssertEqual(fixture.state, "PLAYING")
+            } else {
+                do {
+                    try await player.playFavorite(favorite, order: .reverse, fallbackTracks: preview, file: file)
+                    XCTFail("Accepted a playlist that differs from the preview")
+                } catch { XCTAssertTrue(error.localizedDescription.contains("differs")) }
+                XCTAssertEqual(fixture.titles, original)
+                XCTAssertEqual(fixture.state, "STOPPED")
+                XCTAssertFalse(TrialFile.needsRestore(file))
+            }
+        }
+    }
+
+    func testRestoreResumesSeekableAudioAtTheSavedPosition() async throws {
+        let fixture = SpeakerFixture()
+        fixture.source = "https://audio.example/episode.mp3"
+        fixture.state = "PAUSED_PLAYBACK"
+        fixture.elapsed = "0:01:42"
+        let (player, file) = try await setupTrial(fixture)
+        let before = try TrialFile.load(file)
+        XCTAssertEqual(before.sourceCanSeek, true)
+        let favorites = try await player.applePlaylistFavorites()
+        try await player.playFavorite(try XCTUnwrap(favorites.first), reversed: true, file: file)
+        let restarted = try await fixture.connect()
+        try await restarted.restore(file: file)
+        XCTAssertEqual(fixture.source, before.transport.source)
+        XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
+        XCTAssertEqual(fixture.elapsed, "0:01:42")
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testNativeShuffleMatchesPreviewWhenDirectTrackURIsAreUnavailable() async throws {
+        let fixture = SpeakerFixture()
+        let original = fixture.titles
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let preview = ["G", "E", "F"].map { ApplePlaylistTrack(identifiers: [$0], title: $0, artist: "") }
+        try await player.playFavorite(try XCTUnwrap(favorites.first), order: .shuffle, fallbackTracks: preview, file: file)
+        XCTAssertEqual(fixture.titles, original + ["G", "E", "F"])
+    }
+
+    func testLegacySnapshotsCheckSeekSupportOnTheRestoredSource() async throws {
+        for allowsSeek in [true, false] {
+            let fixture = SpeakerFixture()
+            fixture.source = "http://audio.example/stream"
+            fixture.sourceAllowsSeek = allowsSeek
+            fixture.state = "PAUSED_PLAYBACK"
+            let player = try await fixture.connect()
+            let file = directory.appendingPathComponent(UUID().uuidString)
+            var before = try await player.snapshot(fixture.group)
+            before.sourceCanSeek = nil
+            try TrialFile.save(before, at: file)
+            let favorites = try await player.applePlaylistFavorites()
+            try await player.playFavorite(try XCTUnwrap(favorites.first), reversed: false, file: file)
+            fixture.seekUnits = []
+            try await player.restore(file: file)
+            XCTAssertEqual(fixture.seekUnits, allowsSeek ? ["REL_TIME"] : [])
+            XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
+            XCTAssertEqual(fixture.elapsed, allowsSeek ? before.transport.elapsed : "0:00:00")
+        }
+    }
+
     func testLostAppendReceiptDoesNotDeleteUnownedTracks() async throws {
         let fixture = SpeakerFixture()
         let (player, file) = try await setupTrial(fixture)

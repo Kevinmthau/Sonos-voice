@@ -40,7 +40,7 @@ final class VoiceCommandCoordinator {
             if intent.scope == .allRooms {
                 return try await performSpotifyPlaybackEverywhere(query: query, room: resolvedRoom)
             }
-            return try await performSpotifyPlayback(query: query, room: resolvedRoom, scope: .singleRoom, rooms: rooms)
+            return try await performSpotifyPlayback(query: query, room: resolvedRoom, rooms: rooms)
         }
 
         switch intent.action {
@@ -98,25 +98,19 @@ final class VoiceCommandCoordinator {
 
     private func performSpotifyPlayback(
         query: String,
-        room: SonosRoom?,
-        scope: IntentScope,
+        room: SonosRoom,
         rooms: [SonosRoom]
     ) async throws -> SonosCommandResult {
         let result = try await musicPlaybackService.play(query: query, in: room)
         return SonosCommandResult(
             message: result.message,
-            updatedRooms: annotatedRooms(
-                rooms,
-                result: result,
-                targetRoom: room,
-                scope: scope
-            )
+            updatedRooms: annotatedRooms(rooms, result: result, playingIDs: [room.id])
         )
     }
 
     private func performSpotifyPlaybackEverywhere(
         query: String,
-        room: SonosRoom?
+        room: SonosRoom
     ) async throws -> SonosCommandResult {
         let preparedPlayback = try await musicPlaybackService.preparePlayback(query: query, room: room)
         let groupedResult = try await sonosController.groupEverywhere(from: room)
@@ -131,14 +125,16 @@ final class VoiceCommandCoordinator {
             )
         }
 
+        let rooms = groupedResult.updatedRooms
+        let target = rooms.first { $0.id == room.id || (room.playerID != nil && $0.playerID == room.playerID) }
+        let playingIDs = rooms.filter { member in
+            guard let target else { return false }
+            return member.id == target.id || (target.groupID != nil && member.groupID == target.groupID &&
+                member.householdID == target.householdID)
+        }.map(\.id)
         return SonosCommandResult(
             message: "Grouped all rooms. \(playbackResult.message)",
-            updatedRooms: annotatedRooms(
-                groupedResult.updatedRooms,
-                result: playbackResult,
-                targetRoom: nil,
-                scope: .allRooms
-            )
+            updatedRooms: annotatedRooms(rooms, result: playbackResult, playingIDs: Set(playingIDs))
         )
     }
 
@@ -156,16 +152,12 @@ final class VoiceCommandCoordinator {
     private func annotatedRooms(
         _ sourceRooms: [SonosRoom],
         result: MusicPlaybackResult,
-        targetRoom: SonosRoom?,
-        scope: IntentScope
+        playingIDs: Set<String>
     ) -> [SonosRoom] {
         let content = "\(result.trackTitle) - \(result.artistName)"
 
         return sourceRooms.map { room in
-            let shouldAnnotate = scope == .allRooms || room.id == targetRoom?.id
-            guard shouldAnnotate else {
-                return room
-            }
+            guard playingIDs.contains(room.id) else { return room }
 
             var updated = room
             updated.isPlaying = true

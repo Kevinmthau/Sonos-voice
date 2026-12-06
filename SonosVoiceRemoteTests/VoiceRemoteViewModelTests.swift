@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import SonosVoiceRemote
 
@@ -116,6 +117,64 @@ final class VoiceRemoteViewModelTests: XCTestCase {
         await stopTask.value
         XCTAssertFalse(viewModel.isTranscribing)
         XCTAssertEqual(speechRecognizer.startCount, 1)
+    }
+
+    func testCancelDuringPermissionNeverStartsTheMicrophone() async {
+        let speech = TestSpeechRecognizer(permissionState: .unknown)
+        var answer: CheckedContinuation<SpeechPermissionState, Never>?
+        let requested = expectation(description: "Permission requested")
+        speech.permissionRequest = {
+            await withCheckedContinuation {
+                answer = $0
+                requested.fulfill()
+            }
+        }
+        let model = makeViewModel(speechRecognizer: speech)
+        let start = Task { await model.toggleRecording() }
+        await fulfillment(of: [requested], timeout: 2)
+        await model.toggleRecording()
+        model.cancelRecording()
+        answer?.resume(returning: .granted)
+        await start.value
+        XCTAssertEqual(speech.startCount, 0)
+        XCTAssertFalse(model.isRecording)
+    }
+
+    func testPermissionPromptResumesCaptureOnlyWhenActive() async {
+        let speech = TestSpeechRecognizer(permissionState: .unknown)
+        let model = makeViewModel(speechRecognizer: speech)
+        speech.permissionRequest = {
+            model.scenePhaseChanged(.inactive)
+            return .granted
+        }
+        await model.toggleRecording()
+        XCTAssertEqual(speech.startCount, 0)
+        model.scenePhaseChanged(.active)
+        XCTAssertTrue(model.isRecording)
+        model.scenePhaseChanged(.background)
+        XCTAssertFalse(model.isRecording)
+        XCTAssertEqual(speech.cancelCount, 1)
+        XCTAssertEqual(speech.stopCount, 0)
+        model.scenePhaseChanged(.active)
+        XCTAssertEqual(speech.startCount, 1)
+    }
+
+    func testCancelPendingUploadDiscardsTranscriptAndCommand() async {
+        let speech = TestSpeechRecognizer(stopResult: "pause", usesDeferredTranscription: true, stopDelay: .seconds(2))
+        let controller = TestSonosController()
+        let model = makeViewModel(speechRecognizer: speech, sonosController: controller)
+        await model.loadIfNeeded()
+        await model.toggleRecording()
+        let uploading = expectation(description: "Transcription started")
+        speech.onStop = { uploading.fulfill() }
+        let stop = Task { await model.toggleRecording() }
+        await fulfillment(of: [uploading], timeout: 2)
+        model.cancelRecording()
+        await stop.value
+        let counts = await controller.commandCounts()
+        XCTAssertEqual(counts.pause, 0)
+        XCTAssertFalse(model.isTranscribing)
+        XCTAssertTrue(model.transcript.isEmpty)
     }
 
     func testMicrophoneToggleRemainsEnabledToStopActiveRecordingWhileExecuting() async {
@@ -363,8 +422,10 @@ final class VoiceRemoteViewModelTests: XCTestCase {
     }
 
     func testSpotifyPlaybackEverywhereStartsPreparedPlaybackAfterGrouping() async {
+        let cabin = SonosRoom(name: "Cabin", groupID: "cabin-group", householdID: "cabin", currentContent: "Local radio")
         let musicPlaybackService = TestMusicPlaybackService()
         let sonosController = TestSonosController(
+            seedRooms: [SonosRoom(name: "Kitchen"), SonosRoom(name: "Bedroom"), cabin],
             playEverywhereError: SonosControllerError.transportFailure("The grouped queue had nothing to resume.")
         )
         let viewModel = makeViewModel(
@@ -388,8 +449,9 @@ final class VoiceRemoteViewModelTests: XCTestCase {
 
         let sonosRooms = await sonosController.currentRooms()
         XCTAssertEqual(sonosRooms.first(where: \.isCoordinator)?.name, "Kitchen")
-        XCTAssertTrue(sonosRooms.allSatisfy { $0.groupName == "Everywhere" })
-        XCTAssertTrue(viewModel.rooms.allSatisfy { $0.currentContent == "So What - Miles Davis" })
+        XCTAssertTrue(sonosRooms.filter { $0.id != cabin.id }.allSatisfy { $0.groupName == "Everywhere" })
+        XCTAssertTrue(viewModel.rooms.filter { $0.id != cabin.id }.allSatisfy { $0.currentContent == "So What - Miles Davis" })
+        XCTAssertEqual(viewModel.rooms.first { $0.id == cabin.id }, cabin)
         XCTAssertTrue(viewModel.statusText.contains("Grouped all rooms. Playing So What"))
     }
 
@@ -401,12 +463,12 @@ final class VoiceRemoteViewModelTests: XCTestCase {
     }
 
     private func makeViewModel(
-        speechRecognizer: any SpeechRecognizing = TestSpeechRecognizer(),
+        speechRecognizer: (any SpeechRecognizing)? = nil,
         sonosController: any SonosControlling = TestSonosController(),
         musicPlaybackService: (any MusicPlaybackServicing)? = nil
     ) -> VoiceRemoteViewModel {
         VoiceRemoteViewModel(
-            speechRecognizer: speechRecognizer,
+            speechRecognizer: speechRecognizer ?? TestSpeechRecognizer(),
             sonosController: sonosController,
             musicPlaybackService: musicPlaybackService ?? TestMusicPlaybackService(),
             intentParser: IntentParser()
@@ -418,6 +480,10 @@ private final class TestSpeechRecognizer: SpeechRecognizing {
     let sourceDescription: String
     let usesDeferredTranscription: Bool
     private(set) var startCount = 0
+    private(set) var stopCount = 0
+    private(set) var cancelCount = 0
+    var permissionRequest: (() async -> SpeechPermissionState)?
+    var onStop: (() -> Void)?
     private let permissionState: SpeechPermissionState
     private let stopResult: String?
     private let stopError: Error?
@@ -444,17 +510,20 @@ private final class TestSpeechRecognizer: SpeechRecognizing {
     }
 
     func requestPermissions() async -> SpeechPermissionState {
-        permissionState
+        if let permissionRequest { return await permissionRequest() }
+        return permissionState
     }
 
     func startTranscribing(
         onUpdate: @escaping @Sendable (String) -> Void,
         onError: @escaping @Sendable (String) -> Void
-    ) async throws {
+    ) throws {
         startCount += 1
     }
 
     func stopTranscribing() async throws -> String? {
+        stopCount += 1
+        onStop?()
         if let stopError {
             throw stopError
         }
@@ -466,11 +535,12 @@ private final class TestSpeechRecognizer: SpeechRecognizing {
         return stopResult
     }
 
-    func cancelTranscribing() { }
+    func cancelTranscribing() { cancelCount += 1 }
 }
 
 @MainActor
 private final class TestMusicPlaybackService: MusicPlaybackServicing {
+    var beforePlayback: (() async -> Void)?
     private(set) var preparedQueries: [String] = []
     private(set) var preparedRoomNames: [String] = []
     private(set) var startedDeviceIDs: [String] = []
@@ -546,6 +616,7 @@ private final class TestMusicPlaybackService: MusicPlaybackServicing {
     }
 
     func startPlayback(_ preparedPlayback: PreparedMusicPlayback) async throws -> MusicPlaybackResult {
+        await beforePlayback?()
         startPlaybackCallCount += 1
 
         if let startPlaybackError {
@@ -618,6 +689,10 @@ private actor TestSonosController: SonosControlling {
 
     func currentRooms() -> [SonosRoom] {
         rooms
+    }
+
+    func replaceDiscoveredRooms(_ updated: [SonosRoom]) {
+        rooms = updated
     }
 
     func connectionState() async -> SonosConnectionState {
@@ -776,14 +851,13 @@ private actor TestSonosController: SonosControlling {
         groupEverywhereCallCount += 1
         try await Task.sleep(for: .milliseconds(90))
 
-        let currentRooms = rooms
-        groups = [SonosGroup(id: "everywhere", name: "Everywhere", roomNames: currentRooms.map(\.name))]
-
-        rooms = currentRooms.map { room in
-            var updated = room
-            updated.groupName = "Everywhere"
-            updated.isCoordinator = room.name == currentRooms.first?.name
-            return updated
+        let members = rooms.filter { $0.householdID == room?.householdID }
+        groups = [SonosGroup(id: "everywhere", name: "Everywhere", roomNames: members.map(\.name))]
+        rooms = rooms.map { member in
+            guard member.householdID == room?.householdID else { return member }
+            return SonosRoom(id: member.id, name: member.name, playerID: member.playerID, groupID: "everywhere",
+                             householdID: member.householdID, volume: member.volume, isCoordinator: member.id == members.first?.id,
+                             groupName: "Everywhere", isPlaying: member.isPlaying, currentContent: member.currentContent)
         }
 
         return SonosCommandResult(message: "Test Sonos grouped all rooms.", updatedRooms: rooms)
@@ -925,5 +999,105 @@ extension VoiceRoutingRegressionTests {
         } catch SonosControllerError.unavailableLocalRoom { }
         let counts = await cloud.commandCounts()
         XCTAssertEqual(counts.pause, 0)
+    }
+}
+
+extension VoiceRoutingRegressionTests {
+    func testSpotifyCompletionKeepsNewlyDiscoveredRooms() async {
+        let office = SonosRoom(name: "Office")
+        let replacement = SonosRoom(name: "Bedroom")
+        let cloud = TestSonosController(seedRooms: [office])
+        let music = TestMusicPlaybackService()
+        let playbackStarted = expectation(description: "Playback started")
+        var finish: CheckedContinuation<Void, Never>?
+        music.beforePlayback = {
+            await withCheckedContinuation {
+                finish = $0
+                playbackStarted.fulfill()
+            }
+        }
+        let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: cloud,
+                                         musicPlaybackService: music, intentParser: IntentParser())
+        await model.refreshRooms()
+        let command = Task { await model.processTranscript("play jazz on Spotify") }
+        await fulfillment(of: [playbackStarted], timeout: 2)
+        await cloud.replaceDiscoveredRooms([replacement])
+        await model.refreshRooms()
+        XCTAssertEqual(model.rooms.map(\.id), [replacement.id])
+        finish?.resume()
+        await command.value
+        XCTAssertEqual(model.rooms.map(\.id), [replacement.id])
+        XCTAssertTrue(model.statusText.contains("Playing So What"))
+    }
+
+    func testCloudFallbackRetainsLocalPlayerOrRequiresASelection() async throws {
+        for matchingPlayer in [true, false] {
+            let bedroom = SpeakerFixture(playerID: "RINCON_BEDROOM", name: "Bedroom")
+            let office = SpeakerFixture(playerID: "RINCON_OFFICE", name: "Office")
+            _ = FixtureHousehold([[bedroom], [office]])
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let history = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+            defer {
+                defaults.removePersistentDomain(forName: suite)
+                try? FileManager.default.removeItem(at: history)
+            }
+            defaults.set(office.host, forKey: "localSonos.seed")
+            let local = LocalSystem(defaults: defaults, session: office.session(), backupDirectory: history)
+            let cloudRooms = [
+                SonosRoom(id: "cloud-bedroom", name: "Bedroom", playerID: bedroom.playerID, householdID: "cloud", isPlaying: true),
+                SonosRoom(id: "cloud-office", name: "Office", playerID: matchingPlayer ? office.playerID : "other-player",
+                          householdID: "cloud", isPlaying: true)
+            ]
+            let cloud = TestSonosController(seedRooms: cloudRooms)
+            let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(),
+                                             sonosController: LocalFirstSonosController(local: local, cloud: cloud),
+                                             musicPlaybackService: TestMusicPlaybackService(), intentParser: IntentParser(), local: local)
+            await local.discover()
+            await model.refreshRooms()
+            model.updateSelectedRoom(id: office.playerID)
+            XCTAssertEqual(model.selectedRoom?.id, office.playerID)
+
+            local.seed = "unreachable speaker"
+            await local.discover(force: true)
+            XCTAssertFalse(local.online)
+            await model.refreshRooms()
+            await model.refreshRooms()
+            XCTAssertEqual(model.selectedRoom?.id, matchingPlayer ? "cloud-office" : nil)
+            await model.processTranscript("pause")
+            let rooms = await cloud.currentRooms()
+            XCTAssertEqual(rooms.first { $0.id == "cloud-bedroom" }?.isPlaying, true)
+            XCTAssertEqual(rooms.first { $0.id == "cloud-office" }?.isPlaying, !matchingPlayer)
+            // This explicit choice must also survive in the opposite direction.
+            let cloudChoice = matchingPlayer ? "cloud-bedroom" : "cloud-office"
+            model.updateSelectedRoom(id: cloudChoice)
+            await model.refreshRooms()
+            XCTAssertEqual(model.selectedRoom?.id, cloudChoice)
+            local.seed = office.host
+            await local.discover(force: true)
+            await model.refreshRooms()
+            await model.refreshRooms()
+            if matchingPlayer {
+                XCTAssertEqual(local.selectedMemberID, bedroom.playerID)
+                XCTAssertEqual(model.selectedRoom?.id, bedroom.playerID)
+            } else {
+                XCTAssertNil(model.selectedRoom)
+                await model.processTranscript("reverse queue")
+                XCTAssertNil(local.confirmation)
+                local.selectRoom(office.playerID)
+                XCTAssertEqual(model.selectedRoom?.id, office.playerID)
+            }
+
+            // A later explicit choice in Rooms wins, even when it reselects a highlighted room.
+            local.seed = "unreachable speaker"
+            await local.discover(force: true)
+            await model.refreshRooms()
+            model.updateSelectedRoom(id: "cloud-bedroom")
+            local.selectRoom(office.playerID)
+            local.seed = office.host
+            await local.discover(force: true)
+            await model.refreshRooms()
+            XCTAssertEqual(model.selectedRoom?.id, office.playerID)
+        }
     }
 }

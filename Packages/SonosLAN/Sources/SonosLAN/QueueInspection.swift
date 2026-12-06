@@ -63,6 +63,17 @@ public struct TransportState: Codable, Sendable {
     public let elapsed: String
     public let playMode: String
 
+    var hasTimedSource: Bool {
+        let liveInputs = ["x-sonosapi-radio:", "x-sonos-htastream:", "x-rincon-stream:", "x-sonosapi-stream:"]
+        guard !source.isEmpty, !liveInputs.contains(where: source.hasPrefix),
+              (Self.seconds(duration) ?? 0) > 0, Self.seconds(elapsed) != nil else { return false }
+        return ![sourceMetadata, trackMetadata].contains { metadata in
+            (try? Element.parse(metadata).descendants("class").contains {
+                $0.text.hasPrefix("object.item.audioItem.audioBroadcast")
+            }) == true
+        }
+    }
+
     public static func seconds(_ clock: String) -> Int? {
         let parts = clock.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count == 3, let h = Int(parts[0]), (0...99999).contains(h),
@@ -74,9 +85,11 @@ public struct TransportState: Codable, Sendable {
 public struct QueueSnapshot: Codable, Sendable {
     public let captured: Date
     public let group: RoomGroup
-    public let transport: TransportState
+    public private(set) var transport: TransportState
     public let listing: DirectoryListing
     public let appleIDs: Set<String>
+    // Older snapshots predate the per-source transport capability check.
+    public internal(set) var sourceCanSeek: Bool?
 
     public var appleTracks: Int {
         listing.items.filter { item in
@@ -86,6 +99,14 @@ public struct QueueSnapshot: Codable, Sendable {
     }
 
     public var hasSelectedQueue: Bool { transport.source == "x-rincon-queue:\(group.coordinator.id)#0" }
+
+    /// Refresh the playhead without browsing the queue again when its source and revision still match.
+    public func updatingTransport(_ live: TransportState, queueRevision: Int) -> Self? {
+        guard transport.source == live.source, listing.updateID == queueRevision else { return nil }
+        var updated = self
+        updated.transport = live
+        return updated
+    }
 
     public var reverseUnavailable: String? {
         if let reason = queueEditUnavailable { return reason }
@@ -179,12 +200,22 @@ extension Speaker {
         return found
     }
 
+    func currentSourceCanSeek() async throws -> Bool {
+        let actions = try await av("GetCurrentTransportActions").value("Actions")
+        let tokens = actions.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        return tokens.contains("x_dlna_seektime") || tokens.contains("seektime") || tokens.contains("seek")
+    }
+
     public func snapshot(_ group: RoomGroup, pageSize: Int = 100) async throws -> QueueSnapshot {
         let validGroup = try await currentGroup(group)
         async let serviceIDs = appleServiceIDs()
         let listing = try await directory("Q:0", pageSize: pageSize)
-        return try await QueueSnapshot(captured: Date(), group: validGroup, transport: transport(),
-                                       listing: listing, appleIDs: serviceIDs)
+        var saved = try await QueueSnapshot(captured: Date(), group: validGroup, transport: transport(),
+                                            listing: listing, appleIDs: serviceIDs)
+        if !saved.hasSelectedQueue, saved.transport.hasTimedSource {
+            saved.sourceCanSeek = try? await currentSourceCanSeek()
+        }
+        return saved
     }
 
     public func applePlaylistFavorites() async throws -> [DirectoryItem] {

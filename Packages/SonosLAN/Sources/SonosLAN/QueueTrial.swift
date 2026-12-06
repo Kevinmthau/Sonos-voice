@@ -52,9 +52,8 @@ extension Speaker {
             guard !methods.isEmpty, avActions.contains("RemoveTrackRangeFromQueue") else {
                 throw ProbeError("This speaker cannot append and restore a playlist queue.")
             }
-            let tracks = reference.tracks(fallbackTracks)
             let trial = try await QueueTrial.start(player: self, snapshot: snapshot, file: file)
-            try await trial.appendAndPlay(reference, order: order, methods: methods, tracks: tracks, progress: progress)
+            try await trial.appendAndPlay(reference, order: order, methods: methods, preview: fallbackTracks, progress: progress)
         }
     }
 
@@ -154,7 +153,10 @@ private final class QueueTrial {
         guard fresh.listing.updateID == snapshot.listing.updateID, fresh.listing.identities == snapshot.listing.identities,
               fresh.transport.source == snapshot.transport.source, fresh.transport.state == snapshot.transport.state,
               fresh.transport.playMode == snapshot.transport.playMode, fresh.transport.track == snapshot.transport.track,
-              !snapshot.hasSelectedQueue || fresh.transport.state == "PLAYING" || fresh.transport.elapsed == snapshot.transport.elapsed else {
+              snapshot.sourceCanSeek == nil || fresh.sourceCanSeek == snapshot.sourceCanSeek,
+              fresh.sourceCanSeek != true || fresh.transport.trackURI == snapshot.transport.trackURI,
+              (!snapshot.hasSelectedQueue && fresh.sourceCanSeek != true) || fresh.transport.state == "PLAYING" ||
+                fresh.transport.elapsed == snapshot.transport.elapsed else {
             throw ProbeError("The queue or playback state changed since inspection. Save a fresh inspection.")
         }
         let record = Recovery(captured: snapshot.captured, coordinator: player.id, originalTransport: fresh.transport,
@@ -197,20 +199,19 @@ private final class QueueTrial {
             let batch = recovery.batchInFlight == true
             if let receipt = batch ? recovery.batchReceipt : recovery.receipt {
                 let base = recovery.order.count
-                guard receipt.count > 0, receipt.first == base + 1, receipt.total == base + receipt.count,
-                      live.updateID == receipt.revision, live.updateID != recovery.revision, live.updateID != 0,
+                // An empty expansion has no first slot and may leave the revision unchanged.
+                let validRange = receipt.count == 0 || (receipt.first == base + 1 && receipt.revision != recovery.revision)
+                guard validRange, receipt.total == base + receipt.count,
+                      live.updateID == receipt.revision, receipt.revision != 0 || receipt.revision == recovery.revision,
                       live.items.count == receipt.total, live.identities.starts(with: recovery.order) else {
                     throw ProbeError("The appended range could not be verified. Inspect the queue before editing it.")
                 }
                 recovery.order = live.identities
                 recovery.revision = live.updateID
-                if batch { recordAcceptedBatches(total: receipt.total) }
+                if batch, receipt.count > 0 { recordAcceptedBatches(total: receipt.total) }
+                if !batch, receipt.count == 0 { recovery.receipt = nil }
             } else if live.identities != recovery.order || live.updateID != recovery.revision {
                 throw ProbeError("The append response was lost. Its ownership is uncertain. Inspect the original snapshot and current queue.")
-            } else if forRestore, recovery.temporarySourceIntent != true, recovery.playbackIntent != true, recovery.receipt == nil {
-                // Older versions left an in-flight journal after a rejected AddURI.
-                // The queue is identical and the trial never issued a transport command.
-                recovery.restored = true
             }
             recovery.awaitingAppend = false
             recovery.batchInFlight = nil
@@ -313,7 +314,8 @@ private final class QueueTrial {
     }
 
     func appendAndPlay(_ resource: PlaylistResource, order: NativePlaylistOrder, methods: [PlaylistAppendMethod],
-                       tracks: [AppleTrackResource]?, progress: PlaylistProgressHandler?) async throws {
+                       preview: [ApplePlaylistTrack], progress: PlaylistProgressHandler?) async throws {
+        let tracks = resource.tracks(preview)
         try await reconcile()
         if methods.contains(.queue) {
             // Confirm the two services agree about the target before switching inputs.
@@ -350,19 +352,22 @@ private final class QueueTrial {
         let suffix = current.items.dropFirst(snapshot.listing.items.count)
         let ordered: [DirectoryItem]
         do {
-            guard !suffix.isEmpty, suffix.allSatisfy({ $0.kind.hasPrefix("object.item.audioItem.musicTrack") && $0.serviceID == resource.serviceID }) else {
+            guard !suffix.isEmpty else { throw ProbeError("Sonos returned an empty Apple Music playlist.") }
+            guard suffix.allSatisfy({ $0.kind.hasPrefix("object.item.audioItem.musicTrack") && $0.serviceID == resource.serviceID }) else {
                 throw ProbeError("Sonos did not return the expected Apple Music tracks.")
             }
-            if case .shuffle = order, let tracks {
+            if case .shuffle = order, !preview.isEmpty {
                 // A loaded preview already chose the shuffle. Match its actual occurrences
                 // rather than generating another permutation when the speaker expands it.
-                ordered = try NativePlaylistOrder.matchedEntries(identifiers: tracks.map(\.identifiers),
-                                                                  positions: Array(tracks.indices)).apply(to: Array(suffix))
+                ordered = try NativePlaylistOrder.matchedEntries(identifiers: preview.map(\.identifiers),
+                                                                  positions: Array(preview.indices)).apply(to: Array(suffix))
             } else {
                 ordered = try order.apply(to: Array(suffix))
             }
-            if let tracks {
-                guard ordered.count == tracks.count, zip(ordered, tracks).allSatisfy({ $1.matches($0, serviceID: resource.serviceID) }) else {
+            if !preview.isEmpty {
+                guard ordered.count == preview.count, zip(ordered, preview).allSatisfy({ item, entry in
+                    entry.identifiers.isEmpty || item.appleSongID.map(entry.identifiers.contains) == true
+                }) else {
                     throw ProbeError("The playlist expanded by Sonos differs from the Apple Music track list.")
                 }
             }
@@ -378,7 +383,7 @@ private final class QueueTrial {
                 return
             }
             try await finishRejectedAppend()
-            throw ProbeError("\(reason) The appended tracks were removed.")
+            throw ProbeError("\(reason) Your previous queue was restored.")
         }
         try await reorder(to: snapshot.listing.identities + ordered.map(\.identity))
         try await playFrom(track: snapshot.listing.items.count + 1, uri: ordered[0].uri)
@@ -450,7 +455,12 @@ private final class QueueTrial {
                                             total: response.number("NewQueueLength"), revision: response.number("NewUpdateID"))
             recovery.batchReceipt = receipt
             try save()
-            guard receipt.count > 0, receipt.first == base + 1, receipt.total == base + receipt.count,
+            if receipt.count == 0 {
+                try await reconcile()
+                try await finishRejectedAppend()
+                throw ProbeError("Sonos added no tracks from this batch. Your previous queue was restored.")
+            }
+            guard receipt.first == base + 1, receipt.total == base + receipt.count,
                   receipt.revision != 0, receipt.revision != recovery.revision else {
                 throw ProbeError("Sonos returned an unverified playlist range. Inspect the room before continuing.")
             }
@@ -574,7 +584,14 @@ private final class QueueTrial {
     func restore() async throws {
         isRestoring = true
         try await reconcile(forRestore: true)
-        if recovery.restored { return }
+        // The append can already have been reconciled before a restart. Leave subsequent
+        // playback alone when the journal proves we never switched inputs or started playback.
+        if recovery.awaitingAppend == false, recovery.receipt == nil, recovery.order == snapshot.listing.identities,
+           recovery.temporarySourceIntent != true, recovery.playbackIntent != true {
+            recovery.restored = true
+            try save()
+            return
+        }
         let original = recovery.originalTransport
         let current = try await player.transport()
         // Stop/pause before seeking if the original room was quiet.
@@ -612,8 +629,25 @@ private final class QueueTrial {
             } else if quiet.contains(original.state) && !quiet.contains(state) {
                 _ = try await player.av("Stop")
             }
+            // Legacy snapshots have no capability field. A live source can advertise an
+            // elapsed time for the current song even though its stream cannot seek.
+            var seekPosition = snapshot.sourceCanSeek == true
+            if snapshot.sourceCanSeek == nil, !snapshot.hasSelectedQueue, original.hasTimedSource {
+                seekPosition = try await player.currentSourceCanSeek()
+            }
+            if seekPosition {
+                let selected = try await player.transport()
+                if selected.trackURI != original.trackURI, original.track > 0 {
+                    _ = try await player.av("Seek", [("Unit", "TRACK_NR"), ("Target", String(original.track))])
+                }
+                _ = try await player.av("Seek", [("Unit", "REL_TIME"), ("Target", original.elapsed)])
+            }
             try await verify { state in
-                state.source == original.source && (original.source.isEmpty || state.playMode == original.playMode)
+                if seekPosition {
+                    guard state.trackURI == original.trackURI, let elapsed = TransportState.seconds(state.elapsed),
+                          let saved = TransportState.seconds(original.elapsed), abs(elapsed - saved) <= 2 else { return false }
+                }
+                return state.source == original.source && (original.source.isEmpty || state.playMode == original.playMode)
                     && (state.state == original.state || (quiet.contains(original.state) && quiet.contains(state.state)))
             }
             try await reconcile()

@@ -4,11 +4,25 @@ import Observation
 import SonosLAN
 import UIKit
 
-struct SavedTrial: Identifiable {
+struct SavedTrial: Identifiable, Sendable {
     let file: URL
     let group: RoomGroup
     let date: Date
     var id: URL { file }
+
+    static func pending(in directory: URL) -> [Self] {
+        struct Header: Decodable {
+            let group: RoomGroup
+            let captured: Date
+        }
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        return files.compactMap { file in
+            guard file.pathExtension == "json", TrialFile.needsRestore(file),
+                  let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+                  let header = try? JSONDecoder().decode(Header.self, from: data) else { return nil }
+            return Self(file: file, group: header.group, date: header.captured)
+        }.sorted { $0.date > $1.date }
+    }
 }
 
 struct RoomPreset: Codable, Identifiable {
@@ -59,7 +73,7 @@ struct PlaylistPlayback {
         switch source {
         case .favorite(let item):
             try await player.playFavorite(item, order: nativeOrder, fallbackTracks: fallbackTracks, file: file, progress: progress)
-        case .library(let id, let title, _):
+        case .library(let id, let title, _, _):
             try await player.playApplePlaylist(id, title: title, order: nativeOrder, fallbackTracks: fallbackTracks, file: file, progress: progress)
         }
     }
@@ -134,6 +148,7 @@ final class LocalSystem {
     private(set) var groups: [RoomGroup]
     private(set) var selectedID: String
     private(set) var selectedMemberID: String
+    private(set) var roomChoiceRevision = UUID()
     var voiceEnabled = true
     var canControlVoiceLocally: Bool { voiceEnabled && online && defaults.string(forKey: "voice.speakerConnection") != "cloud" }
     private(set) var snapshot: QueueSnapshot?
@@ -159,6 +174,7 @@ final class LocalSystem {
     private var changeVersion = 0
     @ObservationIgnored private var selectionTask: Task<Void, Never>?
     @ObservationIgnored private var discoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var historyTask: Task<Void, Never>?
 
     init(defaults: UserDefaults = .standard, session: URLSession = LocalHTTP.session,
          backupDirectory: URL = URL.applicationSupportDirectory.appending(path: "Sonos Queue Trials", directoryHint: .isDirectory)) {
@@ -302,6 +318,7 @@ final class LocalSystem {
 
     func selectRoom(_ id: String) {
         guard !busy, let group = groups.first(where: { $0.members.contains { $0.id == id && !$0.invisible } }) else { return }
+        roomChoiceRevision = UUID()
         selectedMemberID = id
         defaults.set(id, forKey: "localSonos.lastMember")
         if selectedID != group.coordinator.id || snapshot == nil { _ = startSelection(group) }
@@ -427,7 +444,9 @@ final class LocalSystem {
             states[selectedID] = live
             rememberMusic(live, room: selectedID)
             observed = Date()
-            if snapshot?.listing.updateID != revision || snapshot?.transport.source != live.source {
+            if let updated = snapshot?.updatingTransport(live, queueRevision: revision) {
+                snapshot = updated
+            } else {
                 let fresh = try await player.snapshot(group)
                 if !Task.isCancelled, selectionVersion == version, sequence == reads, !busy { snapshot = fresh }
             }
@@ -518,6 +537,9 @@ final class LocalSystem {
 
     func execute(_ request: TrialRequest) async {
         await run {
+            // Pruning holds the history directory lock. Serialize it with new queue transactions.
+            await historyTask?.value
+            defer { reloadRecoveries() }
             // Large playlists can take longer to enqueue than the phone's auto-lock interval.
             let previousIdleTimer = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = true
@@ -541,7 +563,7 @@ final class LocalSystem {
                 try await play(playback, on: player, from: fresh)
             }
         }
-        reloadRecoveries()
+        await historyTask?.value
         if case .groupedPlaylist = request { await discover(force: true); return }
         if let selected { await select(selected) }
         await refreshRooms()
@@ -677,13 +699,15 @@ final class LocalSystem {
     }
 
     private func reloadRecoveries() {
-        // Keep a week of recent history. Older pending restores keep the revision links they depend on.
-        try? TrialFile.pruneCompleted(in: backupDirectory, before: Date().addingTimeInterval(-7 * 24 * 3600))
-        let files = (try? FileManager.default.contentsOfDirectory(at: backupDirectory, includingPropertiesForKeys: nil)) ?? []
-        recoveries = files.compactMap { url in
-            guard url.pathExtension == "json", TrialFile.needsRestore(url), let s = try? TrialFile.load(url) else { return nil }
-            return SavedTrial(file: url, group: s.group, date: s.captured)
-        }.sorted { $0.date > $1.date }
+        let directory = backupDirectory
+        let scan = Task.detached(priority: .utility) {
+            try? TrialFile.pruneCompleted(in: directory, before: Date().addingTimeInterval(-7 * 24 * 3600))
+            return SavedTrial.pending(in: directory)
+        }
+        historyTask = Task { [weak self] in
+            let pending = await scan.value
+            self?.recoveries = pending
+        }
     }
 }
 
@@ -736,9 +760,17 @@ extension LocalSystem {
                 }
                 for name in names {
                     guard !name.isEmpty else { continue }
-                    let hits = options.filter {
+                    let matches = options.filter {
                         let title = normalized($0.title)
                         return wholeWords ? (" " + title + " ").contains(" " + name + " ") : title == name
+                    }
+                    // Preserve separate Sonos accounts, but count a favorite and its verified library counterpart once.
+                    let favoriteIDs = matches.reduce(into: Set<String>()) { ids, item in
+                        if case .favorite = item { ids.formUnion(item.providerIDs) }
+                    }
+                    let hits = matches.filter { item in
+                        if case .library = item { return item.providerIDs.isDisjoint(with: favoriteIDs) }
+                        return true
                     }
                     if hits.count > 1 { throw ProbeError("Several playlists have that name. Choose one in Music.") }
                     if let item = hits.first { return (item, mode) }
@@ -746,12 +778,17 @@ extension LocalSystem {
             }
             return nil
         }
-        func matchPlaylist(in options: [LocalPlaylist]) throws -> (LocalPlaylist, PlaylistOrder?)? {
-            try resolve(options, wholeWords: false) ?? resolve(options, wholeWords: true)
+        var options = favorites
+        var libraryError: Error?
+        do {
+            options += try await libraryPlaylists()
+        } catch {
+            try Task.checkCancellation()
+            libraryError = error
         }
-        var match = try matchPlaylist(in: favorites)
-        if match == nil { match = try await matchPlaylist(in: libraryPlaylists()) }
+        let match = try resolve(options, wholeWords: false) ?? resolve(options, wholeWords: true)
         guard let (item, requestedOrder) = match else {
+            if let libraryError { throw libraryError }
             throw ProbeError("Choose a playlist in Music. Connect Apple Music there to include personal playlists, or save one to Sonos Favorites.")
         }
         let stored = defaults.string(forKey: "localSonos.playlist.sort.\(item.sortKey)")
@@ -779,7 +816,7 @@ extension LocalSystem {
         return SonosCommandResult(message: "Confirm \(item.title) in \(group.name).", updatedRooms: [])
     }
 
-    func specificVoiceCommand(_ text: String) async throws -> String? {
+    func specificVoiceCommand(_ text: String, selectedPlayerID: String?) async throws -> String? {
         guard canControlVoiceLocally else { return nil }
         let words = normalized(text)
         func room(_ name: String) -> (RoomGroup, RoomMember)? {
@@ -818,7 +855,8 @@ extension LocalSystem {
         }
         if words.hasPrefix("reverse the queue") || words.hasPrefix("reverse queue") {
             let needle = words.components(separatedBy: " in ").dropFirst().joined(separator: " in ")
-            guard let group = needle.isEmpty ? selected : room(needle)?.0 else { throw ProbeError("Name an available room.") }
+            let voiceGroup = groups.first { $0.members.contains { !$0.invisible && $0.id == selectedPlayerID } }
+            guard let group = needle.isEmpty ? voiceGroup : room(needle)?.0 else { throw ProbeError("Name an available room.") }
             let fresh = try await coordinator(for: group).snapshot(group)
             if let reason = fresh.reverseUnavailable { throw ProbeError(reason) }
             guard canControlVoiceLocally else { throw CancellationError() }

@@ -16,6 +16,8 @@ final class SpeakerFixture {
     var state = "STOPPED"
     var roomVolume = 21
     var groupVolume = 32
+    var sourceAllowsSeek = true
+    var seekUnits: [String] = []
     var track = 2
     var elapsed = "0:00:07"
     var source: String
@@ -48,7 +50,8 @@ final class SpeakerFixture {
     var stopWhenRemovingCurrentTrack = false
     var loseTrackBatchReply: Int?
     var substituteTrackInBatch: Int?
-    let favoriteURI = "x-rincon-cpcontainer:saved%3aplaylist?sid=412&flags=7&sn=household"
+    var emptyTrackBatch: Int?
+    var favoriteURI = "x-rincon-cpcontainer:saved%3aplaylist?sid=412&flags=7&sn=household"
     var favoriteClass = "object.container.playlistContainer"
     var favoriteMetadata: String {
         "<DIDL-Lite xmlns:upnp=\"urn:upnp\"><item><upnp:class>\(favoriteClass)</upnp:class><desc>opaque-account-reference</desc></item></DIDL-Lite>"
@@ -123,7 +126,11 @@ final class SpeakerFixture {
         case "GetMediaInfo": output = [("CurrentURI", source), ("CurrentURIMetaData", "")]
         case "GetPositionInfo":
             let title = titles.indices.contains(track - 1) ? titles[track - 1] : ""
-            output = [("Track", String(track)), ("TrackURI", uri(title)), ("TrackMetaData", "<opaque/>"), ("RelTime", elapsed), ("TrackDuration", "0:03:00")]
+            let currentURI = source.hasPrefix("http") ? source : uri(title)
+            output = [("Track", String(track)), ("TrackURI", currentURI), ("TrackMetaData", "<opaque/>"), ("RelTime", elapsed), ("TrackDuration", "0:03:00")]
+        case "GetCurrentTransportActions":
+            let actions = sourceAllowsSeek ? "Play, Pause, X_DLNA_SeekTime, Next, X_DLNA_SeekTrackNr" : "Play, Next, X_DLNA_SeekTrackNr"
+            output = [("Actions", actions)]
         case "GetTransportInfo": output = [("CurrentTransportState", state)]
         case "GetTransportSettings": output = [("PlayMode", mode)]
         case "Browse" where request.url?.path == "/Queue":
@@ -160,7 +167,7 @@ final class SpeakerFixture {
                       u.queryItems?.contains(URLQueryItem(name: "sn", value: "household")) == true,
                       u.queryItems?.contains(URLQueryItem(name: "flags", value: "8232")) == true,
                       doc.descendants("desc").first?.text == "opaque-account-reference" else { throw ProbeError("Wrong track context") }
-                titles.append(String(id[1].dropLast(4)))
+                if trackBatchSizes.count != emptyTrackBatch { titles.append(String(id[1].dropLast(4))) }
             }
             if trackBatchSizes.count == substituteTrackInBatch { titles[titles.count - 1] = "unexpected" }
             if trackBatchSizes.count == 2, listenerPauseDuringSecondBatch {
@@ -171,7 +178,7 @@ final class SpeakerFixture {
             mutations.append(action)
             revision += 1
             if trackBatchSizes.count == loseTrackBatchReply { throw URLError(.networkConnectionLost) }
-            output = [("FirstTrackNumberEnqueued", String(first)), ("NumTracksAdded", String(count)),
+            output = [("FirstTrackNumberEnqueued", String(first)), ("NumTracksAdded", String(titles.count + 1 - first)),
                       ("NewQueueLength", String(titles.count)), ("NewUpdateID", String(revision))]
         case "AddURI", "AddMultipleURIsToQueue":
             appendRequests.append(action)
@@ -267,6 +274,7 @@ final class SpeakerFixture {
             mutations.append(action)
         case "SetAVTransportURI":
             source = try input.value("CurrentURI")
+            if source.hasPrefix("http") { elapsed = "0:00:00"; state = "STOPPED" }
             if let newMode = modeOnSelectingSource[source] { mode = newMode }
             if source.hasPrefix("x-sonos-htastream:") { state = "PLAYING" }
             if source.hasPrefix("x-rincon:") { try household?.move(playerID, to: String(source.dropFirst("x-rincon:".count))) }
@@ -274,6 +282,7 @@ final class SpeakerFixture {
         case "SetPlayMode": mode = try input.value("NewPlayMode"); mutations.append(action)
         case "Seek":
             let target = try input.value("Target")
+            seekUnits.append(try input.value("Unit"))
             if try input.value("Unit") == "TRACK_NR" { track = Int(target)!; elapsed = "0:00:00" } else { elapsed = target }
             mutations.append(action)
         case "Play": state = "PLAYING"; mutations.append(action)

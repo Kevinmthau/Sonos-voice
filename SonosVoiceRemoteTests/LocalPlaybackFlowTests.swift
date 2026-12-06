@@ -99,19 +99,78 @@ final class LocalPlaybackFlowTests: XCTestCase {
             ApplePlaylistTrack(identifiers: [String(index % 1500 + 1)], title: "Song \(index % 1500)", artist: "Artist")
         }
         _ = try await system.appleVoicePlaylist("saved playlist in reverse", roomID: speaker.playerID, everywhere: true,
-                                                 libraryEntries: { _ in tracks.map { ($0, nil) } })
+                                                 libraryEntries: { _ in tracks.map { ($0, nil) } }, libraryPlaylists: { [] })
         guard case .groupedPlaylist(_, _, _, let grouped) = system.confirmation else { return XCTFail("Expected a group confirmation") }
         XCTAssertEqual(grouped.fallbackTracks.map(\.identifiers), tracks.reversed().map(\.identifiers))
         XCTAssertTrue(system.confirmation?.message.contains("2213 tracks") == true)
 
         system.confirmation = nil
         _ = try await system.appleVoicePlaylist("saved playlist", roomID: speaker.playerID,
-                                                 libraryEntries: { _ in throw URLError(.notConnectedToInternet) })
+                                                 libraryEntries: { _ in throw URLError(.notConnectedToInternet) },
+                                                 libraryPlaylists: { throw URLError(.notConnectedToInternet) })
         guard case .playlist(_, let native) = system.confirmation, case .favorite = native.source else {
             return XCTFail("Expected native favorite to remain playable")
         }
         XCTAssertTrue(native.fallbackTracks.isEmpty)
         XCTAssertTrue(speaker.mutations.isEmpty)
+    }
+
+    func testVoicePrefersAnExactLibraryTitleAndDetectsAmbiguityAcrossSources() async throws {
+        let speaker = SpeakerFixture()
+        speaker.favoriteURI = "x-rincon-cpcontainer:1006206clibraryplaylist%3ap.favorite?sid=412&sn=household"
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(speaker.host, forKey: "localSonos.seed")
+        let system = LocalSystem(defaults: defaults, session: speaker.session(),
+                                 backupDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(suite))
+        await system.discover()
+
+        func prepare(_ query: String, personal: [LocalPlaylist]) async throws -> LocalPlaylist {
+            system.confirmation = nil
+            _ = try await system.appleVoicePlaylist(query, roomID: speaker.playerID,
+                                                    libraryEntries: { _ in [] }, libraryPlaylists: { personal })
+            guard case .playlist(_, let playback) = system.confirmation else { throw ProbeError("Expected a playlist confirmation.") }
+            return playback.source
+        }
+        let other = try XCTUnwrap(ApplePlaylistID("p.other"))
+        let exact = try await prepare("saved", personal: [.library(other, title: "Saved", musicID: other.value)])
+        XCTAssertEqual(exact.title, "Saved")
+
+        do {
+            _ = try await prepare("saved", personal: [.library(other, title: "Saved songs", musicID: other.value)])
+            XCTFail("Accepted a partial match shared by two different playlists")
+        } catch { XCTAssertNil(system.confirmation) }
+
+        let counterpart = try XCTUnwrap(LocalPlaylist.library(title: "Saved playlist", musicID: "local-id",
+                                                              identifiers: ["p.favorite", "pl.shared"]))
+        let same = try await prepare("saved playlist", personal: [counterpart])
+        guard case .favorite(let item) = same else { return XCTFail("Expected the matching native favorite") }
+        XCTAssertEqual(item.uri, speaker.favoriteURI)
+        XCTAssertTrue(speaker.mutations.isEmpty)
+    }
+
+    func testPlaybackResumingEnablesQueueEditsWithoutAnotherDirectoryRead() async throws {
+        let speaker = SpeakerFixture()
+        speaker.state = "TRANSITIONING"
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(speaker.host, forKey: "localSonos.seed")
+        let system = LocalSystem(defaults: defaults, session: speaker.session(),
+                                 backupDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(suite))
+        await system.discover()
+        let before = try XCTUnwrap(system.snapshot)
+        XCTAssertNotNil(before.reverseUnavailable)
+        let entriesRead = speaker.entriesRead
+        await system.send(.play)
+        let resumed = try XCTUnwrap(system.snapshot)
+        XCTAssertEqual(resumed.listing.updateID, before.listing.updateID)
+        XCTAssertEqual(resumed.transport.state, "PLAYING")
+        XCTAssertNil(resumed.reverseUnavailable)
+        XCTAssertNil(resumed.queueEditUnavailable)
+        // Polling the revision uses a single-entry browse; a full snapshot would read all four.
+        XCTAssertLessThanOrEqual(speaker.entriesRead - entriesRead, 1)
     }
 
     func testPlaylistFillReportsProgressAndAllowsPauseAndResumeWithoutUnlockingQueueEdits() async throws {
@@ -206,6 +265,7 @@ final class LocalPlaybackFlowTests: XCTestCase {
         XCTAssertEqual(system.selectedMember?.name, "Office")
         XCTAssertTrue(kitchen.mutations.isEmpty && office.mutations.isEmpty)
         let restarted = LocalSystem(defaults: defaults, session: kitchen.session(), backupDirectory: history)
+        XCTAssertTrue(restarted.recoveries.isEmpty, "History should be published asynchronously after initialization")
         await restarted.discover()
         XCTAssertEqual(restarted.selectedMember?.name, "Office")
         let native = try XCTUnwrap(ApplePlaylistID("p.library123"))
@@ -222,6 +282,8 @@ final class LocalPlaybackFlowTests: XCTestCase {
             }
             XCTFail("Accepted an ambiguous playlist name")
         } catch { XCTAssertNil(restarted.confirmation) }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while restarted.recoveries.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         let recovery = try XCTUnwrap(restarted.recoveries.first)
         await restarted.execute(.restore(recovery))
         XCTAssertNil(restarted.notice)

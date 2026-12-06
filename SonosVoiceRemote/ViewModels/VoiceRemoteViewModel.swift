@@ -1,10 +1,13 @@
+import AVFoundation
+import Combine
 import Foundation
 import SwiftUI
 
 @MainActor
 final class VoiceRemoteViewModel: ObservableObject {
     @Published private(set) var rooms: [SonosRoom] = []
-    @Published private var preferredRoomID: String = ""
+    @Published private var preferredRoom: SonosRoom?
+    private var localRevisionAtCloudChoice: UUID?
     @Published private(set) var connectionState = SonosConnectionState.unavailable("Checking Sonos controller...")
     @Published var selectedHouseholdID: String = ""
     @Published private(set) var transcript = ""
@@ -27,6 +30,17 @@ final class VoiceRemoteViewModel: ObservableObject {
     private var connectionGeneration = UUID()
     private var roomRefreshID = UUID()
 
+    private struct RecordingSession {
+        let id = UUID()
+        let roomID: String?
+        let householdID: String?
+    }
+    @Published private var recording: RecordingSession?
+    private var transcriptionTask: Task<String?, Error>?
+    private var sceneActive = true
+    private var waitingForActiveScene = false
+    private var interruptionObserver: AnyCancellable?
+
     init(
         speechRecognizer: any SpeechRecognizing,
         sonosController: any SonosControlling,
@@ -48,15 +62,33 @@ final class VoiceRemoteViewModel: ObservableObject {
             musicPlaybackService: musicPlaybackService,
             local: local
         )
+        if let member = local?.selectedMember, UserDefaults.standard.string(forKey: "voice.speakerConnection") != "cloud" {
+            preferredRoom = SonosRoom(name: member.name, playerID: member.id, householdID: "lan")
+        }
+        interruptionObserver = NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      type == AVAudioSession.InterruptionType.began.rawValue else { return }
+                self?.cancelRecording(message: "Recording interrupted. Record the command again.")
+            }
     }
 
-    var selectedRoomID: String {
-        if let local, rooms.contains(where: { $0.householdID == "lan" }) { return local.selectedMemberID }
-        return preferredRoomID
-    }
+    var selectedRoomID: String { selectedRoom?.id ?? "" }
 
     var selectedRoom: SonosRoom? {
-        rooms.first { $0.id == selectedRoomID }
+        if let local, rooms.contains(where: { $0.householdID == "lan" }) {
+            // Wait for a physical match or a newer local choice before enabling this target.
+            guard localRevisionAtCloudChoice != local.roomChoiceRevision else { return nil }
+            return rooms.first { $0.id == local.selectedMemberID }
+        }
+        guard let preferredRoom else { return rooms.first }
+        if preferredRoom.householdID == "lan" {
+            guard let playerID = preferredRoom.playerID else { return nil }
+            let matches = rooms.filter { $0.playerID == playerID }
+            return matches.count == 1 ? matches[0] : nil
+        }
+        return rooms.first { $0.id == preferredRoom.id && $0.householdID == preferredRoom.householdID }
     }
 
     var selectedRoomName: String {
@@ -105,7 +137,7 @@ final class VoiceRemoteViewModel: ObservableObject {
     }
 
     var isMicrophoneToggleDisabled: Bool {
-        isTranscribing || (isExecuting && !isRecording)
+        (isExecuting || recording != nil) && !isRecording
     }
 
     func loadIfNeeded() async {
@@ -135,8 +167,7 @@ final class VoiceRemoteViewModel: ObservableObject {
         applyConnectionState(state, updateStatus: false)
 
         guard state.isReady else {
-            rooms = []
-            preferredRoomID = ""
+            replaceRooms([])
             statusText = state.detail
             appendLog(state.detail)
             return
@@ -145,16 +176,14 @@ final class VoiceRemoteViewModel: ObservableObject {
         do {
             let discoveredRooms = try await connectionCoordinator.discoverRooms()
             guard refresh == roomRefreshID else { return }
-            rooms = discoveredRooms.sorted { $0.name < $1.name }
-            updateSpeechCommandContext()
-
-            if selectedRoomID.isEmpty || rooms.contains(where: { $0.id == selectedRoomID }) == false {
-                preferredRoomID = rooms.first?.id ?? ""
-            }
+            replaceRooms(discoveredRooms)
 
             statusText = rooms.isEmpty
                 ? "No Sonos rooms discovered."
                 : "Ready. Found \(rooms.count) Sonos room\(rooms.count == 1 ? "" : "s")."
+            if !rooms.isEmpty, selectedRoom == nil {
+                statusText = "The selected speaker is unavailable. Choose a room."
+            }
             appendLog(statusText)
         } catch {
             guard refresh == roomRefreshID else { return }
@@ -183,6 +212,7 @@ final class VoiceRemoteViewModel: ObservableObject {
     }
 
     private func beginConnectionChange() -> UUID {
+        cancelRecording()
         connectionGeneration = UUID()
         roomRefreshID = UUID()
         return connectionGeneration
@@ -213,7 +243,8 @@ final class VoiceRemoteViewModel: ObservableObject {
         guard generation == connectionGeneration else { return }
         roomRefreshID = UUID()
         rooms = []
-        preferredRoomID = ""
+        preferredRoom = nil
+        localRevisionAtCloudChoice = nil
         applyConnectionState(state)
         statusText = state.detail
         appendLog(state.detail)
@@ -245,6 +276,9 @@ final class VoiceRemoteViewModel: ObservableObject {
         do {
             let state = try await connectionCoordinator.selectHousehold(id: id)
             guard generation == connectionGeneration else { return }
+            rooms = []
+            preferredRoom = nil
+            localRevisionAtCloudChoice = nil
             applyConnectionState(state)
             appendLog("Selected Sonos household: \(state.selectedHouseholdName)")
             await refreshRooms()
@@ -322,7 +356,7 @@ final class VoiceRemoteViewModel: ObservableObject {
         if let local, local.canControlVoiceLocally, !isExecuting {
             isExecuting = true
             do {
-                if let message = try await local.specificVoiceCommand(cleanedTranscript) {
+                if let message = try await local.specificVoiceCommand(cleanedTranscript, selectedPlayerID: selectedRoom?.playerID) {
                     await refreshRooms()
                     parsedIntent = nil
                     statusText = message
@@ -348,90 +382,120 @@ final class VoiceRemoteViewModel: ObservableObject {
     }
 
     func updateSelectedRoom(id: String) {
-        if let local, rooms.contains(where: { $0.id == id && $0.householdID == "lan" }) {
+        guard let room = rooms.first(where: { $0.id == id }) else { return }
+        if let local, room.householdID == "lan" {
             local.selectRoom(id)
         } else {
-            preferredRoomID = id
+            preferredRoom = room
+            localRevisionAtCloudChoice = local?.roomChoiceRevision
         }
         if let selectedRoom {
             appendLog("Selected room: \(selectedRoom.name)")
         }
     }
 
+    func cancelRecording(message: String = "Voice command canceled.") {
+        guard recording != nil else { return }
+        recording = nil
+        waitingForActiveScene = false
+        transcriptionTask?.cancel()
+        transcriptionTask = nil
+        speechRecognizer.cancelTranscribing()
+        isRecording = false
+        isTranscribing = false
+        transcript = ""
+        parsedIntent = nil
+        statusText = message
+    }
+
+    func scenePhaseChanged(_ phase: ScenePhase) {
+        sceneActive = phase == .active
+        if sceneActive, waitingForActiveScene, let recording {
+            beginCapture(recording)
+        } else if phase == .background || (phase == .inactive && (isRecording || isTranscribing)) {
+            cancelRecording()
+        }
+    }
+
     private func startRecording() async {
-        guard !isTranscribing else {
-            statusText = "Transcription is still in progress."
-            return
-        }
-
+        guard recording == nil, !isExecuting else { return }
+        let session = RecordingSession(roomID: selectedRoom?.id, householdID: selectedRoom?.householdID)
+        recording = session
         if permissionState != .granted {
-            permissionState = await speechRecognizer.requestPermissions()
+            let state = await speechRecognizer.requestPermissions()
+            guard recording?.id == session.id else { return }
+            permissionState = state
         }
-
         guard permissionState == .granted else {
-            statusText = permissionState.statusMessage
-            appendLog(statusText)
+            cancelRecording(message: permissionState.statusMessage)
             return
         }
+        // iOS can return permission before dismissing its prompt. Resume only on this same screen.
+        if sceneActive {
+            beginCapture(session)
+        } else {
+            waitingForActiveScene = true
+        }
+    }
 
+    private func beginCapture(_ session: RecordingSession) {
+        waitingForActiveScene = false
         transcript = ""
         parsedIntent = nil
         statusText = speechRecognizer.usesDeferredTranscription ? "Recording command..." : "Listening..."
         updateSpeechCommandContext()
-
         do {
-            try await speechRecognizer.startTranscribing(
+            try speechRecognizer.startTranscribing(
                 onUpdate: { [weak self] partial in
-                    Task { @MainActor [weak self] in
-                        self?.handleTranscriptUpdate(partial)
+                    Task { @MainActor in
+                        guard let self, self.recording?.id == session.id, self.isRecording else { return }
+                        self.transcript = partial
+                        self.parsedIntent = self.intentParser.parse(partial, availableRooms: self.rooms, selectedRoom: self.selectedRoom)
                     }
                 },
-                onError: { [weak self] errorMessage in
-                    Task { @MainActor [weak self] in
-                        self?.isRecording = false
-                        self?.statusText = errorMessage
-                        self?.appendLog("Speech error: \(errorMessage)")
+                onError: { [weak self] message in
+                    Task { @MainActor in
+                        guard let self, self.recording?.id == session.id else { return }
+                        self.cancelRecording(message: message)
                     }
                 }
             )
             isRecording = true
             appendLog("Speech recognition started with \(speechRecognizer.sourceDescription).")
         } catch {
-            statusText = error.localizedDescription
-            appendLog("Speech recognition failed: \(error.localizedDescription)")
+            cancelRecording(message: error.localizedDescription)
         }
     }
 
     private func stopRecordingAndExecute() async {
-        let usesDeferredTranscription = speechRecognizer.usesDeferredTranscription
-        if usesDeferredTranscription {
-            isTranscribing = true
-        }
-
+        guard let session = recording else { return }
         isRecording = false
+        isTranscribing = true
+        if speechRecognizer.usesDeferredTranscription { statusText = "Transcribing..." }
 
-        if usesDeferredTranscription {
-            statusText = "Transcribing..."
+        let task = Task {
+            try Task.checkCancellation()
+            return try await speechRecognizer.stopTranscribing()
         }
-
-        defer {
-            if usesDeferredTranscription {
-                isTranscribing = false
-            }
-        }
-
+        transcriptionTask = task
         do {
-            if let finalTranscript = try await speechRecognizer.stopTranscribing()?
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-               !finalTranscript.isEmpty {
-                transcript = finalTranscript
+            let final = try await task.value
+            guard recording?.id == session.id else { return }
+            if let text = final?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                transcript = text
             }
         } catch {
-            statusText = error.localizedDescription
-            appendLog("Transcription failed: \(error.localizedDescription)")
+            guard recording?.id == session.id else { return }
+            cancelRecording(message: error.localizedDescription)
             return
         }
-
+        guard selectedRoom?.id == session.roomID, selectedRoom?.householdID == session.householdID else {
+            cancelRecording(message: "The selected room changed. Record the command again.")
+            return
+        }
+        recording = nil
+        transcriptionTask = nil
+        isTranscribing = false
         appendLog("Speech recognition stopped.")
 
         let finalTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -439,19 +503,11 @@ final class VoiceRemoteViewModel: ObservableObject {
             statusText = "No speech captured."
             return
         }
-
         guard !isExecuting else {
             statusText = "Command captured. Wait for the current Sonos command to finish."
-            appendLog("Captured voice command while another command was running: \(finalTranscript)")
             return
         }
-
         await processTranscript(finalTranscript)
-    }
-
-    private func handleTranscriptUpdate(_ partialTranscript: String) {
-        transcript = partialTranscript
-        parsedIntent = intentParser.parse(partialTranscript, availableRooms: rooms, selectedRoom: selectedRoom)
     }
 
     private func execute(_ intent: ParsedVoiceIntent) async {
@@ -464,6 +520,8 @@ final class VoiceRemoteViewModel: ObservableObject {
         isExecuting = true
         defer { isExecuting = false }
         let generation = connectionGeneration
+        let refresh = roomRefreshID
+        let sourceRooms = rooms
         statusText = "Executing \(intent.action.displayName)..."
         appendLog("Executing intent: \(intent.summary)")
 
@@ -475,7 +533,9 @@ final class VoiceRemoteViewModel: ObservableObject {
             )
             let spotifyState = voiceCommandCoordinator.takePendingSpotifyConnectionState()
             guard generation == connectionGeneration else { return }
-            mergeUpdatedRooms(result.updatedRooms)
+            if refresh == roomRefreshID, rooms == sourceRooms {
+                mergeUpdatedRooms(result.updatedRooms)
+            }
             if let spotifyState {
                 applySpotifyConnectionState(spotifyState, updateStatus: false)
             }
@@ -494,10 +554,33 @@ final class VoiceRemoteViewModel: ObservableObject {
 
     private func mergeUpdatedRooms(_ updatedRooms: [SonosRoom]) {
         guard !updatedRooms.isEmpty else { return }
-        rooms = updatedRooms.sorted { $0.name < $1.name }
+        replaceRooms(updatedRooms)
+    }
+
+    private func replaceRooms(_ newRooms: [SonosRoom]) {
+        // Keep the physical player across temporary unavailability and repeated cloud refreshes.
+        if let selectedRoom, selectedRoom.householdID == "lan" { preferredRoom = selectedRoom }
+        rooms = newRooms.sorted { $0.name < $1.name }
+        reconcileCloudRoomOnLAN()
+        if preferredRoom == nil { preferredRoom = selectedRoom }
         updateSpeechCommandContext()
-        if rooms.contains(where: { $0.id == selectedRoomID }) == false {
-            preferredRoomID = rooms.first?.id ?? ""
+    }
+
+    func reconcileCloudRoomOnLAN() {
+        guard let revision = localRevisionAtCloudChoice, let local,
+              rooms.contains(where: { $0.householdID == "lan" }) else { return }
+        // A room picked in Music or Rooms after the cloud choice takes precedence.
+        if revision != local.roomChoiceRevision {
+            localRevisionAtCloudChoice = nil
+            return
+        }
+        guard let playerID = preferredRoom?.playerID else { return }
+        let matches = rooms.filter { $0.playerID == playerID }
+        guard matches.count == 1, let room = matches.first else { return }
+        if local.selectedMemberID != room.id { local.selectRoom(room.id) }
+        if local.selectedMemberID == room.id {
+            localRevisionAtCloudChoice = nil
+            preferredRoom = room
         }
     }
 

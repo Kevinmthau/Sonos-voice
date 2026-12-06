@@ -7,19 +7,26 @@ import SonosLAN
 /// A playlist the chosen Sonos speaker can expand with its linked Apple Music account.
 enum LocalPlaylist {
     case favorite(DirectoryItem)
-    case library(ApplePlaylistID, title: String, musicID: String)
+    case library(ApplePlaylistID, title: String, musicID: String, aliases: Set<String> = [])
 
     var title: String {
         switch self {
         case .favorite(let item): return item.title
-        case .library(_, let title, _): return title
+        case .library(_, let title, _, _): return title
         }
     }
 
     var sortKey: String {
         switch self {
         case .favorite(let item): return item.applePlaylistID ?? item.identity
-        case .library(_, _, let musicID): return musicID
+        case .library(_, _, let musicID, _): return musicID
+        }
+    }
+
+    var providerIDs: Set<String> {
+        switch self {
+        case .favorite(let favorite): return Set([favorite.applePlaylistID].compactMap { $0 })
+        case .library(let id, _, _, let aliases): return aliases.union([id.value])
         }
     }
 
@@ -27,7 +34,7 @@ enum LocalPlaylist {
         // Shared playlist IDs also resolve when the phone and Sonos use different library accounts.
         let references = identifiers.sorted().compactMap(ApplePlaylistID.init)
         guard let id = references.first(where: { !$0.value.hasPrefix("p.") }) ?? references.first else { return nil }
-        return .library(id, title: title, musicID: musicID)
+        return .library(id, title: title, musicID: musicID, aliases: Set(references.map(\.value)))
     }
 
 }
@@ -152,9 +159,9 @@ final class AppleMusicLibrary {
         switch item {
         case .favorite(let favorite):
             playlist = matchingPlaylist(for: favorite, in: lists)
-        case .library(let id, _, let musicID):
+        case .library(_, _, let musicID, _):
             let cloudIDs = mediaPlaylistIDs()
-            let matches = lists.filter { $0.id.rawValue == musicID || identifiers($0, cloudIDs: cloudIDs).contains(id.value) }
+            let matches = lists.filter { $0.id.rawValue == musicID || !identifiers($0, cloudIDs: cloudIDs).isDisjoint(with: item.providerIDs) }
             playlist = matches.count == 1 ? matches[0] : nil
         }
         guard let playlist else { return [] }

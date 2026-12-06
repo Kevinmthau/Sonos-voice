@@ -17,17 +17,23 @@ struct IntentParser: IntentParsing {
                         rooms: rooms, selected: selectedRoom)
         }
 
-        var command = " \(words) "
+        // Match room names with ordinary punctuation folding (e.g. Studio-2 and Studio 2).
+        // Keep each signed numeric argument in the same word position so -90 can never become 90.
+        let searchable = " \(words) "
+        let signed = transcript.replacingOccurrences(of: #"[\p{Pd}−➖]\s*[.,]?(?=\d)"#, with: " minus", options: .regularExpression)
+        var commandWords = normalize(signed).split(separator: " ")
         var target: String?
         for room in rooms {
             let forms = ["in the ", "in ", "on the ", "on ", "the ", ""]
-            if let range = forms.lazy.compactMap({ command.range(of: " \($0)\(room.words) ") }).first {
+            if let range = forms.lazy.compactMap({ searchable.range(of: " \($0)\(room.words) ") }).first {
                 target = room.room.name
-                command.replaceSubrange(range, with: " ")
+                let start = searchable[..<range.lowerBound].split(separator: " ").count
+                let count = searchable[range].split(separator: " ").count
+                commandWords.removeSubrange(start..<(start + count))
                 break
             }
         }
-        command = command.trimmingCharacters(in: .whitespaces)
+        var command = commandWords.joined(separator: " ")
         let everywhere = removeSuffix(["in every room", "in all rooms", "all rooms", "everywhere", "all"], from: &command)
         guard !everywhere || target == nil else { return nil }
         let action: SonosAction

@@ -17,6 +17,7 @@ enum AppEnvironment {
         )
     }
 
+    @MainActor
     static func makeSpeechRecognizer(openAIAPIKeyStore: any OpenAIAPIKeyStoring) -> any SpeechRecognizing {
         OpenAITranscriptionService(
             configuration: .directOpenAI,
