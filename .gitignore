@@ -6,10 +6,6 @@ build/
 xcuserdata/
 .env
 
-# Web app
-node_modules/
-dist/
-
 # Local builds and private speaker snapshots
 .build/
 .swiftpm/

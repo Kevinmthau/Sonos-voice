@@ -30,7 +30,7 @@ A Sonos favorite may match no playlist in the iPhone's library, for example when
 
 ## Original architecture audit
 
-The audit covers commit `a07f45b`. The Xcode project builds one SwiftUI iPhone app targeting iOS 17+ and one hosted XCTest target. It has no package dependencies. The repository contains the client for the external Sonos authentication broker. The earlier web app and server functions are absent from this revision.
+The audit covers commit `a07f45b`. The Xcode project builds one SwiftUI iPhone app targeting iOS 17+ and one hosted XCTest target. It has no package dependencies. The repository contains the client for the external Sonos authentication broker.
 
 | Area | Current path and behavior |
 | --- | --- |
