@@ -16,11 +16,18 @@ final class SpeakerFixture {
     var state = "STOPPED"
     var roomVolume = 21
     var groupVolume = 32
+    /// The next group-volume read fails once, then later reads succeed.
+    var failGroupVolume = false
     var sourceAllowsSeek = true
     var transportActionsFault: String?
     var seekUnits: [String] = []
     var track = 2
     var elapsed = "0:00:07"
+    /// Album art returned with the current track. Nil leaves the metadata without an art URI.
+    var albumArtURI: String?
+    /// Position reads to answer with the pre-seek time after the next seek.
+    var stalePositionReads = 0
+    private var heldElapsed: String?
     var source: String
     var modeOnSelectingSource: [String: String] = [:]
     var serviceID = "412"
@@ -86,6 +93,11 @@ final class SpeakerFixture {
         try await Speaker.connect(location, session: session())
     }
 
+    /// Serves this speaker at another host so a topology can move it without dropping requests.
+    func advertise(at host: String) {
+        StubProtocol.register(self, host: host)
+    }
+
     func uri(_ title: String) -> String {
         "x-sonos-http:song%3a\(title).mp4?sid=\(resourceSID[title] ?? serviceID)&flags=7&sn=fixture"
     }
@@ -129,7 +141,16 @@ final class SpeakerFixture {
         case "GetPositionInfo":
             let title = titles.indices.contains(track - 1) ? titles[track - 1] : ""
             let currentURI = source.hasPrefix("http") ? source : uri(title)
-            output = [("Track", String(track)), ("TrackURI", currentURI), ("TrackMetaData", "<opaque/>"), ("RelTime", elapsed), ("TrackDuration", "0:03:00")]
+            let metadata = albumArtURI.map { "<DIDL-Lite xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item><upnp:albumArtURI>\(Element.escaped($0))</upnp:albumArtURI></item></DIDL-Lite>" } ?? "<opaque/>"
+            let shownElapsed: String
+            if stalePositionReads > 0, let heldElapsed {
+                shownElapsed = heldElapsed
+                stalePositionReads -= 1
+                if stalePositionReads == 0 { self.heldElapsed = nil }
+            } else {
+                shownElapsed = elapsed
+            }
+            output = [("Track", String(track)), ("TrackURI", currentURI), ("TrackMetaData", metadata), ("RelTime", shownElapsed), ("TrackDuration", "0:03:00")]
         case "GetCurrentTransportActions":
             if let code = transportActionsFault {
                 return (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>\(code)</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
@@ -267,7 +288,12 @@ final class SpeakerFixture {
             }
             if loseResponseAfterMove { loseResponseAfterMove = false; throw URLError(.networkConnectionLost) }
         case "GetVolume": output = [("CurrentVolume", String(roomVolume))]
-        case "GetGroupVolume": output = [("CurrentVolume", String(groupVolume))]
+        case "GetGroupVolume":
+            if failGroupVolume {
+                failGroupVolume = false
+                return (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>800</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+            }
+            output = [("CurrentVolume", String(groupVolume))]
         case "SetVolume":
             guard try input.value("Channel") == "Master" else { throw ProbeError("Invalid channel") }
             roomVolume = try input.number("DesiredVolume")
@@ -289,7 +315,13 @@ final class SpeakerFixture {
         case "Seek":
             let target = try input.value("Target")
             seekUnits.append(try input.value("Unit"))
-            if try input.value("Unit") == "TRACK_NR" { track = Int(target)!; elapsed = "0:00:00" } else { elapsed = target }
+            if try input.value("Unit") == "TRACK_NR" {
+                track = Int(target)!
+                elapsed = "0:00:00"
+            } else {
+                if stalePositionReads > 0 { heldElapsed = elapsed }
+                elapsed = target
+            }
             mutations.append(action)
         case "Play": state = "PLAYING"; mutations.append(action)
         case "Pause":
@@ -308,10 +340,10 @@ private final class StubProtocol: URLProtocol {
     private static var fixtures: [String: SpeakerFixture] = [:]
     private static let lock = NSLock()
 
-    static func register(_ fixture: SpeakerFixture) {
+    static func register(_ fixture: SpeakerFixture, host: String? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        fixtures[fixture.host] = fixture
+        fixtures[host ?? fixture.host] = fixture
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -363,5 +395,26 @@ final class FixtureHousehold {
             guard let target = groups.firstIndex(where: { $0.first?.id == coordinator }) else { throw ProbeError("Unknown fixture coordinator") }
             groups[target].append(member)
         } else { groups.append([member]) }
+    }
+
+    func drop(_ id: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let source = groups.firstIndex(where: { $0.contains { $0.id == id } }),
+              let index = groups[source].firstIndex(where: { $0.id == id }) else { throw ProbeError("Unknown fixture player") }
+        groups[source].remove(at: index)
+        groups.removeAll(where: \.isEmpty)
+    }
+
+    func relocate(_ id: String, to location: URL) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        for index in groups.indices {
+            guard let member = groups[index].firstIndex(where: { $0.id == id }) else { continue }
+            let current = groups[index][member]
+            groups[index][member] = RoomMember(id: current.id, name: current.name, location: location, invisible: current.invisible)
+            return
+        }
+        throw ProbeError("Unknown fixture player")
     }
 }

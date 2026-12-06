@@ -20,13 +20,16 @@ struct RoomsView: View {
                                     if local.selectedMemberID == room.id { Image(systemName: "checkmark").accessibilityLabel("Selected room") }
                                 }.contentShape(Rectangle())
                             }.buttonStyle(.plain)
-                            if let state = local.states[group.coordinator.id] {
-                                Text([state.metadataTitle, state.state == "PLAYING" ? "Playing" : state.state.replacingOccurrences(of: "_", with: " ").capitalized].compactMap { $0 }.joined(separator: " · "))
-                                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            if let volume = local.volumes[room.id] {
-                                VolumeControl(label: "\(room.name) volume", level: volume) { value in Task { await local.volume(value, room: room) } }
-                            }
+                            Text(roomStatus(local.states[group.coordinator.id]))
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .opacity(local.states[group.coordinator.id] == nil ? 0 : 1)
+                                .accessibilityHidden(local.states[group.coordinator.id] == nil)
+                            let volume = local.volumes[room.id]
+                            VolumeControl(label: "\(room.name) volume", level: volume ?? 0) { value in Task { await local.volume(value, room: room) } }
+                                .disabled(volume == nil)
+                                .opacity(volume == nil ? 0 : 1)
+                                .accessibilityHidden(volume == nil)
                         }.padding(.vertical, 3)
                     }
                     Button("Group rooms") { editGroup = group }.disabled(!local.online || local.busy)
@@ -65,6 +68,12 @@ struct RoomsView: View {
                          primaryButton: .default(Text("Apply")) { Task { await local.applyPreset(plan) } },
                          secondaryButton: .cancel())
         }
+    }
+
+    private func roomStatus(_ state: TransportState?) -> String {
+        guard let state else { return " " }
+        let activity = state.state == "PLAYING" ? "Playing" : state.state.replacingOccurrences(of: "_", with: " ").capitalized
+        return [state.metadataTitle, activity].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
