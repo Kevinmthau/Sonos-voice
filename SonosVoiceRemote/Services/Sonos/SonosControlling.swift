@@ -3,6 +3,32 @@ import Foundation
 struct SonosCommandResult: Equatable, Sendable {
     let message: String
     let updatedRooms: [SonosRoom]
+    var spotifyPlayback: SpotifyPlaybackUpdate? = nil
+}
+
+/// Spotify confirms the track separately from Sonos topology and volume readbacks.
+struct SpotifyPlaybackUpdate: Equatable, Sendable {
+    let householdID: String?
+    let groupID: String?
+    let playerIDs: Set<String>
+    let content: String
+
+    init(result: MusicPlaybackResult, target: SonosRoom, members: [SonosRoom]) {
+        householdID = target.householdID
+        groupID = target.groupID
+        playerIDs = Set(members.map { $0.playerID ?? $0.id })
+        content = "\(result.trackTitle) - \(result.artistName)"
+    }
+
+    func apply(to rooms: inout [SonosRoom]) {
+        for index in rooms.indices {
+            let room = rooms[index]
+            guard room.householdID == householdID, room.groupID == groupID,
+                  playerIDs.contains(room.playerID ?? room.id) else { continue }
+            rooms[index].isPlaying = true
+            rooms[index].currentContent = content
+        }
+    }
 }
 
 enum SonosControllerError: LocalizedError, Sendable {

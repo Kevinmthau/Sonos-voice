@@ -33,14 +33,13 @@ final class VoiceCommandCoordinator {
                 guard let local, local.canControlVoiceLocally else {
                     throw SonosControllerError.unsupported("Apple Music playlist playback needs a local Sonos connection. Reconnect to your speakers to play this playlist.")
                 }
-                let result = try await local.appleVoicePlaylist(query, roomID: resolvedRoom.id,
-                                                               everywhere: intent.scope == .allRooms)
-                return SonosCommandResult(message: result.message, updatedRooms: rooms)
+                return try await local.appleVoicePlaylist(query, roomID: resolvedRoom.id,
+                                                          everywhere: intent.scope == .allRooms)
             }
             if intent.scope == .allRooms {
                 return try await performSpotifyPlaybackEverywhere(query: query, room: resolvedRoom)
             }
-            return try await performSpotifyPlayback(query: query, room: resolvedRoom, rooms: rooms)
+            return try await performSpotifyPlayback(query: query, room: resolvedRoom)
         }
 
         switch intent.action {
@@ -98,13 +97,13 @@ final class VoiceCommandCoordinator {
 
     private func performSpotifyPlayback(
         query: String,
-        room: SonosRoom,
-        rooms: [SonosRoom]
+        room: SonosRoom
     ) async throws -> SonosCommandResult {
         let result = try await musicPlaybackService.play(query: query, in: room)
         return SonosCommandResult(
             message: result.message,
-            updatedRooms: annotatedRooms(rooms, result: result, playingIDs: [room.id])
+            updatedRooms: [],
+            spotifyPlayback: SpotifyPlaybackUpdate(result: result, target: room, members: [room])
         )
     }
 
@@ -126,16 +125,19 @@ final class VoiceCommandCoordinator {
         }
 
         let rooms = groupedResult.updatedRooms
-        let target = rooms.first { $0.id == room.id || (room.playerID != nil && $0.playerID == room.playerID) }
-        let playingIDs = rooms.filter { member in
-            guard let target else { return false }
-            return member.id == target.id || (target.groupID != nil && member.groupID == target.groupID &&
-                member.householdID == target.householdID)
-        }.map(\.id)
-        return SonosCommandResult(
-            message: "Grouped all rooms. \(playbackResult.message)",
-            updatedRooms: annotatedRooms(rooms, result: playbackResult, playingIDs: Set(playingIDs))
-        )
+        let target = rooms.first { candidate in
+            if let playerID = room.playerID { return candidate.playerID == playerID }
+            return candidate.householdID == room.householdID && candidate.id == room.id
+        }
+        let playback = target.map { target in
+            let members = rooms.filter { member in
+                member.id == target.id || (target.groupID != nil && member.groupID == target.groupID &&
+                    member.householdID == target.householdID)
+            }
+            return SpotifyPlaybackUpdate(result: playbackResult, target: target, members: members)
+        }
+        return SonosCommandResult(message: "Grouped all rooms. \(playbackResult.message)",
+                                  updatedRooms: rooms, spotifyPlayback: playback)
     }
 
     private func resolveRoom(named roomName: String?, rooms: [SonosRoom], selectedRoom: SonosRoom?) throws -> SonosRoom? {
@@ -147,23 +149,6 @@ final class VoiceCommandCoordinator {
         let matches = rooms.filter { $0.name.caseInsensitiveCompare(roomName) == .orderedSame }
         guard matches.count == 1 else { throw SonosControllerError.roomNotFound(roomName) }
         return matches[0]
-    }
-
-    private func annotatedRooms(
-        _ sourceRooms: [SonosRoom],
-        result: MusicPlaybackResult,
-        playingIDs: Set<String>
-    ) -> [SonosRoom] {
-        let content = "\(result.trackTitle) - \(result.artistName)"
-
-        return sourceRooms.map { room in
-            guard playingIDs.contains(room.id) else { return room }
-
-            var updated = room
-            updated.isPlaying = true
-            updated.currentContent = content
-            return updated
-        }
     }
 
     private func sanitizedContentQuery(_ query: String?) -> String? {

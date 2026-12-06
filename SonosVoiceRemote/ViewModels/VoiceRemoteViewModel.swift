@@ -29,6 +29,8 @@ final class VoiceRemoteViewModel: ObservableObject {
     private var hasLoaded = false
     private var connectionGeneration = UUID()
     private var roomRefreshID = UUID()
+    // A read started before Spotify confirmed playback may still return the old track.
+    private var playbackDuringRoomRefresh: [SpotifyPlaybackUpdate]?
 
     private struct RecordingSession {
         let id = UUID()
@@ -160,8 +162,16 @@ final class VoiceRemoteViewModel: ObservableObject {
     }
 
     func refreshRooms() async {
+        await refreshRooms(applying: nil)
+    }
+
+    private func refreshRooms(applying confirmedPlayback: SpotifyPlaybackUpdate?) async {
         let refresh = UUID()
         roomRefreshID = refresh
+        playbackDuringRoomRefresh = confirmedPlayback.map { [$0] } ?? []
+        defer {
+            if roomRefreshID == refresh { playbackDuringRoomRefresh = nil }
+        }
         let state = await connectionCoordinator.sonosConnectionState()
         guard refresh == roomRefreshID else { return }
         applyConnectionState(state, updateStatus: false)
@@ -174,8 +184,9 @@ final class VoiceRemoteViewModel: ObservableObject {
         }
 
         do {
-            let discoveredRooms = try await connectionCoordinator.discoverRooms()
+            var discoveredRooms = try await connectionCoordinator.discoverRooms()
             guard refresh == roomRefreshID else { return }
+            for playback in playbackDuringRoomRefresh ?? [] { playback.apply(to: &discoveredRooms) }
             replaceRooms(discoveredRooms)
 
             statusText = rooms.isEmpty
@@ -215,6 +226,7 @@ final class VoiceRemoteViewModel: ObservableObject {
         cancelRecording()
         connectionGeneration = UUID()
         roomRefreshID = UUID()
+        playbackDuringRoomRefresh = nil
         return connectionGeneration
     }
 
@@ -533,8 +545,17 @@ final class VoiceRemoteViewModel: ObservableObject {
             )
             let spotifyState = voiceCommandCoordinator.takePendingSpotifyConnectionState()
             guard generation == connectionGeneration else { return }
-            if refresh == roomRefreshID, rooms == sourceRooms {
-                mergeUpdatedRooms(result.updatedRooms)
+            let overlap = refresh != roomRefreshID || rooms != sourceRooms || playbackDuringRoomRefresh != nil
+            if overlap, !result.updatedRooms.isEmpty {
+                // Grouping or transport may have changed the speakers after the earlier read.
+                await refreshRooms(applying: result.spotifyPlayback)
+                guard generation == connectionGeneration else { return }
+            } else {
+                if !result.updatedRooms.isEmpty { replaceRooms(result.updatedRooms) }
+                if let playback = result.spotifyPlayback {
+                    playback.apply(to: &rooms)
+                    playbackDuringRoomRefresh?.append(playback)
+                }
             }
             if let spotifyState {
                 applySpotifyConnectionState(spotifyState, updateStatus: false)
@@ -550,11 +571,6 @@ final class VoiceRemoteViewModel: ObservableObject {
             }
         }
 
-    }
-
-    private func mergeUpdatedRooms(_ updatedRooms: [SonosRoom]) {
-        guard !updatedRooms.isEmpty else { return }
-        replaceRooms(updatedRooms)
     }
 
     private func replaceRooms(_ newRooms: [SonosRoom]) {

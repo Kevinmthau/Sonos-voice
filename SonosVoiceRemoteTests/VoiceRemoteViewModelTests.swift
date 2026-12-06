@@ -540,6 +540,7 @@ private final class TestSpeechRecognizer: SpeechRecognizing {
 
 @MainActor
 private final class TestMusicPlaybackService: MusicPlaybackServicing {
+    var beforePreparingPlayback: (() async -> Void)?
     var beforePlayback: (() async -> Void)?
     private(set) var preparedQueries: [String] = []
     private(set) var preparedRoomNames: [String] = []
@@ -586,6 +587,7 @@ private final class TestMusicPlaybackService: MusicPlaybackServicing {
     }
 
     func preparePlayback(query: String, room: SonosRoom?) async throws -> PreparedMusicPlayback {
+        await beforePreparingPlayback?()
         guard state.isConnected else {
             throw SpotifyPlaybackError.authenticationRequired(state.detail)
         }
@@ -660,6 +662,7 @@ private actor TestSonosController: SonosControlling {
     private var setVolumeCallCount = 0
     private var playEverywhereCallCount = 0
     private var groupEverywhereCallCount = 0
+    private var nextDiscoveryDelay: (@MainActor () async -> Void)?
     private let pauseDelay: Duration
     private let onDiscovery: (@Sendable () -> Void)?
     private let playEverywhereError: SonosControllerError?
@@ -695,6 +698,10 @@ private actor TestSonosController: SonosControlling {
         rooms = updated
     }
 
+    func delayNextDiscovery(_ delay: @escaping @MainActor () async -> Void) {
+        nextDiscoveryDelay = delay
+    }
+
     func connectionState() async -> SonosConnectionState {
         .ready(detail: "Connected to the test Sonos controller.", households: [household], selectedHouseholdID: household.id)
     }
@@ -725,8 +732,14 @@ private actor TestSonosController: SonosControlling {
 
     func discoverRooms() async throws -> [SonosRoom] {
         onDiscovery?()
-        try await Task.sleep(for: .milliseconds(120))
-        return rooms.sorted { $0.name < $1.name }
+        let response = rooms.sorted { $0.name < $1.name }
+        if let delay = nextDiscoveryDelay {
+            nextDiscoveryDelay = nil
+            await delay()
+        } else {
+            try await Task.sleep(for: .milliseconds(120))
+        }
+        return response
     }
 
     func play(room: SonosRoom?, query: String?) async throws -> SonosCommandResult {
@@ -1028,6 +1041,123 @@ extension VoiceRoutingRegressionTests {
         await command.value
         XCTAssertEqual(model.rooms.map(\.id), [replacement.id])
         XCTAssertTrue(model.statusText.contains("Playing So What"))
+    }
+
+    func testSpotifyGroupPlaybackSurvivesOverlappingRoomRefresh() async throws {
+        for refreshFinishesFirst in [true, false] {
+            let kitchen = SonosRoom(name: "Kitchen", playerID: "kitchen", householdID: "home")
+            let office = SonosRoom(name: "Office", playerID: "office", householdID: "home")
+            let den = SonosRoom(name: "Den", playerID: "den", householdID: "home")
+            var cabin = SonosRoom(name: "Cabin", playerID: "cabin", groupID: "everywhere", householdID: "vacation")
+            let cloud = TestSonosController(seedRooms: [kitchen, office, den, cabin])
+            let music = TestMusicPlaybackService()
+            let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: cloud,
+                                             musicPlaybackService: music, intentParser: IntentParser())
+            await model.refreshRooms()
+            model.updateSelectedRoom(id: kitchen.id)
+            let started = expectation(description: "Grouped rooms and started Spotify request")
+            var confirmPlayback: CheckedContinuation<Void, Never>?
+            music.beforePlayback = { await withCheckedContinuation { confirmPlayback = $0; started.fulfill() } }
+            let command = Task { await model.processTranscript("play jazz everywhere on Spotify") }
+            await fulfillment(of: [started], timeout: 2)
+
+            var refreshed = await cloud.currentRooms().filter { $0.id == kitchen.id || $0.id == office.id }
+            XCTAssertEqual(refreshed.count, 2)
+            for index in refreshed.indices { refreshed[index].volume = 41 }
+            cabin.currentContent = "Cabin radio"
+            let movedDen = SonosRoom(name: "Den", playerID: den.playerID, groupID: "detached", householdID: "home", currentContent: "Podcast")
+            let newRoom = SonosRoom(name: "New Room", playerID: "new", groupID: "new-group", householdID: "home")
+            refreshed.append(contentsOf: [movedDen, cabin, newRoom])
+            await cloud.replaceDiscoveredRooms(refreshed)
+            model.updateSelectedRoom(id: cabin.id)
+
+            if refreshFinishesFirst {
+                await model.refreshRooms()
+                confirmPlayback?.resume()
+                await command.value
+            } else {
+                let reading = expectation(description: "Reading the pre-playback state")
+                var finishReading: CheckedContinuation<Void, Never>?
+                await cloud.delayNextDiscovery { await withCheckedContinuation { finishReading = $0; reading.fulfill() } }
+                let refresh = Task { await model.refreshRooms() }
+                await fulfillment(of: [reading], timeout: 2)
+                confirmPlayback?.resume()
+                await command.value
+                finishReading?.resume()
+                await refresh.value
+            }
+            XCTAssertEqual(model.selectedRoom?.id, cabin.id)
+            XCTAssertEqual(Set(model.rooms.map(\.id)), Set(refreshed.map(\.id)))
+            for id in [kitchen.id, office.id] {
+                let room = try XCTUnwrap(model.rooms.first { $0.id == id })
+                XCTAssertEqual(room.volume, 41)
+                XCTAssertTrue(room.isPlaying)
+                XCTAssertEqual(room.currentContent, "So What - Miles Davis")
+            }
+            for room in [movedDen, cabin, newRoom] {
+                XCTAssertEqual(model.rooms.first { $0.id == room.id }, room)
+            }
+        }
+    }
+
+    func testRefreshBeforeGroupingReadsTheNewTopologyAfterSpotifyConfirms() async {
+        let kitchen = SonosRoom(name: "Kitchen", playerID: "kitchen", groupID: "kitchen-group", householdID: "home")
+        let office = SonosRoom(name: "Office", playerID: "office", groupID: "office-group", householdID: "home")
+        let cabin = SonosRoom(name: "Cabin", playerID: "cabin", groupID: "cabin-group", householdID: "vacation", currentContent: "Cabin radio")
+        let cloud = TestSonosController(seedRooms: [kitchen, office, cabin])
+        let music = TestMusicPlaybackService()
+        let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: cloud,
+                                         musicPlaybackService: music, intentParser: IntentParser())
+        await model.refreshRooms()
+        model.updateSelectedRoom(id: kitchen.id)
+        music.beforePreparingPlayback = { [weak model] in await model?.refreshRooms() }
+        await model.processTranscript("play jazz everywhere on Spotify")
+        XCTAssertEqual(model.selectedRoom?.id, kitchen.id)
+        let players = model.rooms.filter { $0.householdID == "home" }
+        XCTAssertEqual(players.count, 2)
+        XCTAssertTrue(players.allSatisfy { $0.groupID == "everywhere" && $0.isPlaying && $0.currentContent == "So What - Miles Davis" })
+        XCTAssertEqual(model.rooms.first { $0.id == cabin.id }, cabin)
+    }
+
+    func testNewDiscoveryAfterPlaybackConfirmationReadsSubsequentExternalChanges() async {
+        var office = SonosRoom(name: "Office", playerID: "office", groupID: "office-group", householdID: "home")
+        let cloud = TestSonosController(seedRooms: [office])
+        let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: cloud,
+                                         musicPlaybackService: TestMusicPlaybackService(), intentParser: IntentParser())
+        await model.refreshRooms()
+        let reading = expectation(description: "Discovery began before Spotify playback")
+        var finishReading: CheckedContinuation<Void, Never>?
+        await cloud.delayNextDiscovery { await withCheckedContinuation { finishReading = $0; reading.fulfill() } }
+        let oldRead = Task { await model.refreshRooms() }
+        await fulfillment(of: [reading], timeout: 2)
+        await model.processTranscript("play jazz on Spotify")
+        XCTAssertEqual(model.selectedRoom?.currentContent, "So What - Miles Davis")
+
+        office.currentContent = "Changed in another controller"
+        office.isPlaying = false
+        await cloud.replaceDiscoveredRooms([office])
+        await model.refreshRooms()
+        finishReading?.resume()
+        await oldRead.value
+        XCTAssertEqual(model.selectedRoom, office)
+    }
+
+    func testPauseWithAnOlderDiscoveryInFlightKeepsTheFreshReadback() async {
+        let office = SonosRoom(name: "Office", isPlaying: true)
+        let cloud = TestSonosController(seedRooms: [office])
+        let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: cloud,
+                                         musicPlaybackService: TestMusicPlaybackService(), intentParser: IntentParser())
+        await model.refreshRooms()
+        let reading = expectation(description: "Discovery captured the playing state")
+        var finishReading: CheckedContinuation<Void, Never>?
+        await cloud.delayNextDiscovery { await withCheckedContinuation { finishReading = $0; reading.fulfill() } }
+        let refresh = Task { await model.refreshRooms() }
+        await fulfillment(of: [reading], timeout: 2)
+        await model.executeManual(.pause)
+        finishReading?.resume()
+        await refresh.value
+        XCTAssertEqual(model.rooms.first?.isPlaying, false)
+        XCTAssertTrue(model.statusText.contains("paused Office"))
     }
 
     func testCloudFallbackRetainsLocalPlayerOrRequiresASelection() async throws {
