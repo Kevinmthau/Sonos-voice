@@ -95,6 +95,40 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertEqual(fixture.state, "STOPPED")
     }
 
+    func testSonosShuffleReplacesTheQueueAndPlaysFromARandomSong() async throws {
+        let fixture = SpeakerFixture()
+        fixture.source = "x-sonosapi-radio:previous"
+        let player = try await fixture.connect()
+        let snapshot = try await player.snapshot(fixture.group)
+        let favorites = try await player.applePlaylistFavorites()
+        let favorite = try XCTUnwrap(favorites.first)
+        let shuffled = try await player.shuffleFavorite(favorite, snapshot: snapshot)
+        let state = try XCTUnwrap(shuffled)
+        // The earlier queue is removed so Sonos shuffles only the playlist, and nothing is reordered.
+        XCTAssertEqual(fixture.titles, ["E", "F", "G"])
+        XCTAssertEqual(fixture.source, "x-rincon-queue:\(fixture.playerID)#0")
+        XCTAssertEqual(fixture.mode, "SHUFFLE_NOREPEAT")
+        XCTAssertEqual(fixture.state, "PLAYING")
+        XCTAssertTrue((1...3).contains(fixture.track))
+        XCTAssertEqual(state.state, "PLAYING")
+        XCTAssertFalse(fixture.mutations.contains("ReorderTracksInQueue"))
+    }
+
+    func testSonosShuffleLeavesTheQueueAloneWhenSonosRefusesThePlaylist() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        let player = try await fixture.connect()
+        let snapshot = try await player.snapshot(fixture.group)
+        let original = fixture.titles
+        let favorites = try await player.applePlaylistFavorites()
+        let favorite = try XCTUnwrap(favorites.first)
+        let state = try await player.shuffleFavorite(favorite, snapshot: snapshot)
+        XCTAssertNil(state)
+        XCTAssertEqual(fixture.titles, original)
+        XCTAssertFalse(fixture.mutations.contains("RemoveTrackRangeFromQueue"))
+        XCTAssertFalse(fixture.mutations.contains("Play"))
+    }
+
     func testFavoriteStartsAndRestoresAnEmptyStoppedRoomWithoutSeekingTrackZero() async throws {
         let fixture = SpeakerFixture()
         fixture.titles = []
@@ -503,12 +537,48 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertTrue(fixture.appendRequests.isEmpty)
         XCTAssertFalse(fixture.mutations.contains("ReorderTracksInQueue"))
         XCTAssertEqual(fixture.trackBatchSizes.first, 16)
-        XCTAssertEqual(fixture.titles, original + tracks.map { $0.identifiers.first! })
+        // The load stops after the first window of 100 songs and leaves the rest for later.
+        XCTAssertEqual(fixture.titles, original + tracks.prefix(100).map { $0.identifiers.first! })
+        let next = try XCTUnwrap(result.continuation)
+        XCTAssertEqual(next.remaining, 20)
+        XCTAssertEqual(next.added, 100)
+        XCTAssertEqual(next.total, 120)
+        XCTAssertEqual(next.queueLength, original.count + 100)
         XCTAssertEqual(fixture.state, "PLAYING")
         XCTAssertEqual(fixture.track, original.count + 1)
+        let recorder = ProgressRecorder()
+        let rest = try await player.continuePlaylist(next) { added, total, initial in
+            await recorder.record(added, total: total, playback: initial)
+        }
+        XCTAssertTrue(rest.isComplete)
+        XCTAssertNil(rest.continuation)
+        let added = await recorder.added
+        XCTAssertEqual(added, [116, 120])
+        XCTAssertEqual(fixture.titles, original + tracks.map { $0.identifiers.first! })
+        // Adding later songs leaves playback where the listener is.
+        XCTAssertEqual(fixture.state, "PLAYING")
+        XCTAssertEqual(fixture.track, original.count + 1)
+        XCTAssertEqual(fixture.mutations.filter { $0 == "Play" }.count, 1)
+        // One restore removes every window.
         try await player.restore(file: file)
         XCTAssertEqual(fixture.titles, original)
         XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testLaterWindowIsNotAddedAfterTheQueueChanged() async throws {
+        let fixture = SpeakerFixture()
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let tracks = (1...120).reversed().map { ApplePlaylistTrack(identifiers: [String($0)], title: "Song \($0)", artist: "An artist") }
+        let result = try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: tracks, file: file)
+        let next = try XCTUnwrap(result.continuation)
+        fixture.titles.append("Someone else's song")
+        fixture.revision += 1
+        let edited = fixture.titles
+        let count = fixture.mutations.count
+        do { _ = try await player.continuePlaylist(next); XCTFail("Added songs after an external edit") } catch {}
+        XCTAssertEqual(fixture.titles, edited)
+        XCTAssertEqual(fixture.mutations.count, count)
     }
 
     func testLongPlaylistStillAsksSonosFirstInItsOwnOrderOrWhenASongIsUnaddressable() {
