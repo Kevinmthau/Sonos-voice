@@ -87,11 +87,11 @@ extension Speaker {
     /// which reports each favorite under its current account. Nil when the API is unavailable or names none.
     func linkedAccountSerials(serviceID: String) async -> Set<String>? {
         guard reachesControlAPI, let host = location.host, !host.isEmpty,
-              let info = try? await LocalControlAPI.get("players/local/info", host: host),
+              let info = try? await LocalControlAPI.get("players/local/info", host: host, playerID: id),
               let object = try? JSONSerialization.jsonObject(with: info) as? [String: Any], object["playerId"] as? String == id,
               let household = object["householdId"] as? String,
               let encoded = household.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])),
-              let data = try? await LocalControlAPI.get("households/\(encoded)/favorites", host: host) else { return nil }
+              let data = try? await LocalControlAPI.get("households/\(encoded)/favorites", host: host, playerID: id) else { return nil }
         let serials = Self.accountSerials(favorites: data, serviceID: serviceID)
         return serials.isEmpty ? nil : serials
     }

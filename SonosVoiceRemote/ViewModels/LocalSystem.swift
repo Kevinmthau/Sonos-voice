@@ -209,7 +209,8 @@ final class LocalSystem {
     private(set) var groupVolume: Int?
     /// The stream quality the speaker reported, and the track it was reported for.
     private var quality: (trackURI: String, value: TrackQuality)?
-    @ObservationIgnored private var qualityRequest: String?
+    /// The track last asked about and when, so a source that reports no quality is asked at most every 30 seconds.
+    @ObservationIgnored private var qualityAsked: (trackURI: String, at: Date)?
     private(set) var favorites: [DirectoryItem] = []
     private(set) var recoveries: [SavedTrial] = []
     private(set) var presets: [RoomPreset]
@@ -404,6 +405,7 @@ final class LocalSystem {
         snapshot = nil
         groupVolume = nil
         quality = nil
+        qualityAsked = nil
         favorites = []
         let change = changeVersion
         let task = Task { await loadSelection(group, version: version, change: change) }
@@ -530,11 +532,10 @@ final class LocalSystem {
     private func refreshQuality(_ player: Speaker, live: TransportState, version: UUID) {
         guard !live.trackURI.isEmpty else { quality = nil; return }
         if let quality, quality.trackURI == live.trackURI { return }
-        guard qualityRequest != live.trackURI else { return }
-        qualityRequest = live.trackURI
+        if let asked = qualityAsked, asked.trackURI == live.trackURI, Date().timeIntervalSince(asked.at) < 30 { return }
+        qualityAsked = (live.trackURI, Date())
         Task {
             let found = try? await player.trackQuality(trackURI: live.trackURI)
-            if qualityRequest == live.trackURI { qualityRequest = nil }
             guard version == selectionVersion, player.id == selectedID, states[selectedID]?.trackURI == live.trackURI else { return }
             quality = found.map { (live.trackURI, $0) }
         }
@@ -543,6 +544,10 @@ final class LocalSystem {
     /// Plays an Apple Music station in the selected group. The queue stays as it was.
     func playStation(_ station: AppleStationID, title: String) async {
         guard let group = selected else { notice = "Choose an available Sonos room first."; return }
+        guard pendingPlaylist?.group.coordinator.id != group.coordinator.id else {
+            notice = "Wait until \(pendingPlaylist?.title ?? "the playlist") finishes loading, then start the station."
+            return
+        }
         await run { try await coordinator(for: group).playAppleStation(station, title: title, group: group) }
         if let player = try? await coordinator(for: group) { await updateSelected(player, group: group) }
     }
@@ -889,6 +894,10 @@ final class LocalSystem {
 extension LocalSystem {
     /// Removes one track (1-based) from the selected group's queue, then reloads the queue.
     func removeTrack(_ track: Int, from snapshot: QueueSnapshot) async {
+        guard pendingPlaylist?.group.coordinator.id != snapshot.group.coordinator.id else {
+            notice = "Wait until \(pendingPlaylist?.title ?? "the playlist") finishes loading, then edit the queue."
+            return
+        }
         await run { try await coordinator(for: snapshot.group).removeTrack(track, from: snapshot) }
         if let group = selected, let player = try? await coordinator(for: group) { await updateSelected(player, group: group) }
     }

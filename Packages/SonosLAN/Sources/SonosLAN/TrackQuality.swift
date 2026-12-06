@@ -47,24 +47,38 @@ public struct TrackQuality: Equatable, Sendable {
     }
 }
 
-/// The speaker's local control API on port 1443. Speakers present a certificate from Sonos's own
-/// authority, so the session accepts the certificate only from the host it was asked to reach.
+/// The speaker's local control API on port 1443. Speakers present a certificate from Sonos's own device
+/// authority, which the system does not trust, with the player's hardware ID as its common name. Without
+/// that root to pin, the session accepts a certificate only when its name is the ID of the player the request
+/// is meant for. This stops answers from a different device; it does not stop a deliberate impostor, so
+/// nothing read here may change playback beyond choosing among the household's own account serials.
 enum LocalControlAPI {
     /// The widely used key that players accept for read access to their local API without a Sonos account.
     static let key = "123e4567-e89b-12d3-a456-426655440000"
 
     private final class SpeakerTrust: NSObject, URLSessionTaskDelegate {
+        let expected: String
+        init(expected: String) { self.expected = expected }
+
         func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
             let space = challenge.protectionSpace
             guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust, let trust = space.serverTrust,
-                  space.port == 1443, space.host == task.originalRequest?.url?.host else {
+                  space.port == 1443 else {
                 completionHandler(.performDefaultHandling, nil)
+                return
+            }
+            guard let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first,
+                  let name = SecCertificateCopySubjectSummary(leaf) as String?,
+                  name.caseInsensitiveCompare(expected) == .orderedSame else {
+                completionHandler(.cancelAuthenticationChallenge, nil)
                 return
             }
             completionHandler(.useCredential, URLCredential(trust: trust))
         }
+    }
 
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask,
                         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                         completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
@@ -77,10 +91,18 @@ enum LocalControlAPI {
         config.httpShouldSetCookies = false
         config.urlCache = nil
         config.connectionProxyDictionary = [:]
-        return URLSession(configuration: config, delegate: SpeakerTrust(), delegateQueue: nil)
+        return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
-    static func get(_ path: String, host: String) async throws -> Data {
+    /// The hardware ID a player's certificate names: the 12 characters after `RINCON_`.
+    static func certificateName(playerID: String) -> String? {
+        guard playerID.hasPrefix("RINCON_") else { return nil }
+        let hardware = playerID.dropFirst(7).prefix(12)
+        return hardware.count == 12 ? String(hardware) : nil
+    }
+
+    static func get(_ path: String, host: String, playerID: String) async throws -> Data {
+        guard let expected = certificateName(playerID: playerID) else { throw ProbeError("The speaker ID is invalid.") }
         var components = URLComponents()
         components.scheme = "https"
         components.host = host
@@ -89,7 +111,7 @@ enum LocalControlAPI {
         guard let url = components.url else { throw ProbeError("The speaker address is invalid.") }
         var request = URLRequest(url: url)
         request.setValue(key, forHTTPHeaderField: "X-Sonos-Api-Key")
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: SpeakerTrust(expected: expected))
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw ProbeError("The speaker's control API is unavailable.")
         }
@@ -105,13 +127,13 @@ extension Speaker {
     /// The quality of the track this coordinator's group is playing, or nil when the speaker does not report one.
     public func trackQuality(trackURI: String? = nil) async throws -> TrackQuality? {
         guard reachesControlAPI, let host = location.host, !host.isEmpty else { throw ProbeError("The speaker's control API is unavailable.") }
-        let info = try await LocalControlAPI.get("players/local/info", host: host)
+        let info = try await LocalControlAPI.get("players/local/info", host: host, playerID: id)
         guard let object = try JSONSerialization.jsonObject(with: info) as? [String: Any],
               object["playerId"] as? String == id, let groupID = object["groupId"] as? String,
               let encoded = groupID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])) else {
             throw ProbeError("The speaker did not report its group.")
         }
-        return TrackQuality.parse(playbackMetadata: try await LocalControlAPI.get("groups/\(encoded)/playbackMetadata", host: host),
+        return TrackQuality.parse(playbackMetadata: try await LocalControlAPI.get("groups/\(encoded)/playbackMetadata", host: host, playerID: id),
                                  trackURI: trackURI)
     }
 }

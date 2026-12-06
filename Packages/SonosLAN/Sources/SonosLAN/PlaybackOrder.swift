@@ -172,8 +172,10 @@ extension Speaker {
         if exact.count == 1, let match = exact.first, let metadata = match.resourceMetadata {
             return PlaylistResource(uri: match.uri, metadata: metadata, serviceID: sid)
         }
-        let saved = try await directory("FV:2").items
-        let account = try await appleAccount(serviceID: sid, favorites: saved, playingSerial: nil)
+        async let savedItems = directory("FV:2").items
+        let live = try? await transport()
+        let playing = live.flatMap { AppleAccount.serial(in: $0.trackURI, serviceID: sid) ?? AppleAccount.serial(in: $0.source, serviceID: sid) }
+        let account = try await appleAccount(serviceID: sid, favorites: savedItems, playingSerial: playing)
         let descriptor = account?.descriptor ?? AppleAccount.genericDescriptor(service: service)
         let metadata = """
         <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="\(playlist.objectID)" parentID="-1" restricted="true"><dc:title>\(Element.escaped(title))</dc:title><upnp:class>object.container.playlistContainer</upnp:class><desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">\(Element.escaped(descriptor))</desc></item></DIDL-Lite>

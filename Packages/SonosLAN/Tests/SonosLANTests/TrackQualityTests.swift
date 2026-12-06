@@ -53,4 +53,10 @@ final class TrackQualityTests: XCTestCase {
         XCTAssertEqual(AppleAccount.serial(in: "x-sonosapi-radio:radio%3ara.1?sid=204&flags=28780&sn=14", serviceID: "204"), "14")
         XCTAssertNil(AppleAccount.serial(in: "x-sonosapi-radio:spotify?sid=12&sn=7", serviceID: "204"))
     }
+
+    func testControlAPICertificateNameIsThePlayersHardwareID() {
+        XCTAssertEqual(LocalControlAPI.certificateName(playerID: "RINCON_F0F6C19EB59001400"), "F0F6C19EB590")
+        XCTAssertNil(LocalControlAPI.certificateName(playerID: "RINCON_F0F6"))
+        XCTAssertNil(LocalControlAPI.certificateName(playerID: "F0F6C19EB59001400"))
+    }
 }

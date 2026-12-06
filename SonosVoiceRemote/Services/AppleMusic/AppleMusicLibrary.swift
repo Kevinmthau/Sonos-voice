@@ -398,9 +398,12 @@ extension AppleMusicLibrary {
     nonisolated static func station(songID: String) async throws -> Station? {
         let song: Song?
         if songID.hasPrefix("i.") {
-            var request = MusicLibraryRequest<Song>()
-            request.filter(matching: \.id, equalTo: MusicItemID(songID))
-            song = try await request.response().items.first
+            // Library Song IDs in MusicKit are MediaPlayer persistent IDs, not the i. IDs Sonos uses,
+            // so ask the Apple Music API for the catalog edition of the library song instead.
+            guard let id = songID.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: ".-_"))),
+                  let url = URL(string: "https://api.music.apple.com/v1/me/library/songs/\(id)/catalog") else { return nil }
+            let response = try await MusicDataRequest(urlRequest: URLRequest(url: url)).response()
+            song = try JSONDecoder().decode(MusicItemCollection<Song>.self, from: response.data).first
         } else {
             song = try await MusicCatalogResourceRequest<Song>(matching: \.id, equalTo: MusicItemID(songID)).response().items.first
         }
