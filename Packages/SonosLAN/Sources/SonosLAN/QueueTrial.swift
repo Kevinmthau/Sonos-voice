@@ -183,7 +183,7 @@ extension Speaker {
     /// Lets Sonos open the playlist in one request, removes everything queued before it, and plays it in
     /// Sonos's own shuffle from a random song. The previous queue is not saved and cannot be restored.
     /// Returns nil when Sonos refuses the playlist or adds no songs; the queue then still holds what it had,
-    /// though the room may have switched to its queue.
+    /// and the room is back on the station or input it was playing.
     private func shuffle(_ resource: PlaylistResource, snapshot: QueueSnapshot) async throws -> TransportState? {
         _ = try await currentGroup(snapshot.group)
         try await requireActions(["SetPlayMode", "Seek", "Play", "RemoveTrackRangeFromQueue", "SetAVTransportURI"], for: "AVTransport")
@@ -194,8 +194,19 @@ extension Speaker {
         if avActions.contains("AddMultipleURIsToQueue") { methods.append(.transport) }
         guard !methods.isEmpty else { throw ProbeError("This speaker cannot add a playlist to its queue.") }
         let queueSource = "x-rincon-queue:\(id)#0"
-        if try await transport().source != queueSource {
+        let original = try await transport()
+        let switched = original.source != queueSource
+        if switched {
             _ = try await av("SetAVTransportURI", [("CurrentURI", queueSource), ("CurrentURIMetaData", "")])
+        }
+        // Sonos refused the playlist or added nothing: return the room to its station or input, so the
+        // caller's fallback snapshot, and any restore from it, keeps the room's original source.
+        func refused() async throws -> TransportState? {
+            if switched, !original.source.isEmpty {
+                _ = try await av("SetAVTransportURI", [("CurrentURI", original.source), ("CurrentURIMetaData", original.sourceMetadata)])
+                if original.state == "PLAYING" { _ = try await av("Play", [("Speed", "1")]) }
+            }
+            return nil
         }
         let before = try await directoryPage("Q:0", offset: 0, count: 1)
         var response: Element?
@@ -219,11 +230,11 @@ extension Speaker {
                 break
             } catch let fault as SOAPFault where fault.code == "800" { continue }
         }
-        guard let response else { return nil }
+        guard let response else { return try await refused() }
         let first = try response.number("FirstTrackNumberEnqueued")
         let count = try response.number("NumTracksAdded")
         let length = try response.number("NewQueueLength")
-        guard count > 0 else { return nil }
+        guard count > 0 else { return try await refused() }
         guard first == before.total + 1, length == before.total + count else {
             throw ProbeError("Sonos added the playlist somewhere unexpected. Check the queue in the Sonos app.")
         }

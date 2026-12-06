@@ -129,6 +129,23 @@ final class QueueTrialTests: XCTestCase {
         XCTAssertFalse(fixture.mutations.contains("Play"))
     }
 
+    func testSonosShuffleReturnsToTheRadioWhenSonosRefusesThePlaylist() async throws {
+        let fixture = SpeakerFixture()
+        fixture.source = "x-sonosapi-radio:previous"
+        fixture.state = "PLAYING"
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        let player = try await fixture.connect()
+        let snapshot = try await player.snapshot(fixture.group)
+        let original = fixture.titles
+        let favorites = try await player.applePlaylistFavorites()
+        let favorite = try XCTUnwrap(favorites.first)
+        let state = try await player.shuffleFavorite(favorite, snapshot: snapshot)
+        XCTAssertNil(state)
+        XCTAssertEqual(fixture.titles, original)
+        XCTAssertEqual(fixture.source, "x-sonosapi-radio:previous")
+        XCTAssertEqual(fixture.state, "PLAYING")
+    }
+
     func testFavoriteStartsAndRestoresAnEmptyStoppedRoomWithoutSeekingTrackZero() async throws {
         let fixture = SpeakerFixture()
         fixture.titles = []
