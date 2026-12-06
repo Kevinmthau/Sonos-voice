@@ -372,6 +372,7 @@ final class QueueTrialTests: XCTestCase {
             let rejection = try XCTUnwrap(error as? PlaylistRejectedError)
             XCTAssertEqual(rejection.code, "800")
             XCTAssertEqual(rejection.songCount, 0)
+            XCTAssertEqual(rejection.reason, .noSongList)
         }
         XCTAssertEqual(fixture.source, "x-sonosapi-radio:station")
         XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")
@@ -472,13 +473,13 @@ final class QueueTrialTests: XCTestCase {
         let favorites = try await player.applePlaylistFavorites()
         let tracks = playlistTracks()
         let original = fixture.titles
-        let skipped = try await SongRefusal.$retryDelays.withValue([0, 0, 0]) {
+        let result = try await SongRefusal.$retryDelays.withValue([0, 0, 0]) {
             try await player.playFavorite(try XCTUnwrap(favorites.first), order: .reverse, fallbackTracks: tracks, file: file)
         }
         // Each refused song is tried alone through both services. The first is retried three times
         // before it is left out; once one song is left out, the next is retried only once.
         XCTAssertEqual(fixture.trackBatchSizes, [16, 2, 1, 1, 1, 1, 1, 1, 1])
-        XCTAssertEqual(skipped, tracks.suffix(2).map(\.title))
+        XCTAssertEqual(result, PlaylistLoadResult(skipped: tracks.suffix(2).map(\.title)))
         XCTAssertEqual(fixture.titles, original + tracks.prefix(16).map { $0.identifiers.first! })
         XCTAssertEqual(fixture.state, "PLAYING")
         XCTAssertEqual(fixture.track, original.count + 1)
@@ -497,11 +498,14 @@ final class QueueTrialTests: XCTestCase {
         let favorites = try await player.applePlaylistFavorites()
         let tracks = (1...22).map { ApplePlaylistTrack(identifiers: [String($0)], title: "Song \($0)", artist: "An artist") }
         let original = fixture.titles
-        let skipped = try await SongRefusal.$retryDelays.withValue([0, 0, 0]) {
+        let result = try await SongRefusal.$retryDelays.withValue([0, 0, 0]) {
             try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: tracks, file: file)
         }
-        // Songs 17-21 are refused in a row. The first 16 keep playing, and 17-22 are reported as left out.
-        XCTAssertEqual(skipped, tracks.suffix(6).map(\.title))
+        // Songs 17-21 are refused in a row. The first 16 keep playing. Song 22 was never sent,
+        // so it is reported apart from the refused songs.
+        XCTAssertEqual(result.skipped, tracks[16..<21].map(\.title))
+        XCTAssertEqual(result.notAttempted, ["Song 22"])
+        XCTAssertEqual(PlaylistLoadResult.stopLimit, 5)
         XCTAssertEqual(fixture.titles, original + tracks.prefix(16).map { $0.identifiers.first! })
         XCTAssertEqual(fixture.state, "PLAYING")
         XCTAssertEqual(fixture.track, original.count + 1)
@@ -642,8 +646,8 @@ final class QueueTrialTests: XCTestCase {
         var tracks = addressable
         tracks.insert(ApplePlaylistTrack(identifiers: ["local-file"], title: "Local", artist: "Unknown"), at: 3)
         let original = fixture.titles
-        let skipped = try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: tracks, file: file)
-        XCTAssertEqual(skipped, ["Local"])
+        let result = try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: tracks, file: file)
+        XCTAssertEqual(result, PlaylistLoadResult(skipped: ["Local"]))
         XCTAssertEqual(fixture.trackBatchSizes, [16, 2])
         XCTAssertEqual(fixture.titles, original + addressable.map { $0.identifiers.first! })
         try await player.restore(file: file)
@@ -660,10 +664,47 @@ final class QueueTrialTests: XCTestCase {
         do {
             try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: tracks, file: file)
             XCTFail("Played a playlist with no addressable song")
-        } catch { XCTAssertEqual((error as? PlaylistRejectedError)?.songCount, tracks.count) }
+        } catch {
+            let rejection = try XCTUnwrap(error as? PlaylistRejectedError)
+            XCTAssertEqual(rejection.songCount, tracks.count)
+            XCTAssertEqual(rejection.reason, .noAddressableSongs)
+        }
         XCTAssertTrue(fixture.trackBatchSizes.isEmpty)
         XCTAssertTrue(fixture.mutations.isEmpty)
         XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testFavoriteWithoutAnAccountDescriptorIsRefusedForThatReason() async throws {
+        let fixture = SpeakerFixture()
+        fixture.rejectedAppends = ["AddURI", "AddMultipleURIsToQueue"]
+        fixture.favoriteDescriptor = ""
+        let (player, file) = try await setupTrial(fixture)
+        let favorites = try await player.applePlaylistFavorites()
+        let tracks = playlistTracks()
+        do {
+            try await player.playFavorite(try XCTUnwrap(favorites.first), order: .original, fallbackTracks: tracks, file: file)
+            XCTFail("Played a playlist whose favorite cannot address its songs")
+        } catch {
+            // Every song is addressable, so the message must not blame Apple Music's song IDs.
+            let rejection = try XCTUnwrap(error as? PlaylistRejectedError)
+            XCTAssertEqual(rejection.songCount, tracks.count)
+            XCTAssertEqual(rejection.reason, .unusableReference)
+        }
+        XCTAssertTrue(fixture.trackBatchSizes.isEmpty)
+        XCTAssertFalse(TrialFile.needsRestore(file))
+    }
+
+    func testAddressableSongsMatchTheSongsLoadedOneAtATime() {
+        func track(_ ids: Set<String>) -> ApplePlaylistTrack { ApplePlaylistTrack(identifiers: ids, title: "", artist: "") }
+        XCTAssertTrue(track(["1440833098"]).isAddressable)
+        XCTAssertTrue(track(["i.AbC-12_x"]).isAddressable)
+        XCTAssertTrue(track(["1440833098", "i.A", "i.B"]).isAddressable)
+        XCTAssertFalse(track([]).isAddressable)
+        XCTAssertFalse(track(["local-file"]).isAddressable)
+        XCTAssertFalse(track(["0123"]).isAddressable)
+        XCTAssertFalse(track(["1", "2"]).isAddressable)
+        XCTAssertFalse(track(["i.A", "i.B"]).isAddressable)
+        XCTAssertFalse(track(["i.", "i.a b"]).isAddressable)
     }
 
     func testAVTransportOnlyAppendKeepsRestoreEvidence() async throws {

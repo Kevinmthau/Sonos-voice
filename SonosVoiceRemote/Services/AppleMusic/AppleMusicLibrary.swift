@@ -244,15 +244,25 @@ final class AppleMusicLibrary {
     }
 
     /// Explains why Sonos refused a playlist and why the app could not add its songs one at a time instead.
-    static func rejectionMessage(title: String, code: String, songCount: Int) -> String {
-        let start = "Sonos could not open “\(title)” (error \(code)), and the app could not add its songs one at a time instead."
-        if MusicAuthorization.currentStatus != .authorized {
+    /// fromFavorite says whether the playlist was started from a Sonos favorite rather than from Library → Playlists.
+    static func rejectionMessage(title: String, rejection: PlaylistRejectedError, fromFavorite: Bool,
+                                 authorized: Bool = MusicAuthorization.currentStatus == .authorized) -> String {
+        let start = "Sonos could not open “\(title)” (error \(rejection.code)), and the app could not add its songs one at a time instead."
+        if !authorized, rejection.reason == .noSongList {
             return start + " Connect Apple Music in Music so the app can read the playlist’s songs, then try again."
         }
-        if songCount == 0 {
-            return start + " This iPhone could not read the playlist’s songs from Apple Music. Check that this iPhone and Sonos use the same Apple Account, or open the playlist from Library → Playlists in Music."
+        switch rejection.reason {
+        case .noSongList:
+            if fromFavorite {
+                return start + " This iPhone could not read the playlist’s songs from Apple Music. Check that this iPhone and Sonos use the same Apple Account, or open the playlist from Library → Playlists in Music."
+            }
+            return start + " This iPhone could not read the playlist’s songs from Apple Music. Check that the playlist opens in Music, then try again."
+        case .noAddressableSongs:
+            let songs = rejection.songCount == 1 ? "its song" : "any of its \(rejection.songCount) songs"
+            return start + " Apple Music could not identify \(songs)."
+        case .unusableReference:
+            return start + " Sonos did not supply the account details needed to add songs one at a time. Check that the playlist plays with the linked account in the Sonos app."
         }
-        return start + " Apple Music could not identify any of its \(songCount) songs."
     }
 
     static func identifiers(_ playlist: Playlist) -> Set<String> {

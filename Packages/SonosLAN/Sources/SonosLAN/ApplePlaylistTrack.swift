@@ -11,6 +11,23 @@ public struct ApplePlaylistTrack: Codable, Sendable {
         self.title = title
         self.artist = artist
     }
+
+    /// Whether the controller can ask Sonos for this song by itself: it has exactly one numeric catalog ID,
+    /// or else exactly one valid library ID. Entries that fail this are left out of a song-by-song load.
+    public var isAddressable: Bool { sonosKey != nil }
+
+    /// The percent-encoded Sonos item key for this song, or nil when it is not addressable.
+    var sonosKey: String? {
+        let catalog = identifiers.filter { $0.first != "0" && !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
+        if catalog.count == 1, let id = catalog.first { return "song%3a" + id }
+        let library = identifiers.filter {
+            $0.hasPrefix("i.") && $0.count > 2 && $0.dropFirst(2).utf8.allSatisfy {
+                (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45, 95].contains($0)
+            }
+        }
+        if library.count == 1, let id = library.first { return "librarytrack%3a" + id }
+        return nil
+    }
 }
 
 struct AppleTrackResource {
@@ -44,16 +61,7 @@ extension PlaylistResource {
         var unidentified: [String] = []
         result.reserveCapacity(entries.count)
         for entry in entries {
-            let catalog = entry.identifiers.filter { $0.first != "0" && !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
-            let library = entry.identifiers.filter {
-                $0.hasPrefix("i.") && $0.count > 2 && $0.dropFirst(2).utf8.allSatisfy {
-                    (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [45, 95].contains($0)
-                }
-            }
-            let key: String
-            if catalog.count == 1, let id = catalog.first { key = "song%3a" + id }
-            else if library.count == 1, let id = library.first { key = "librarytrack%3a" + id }
-            else {
+            guard let key = entry.sonosKey else {
                 unidentified.append(entry.title)
                 continue
             }

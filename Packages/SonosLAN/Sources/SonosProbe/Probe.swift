@@ -81,10 +81,15 @@ enum Probe {
             case "play-favorite":
                 let matches = try await player.applePlaylistFavorites().filter { $0.title == options["--playlist"] }
                 guard matches.count == 1, let favorite = matches.first else { throw ProbeError("No unique native playlist favorite matches this title.") }
-                let skipped = try await player.playFavorite(favorite, order: favoriteOrder == "reverse" ? .reverse : .original,
-                                                            fallbackTracks: tracks, file: file)
+                let result = try await player.playFavorite(favorite, order: favoriteOrder == "reverse" ? .reverse : .original,
+                                                           fallbackTracks: tracks, file: file)
                 print("Verified the playlist range and speaker playback.")
-                if !skipped.isEmpty { print("Skipped \(skipped.count) unavailable songs: \(skipped.joined(separator: "; "))") }
+                if !result.skipped.isEmpty {
+                    print("Skipped \(result.skipped.count) unavailable songs: \(result.skipped.joined(separator: "; "))")
+                }
+                if !result.notAttempted.isEmpty {
+                    print("Stopped adding songs after Sonos refused \(PlaylistLoadResult.stopLimit) in a row; \(result.notAttempted.count) songs were not added: \(result.notAttempted.joined(separator: "; "))")
+                }
             case "reverse":
                 try await player.reverse(file: file)
                 print("Verified reversed order and speaker playback.")

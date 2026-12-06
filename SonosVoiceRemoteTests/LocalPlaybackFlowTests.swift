@@ -186,6 +186,60 @@ final class LocalPlaybackFlowTests: XCTestCase {
         XCTAssertTrue(speaker.mutations.isEmpty)
     }
 
+    func testPlaylistMessagesCountSongsAndNameWhatFailed() throws {
+        let id = try XCTUnwrap(ApplePlaylistID("p.mix"))
+        let library = LocalPlaylist.library(id, title: "Mix", musicID: id.value)
+        let tracks = [ApplePlaylistTrack(identifiers: ["101"], title: "One", artist: ""),
+                      ApplePlaylistTrack(identifiers: ["local-file"], title: "Local", artist: ""),
+                      ApplePlaylistTrack(identifiers: [], title: "Gone", artist: "")]
+        let playback = try PlaylistPlayback(source: library, mode: .original, tracks: tracks, positions: [0, 1, 2])
+        // An ID the speaker cannot address counts as unidentified, like a missing one.
+        XCTAssertTrue(playback.fallbackMessage.contains("load the 1 tracks Apple Music identified in the same order and skip 2"), playback.fallbackMessage)
+        XCTAssertFalse(playback.isFavorite)
+
+        XCTAssertNil(PlaylistPlayback.skippedNotice(PlaylistLoadResult(), playlist: "Mix"))
+        let skipped = try XCTUnwrap(PlaylistPlayback.skippedNotice(PlaylistLoadResult(skipped: ["Gone"]), playlist: "Mix"))
+        XCTAssertEqual(skipped, "“Mix” is playing without 1 song that Apple Music or Sonos could not supply: “Gone”.")
+        let stopped = try XCTUnwrap(PlaylistPlayback.skippedNotice(
+            PlaylistLoadResult(skipped: ["A", "B", "C", "D", "E"], notAttempted: ["F", "G"]), playlist: "Mix"))
+        XCTAssertTrue(stopped.contains("without 5 songs"), stopped)
+        XCTAssertTrue(stopped.contains("stopped adding songs after Sonos refused 5 in a row; 2 songs after that were not added"), stopped)
+        XCTAssertFalse(stopped.contains("“F”"), stopped)
+
+        func message(_ reason: PlaylistRejectedError.Reason, count: Int, favorite: Bool) -> String {
+            AppleMusicLibrary.rejectionMessage(title: "Mix", rejection: PlaylistRejectedError(code: "800", songCount: count, reason: reason),
+                                               fromFavorite: favorite, authorized: true)
+        }
+        XCTAssertTrue(message(.noSongList, count: 0, favorite: true).contains("Library → Playlists"))
+        XCTAssertFalse(message(.noSongList, count: 0, favorite: false).contains("Library → Playlists"))
+        XCTAssertTrue(message(.noAddressableSongs, count: 3, favorite: true).contains("could not identify any of its 3 songs"))
+        let reference = message(.unusableReference, count: 3, favorite: true)
+        XCTAssertFalse(reference.contains("identify"), reference)
+        XCTAssertTrue(reference.contains("account details"), reference)
+    }
+
+    func testDateOrderExplainsUnreadableAddedDatesWithoutOfferingAFallback() async throws {
+        let speaker = SpeakerFixture()
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(speaker.host, forKey: "localSonos.seed")
+        let system = LocalSystem(defaults: defaults, session: speaker.session(),
+                                 backupDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(suite))
+        await system.discover()
+        do {
+            _ = try await system.appleVoicePlaylist("saved playlist newest first", roomID: speaker.playerID,
+                                                    libraryEntries: { _ in throw ProbeError("Sonos can still try to open the playlist.") },
+                                                    libraryPlaylists: { [] })
+            XCTFail("Prepared a date order without dates")
+        } catch {
+            XCTAssertFalse(error.localizedDescription.contains("Sonos can still try"), error.localizedDescription)
+            XCTAssertTrue(error.localizedDescription.contains("newest first"), error.localizedDescription)
+        }
+        XCTAssertNil(system.confirmation)
+        XCTAssertTrue(speaker.mutations.isEmpty)
+    }
+
     func testGroupedPlaylistChecksTheOriginalInputBeforeMovingRooms() async throws {
         let study = SpeakerFixture(playerID: "RINCON_STUDY", name: "Study")
         let den = SpeakerFixture(playerID: "RINCON_DEN", name: "Den")
