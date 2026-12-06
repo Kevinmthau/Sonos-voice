@@ -733,7 +733,7 @@ final class QueueTrialTests: XCTestCase {
                 withUnsafeCurrentTask { $0?.cancel() }
             }
         }
-        do { try await run.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+        do { _ = try await run.value; XCTFail("Expected cancellation") } catch is CancellationError {}
         XCTAssertEqual(fixture.trackBatchSizes, [16])
         XCTAssertEqual(fixture.titles, ["A", "B", "A", "D"])
         XCTAssertEqual(fixture.state, "PAUSED_PLAYBACK")

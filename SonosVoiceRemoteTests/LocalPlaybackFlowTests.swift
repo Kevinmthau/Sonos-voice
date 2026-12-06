@@ -357,7 +357,23 @@ final class LocalPlaybackFlowTests: XCTestCase {
                                      positions: Array(tracks.indices), order: .original, preferredFavorite: favorite)
         let request = try XCTUnwrap(system.confirmation)
         system.confirmation = nil
-        let playing = Task { await system.execute(request) }
+        // Record the state in the same main-actor step that finishes the first window. The background
+        // loader starts the next window 20 ms later, which a slow machine could otherwise see first.
+        struct FirstWindow {
+            let notice: String?
+            let progress: PlaylistLoadProgress?
+            let state: String?
+            let queued: Int
+            let pending: PendingPlaylist?
+            let busy: Bool
+            let screenKeptAwake: Bool
+        }
+        let playing = Task {
+            await system.execute(request)
+            return FirstWindow(notice: system.notice, progress: system.playlistProgress, state: system.transport?.state,
+                               queued: speaker.titles.count, pending: system.pendingPlaylist, busy: system.busy,
+                               screenKeptAwake: UIApplication.shared.isIdleTimerDisabled)
+        }
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
         while system.playlistProgress == nil, ContinuousClock.now < deadline { await Task.yield() }
         let progress = try XCTUnwrap(system.playlistProgress)
@@ -375,16 +391,16 @@ final class LocalPlaybackFlowTests: XCTestCase {
         XCTAssertEqual(system.transport?.state, "PLAYING")
         await system.send(.pause)
         XCTAssertTrue(system.busy)
-        await playing.value
-        XCTAssertNil(system.notice)
-        XCTAssertNil(system.playlistProgress)
-        XCTAssertEqual(system.transport?.state, "PAUSED_PLAYBACK")
+        let first = await playing.value
+        XCTAssertNil(first.notice)
+        XCTAssertNil(first.progress)
+        XCTAssertEqual(first.state, "PAUSED_PLAYBACK")
         // Only the first 100 songs are queued. The rest waits for the listener.
-        XCTAssertEqual(speaker.titles.count, 4 + 100)
-        let pending = try XCTUnwrap(system.pendingPlaylist)
+        XCTAssertEqual(first.queued, 4 + 100)
+        let pending = try XCTUnwrap(first.pending)
         XCTAssertEqual(pending.next.remaining, tracks.count - 100)
-        XCTAssertFalse(system.busy)
-        XCTAssertTrue(UIApplication.shared.isIdleTimerDisabled)
+        XCTAssertFalse(first.busy)
+        XCTAssertTrue(first.screenKeptAwake)
         // The rest is added a window at a time straight away, without moving playback.
         let finished = ContinuousClock.now.advanced(by: .seconds(15))
         while system.pendingPlaylist != nil, ContinuousClock.now < finished { try await Task.sleep(for: .milliseconds(20)) }
