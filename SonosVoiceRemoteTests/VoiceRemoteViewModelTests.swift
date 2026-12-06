@@ -90,6 +90,7 @@ final class VoiceRemoteViewModelTests: XCTestCase {
 
         XCTAssertNil(viewModel.parsedIntent)
         XCTAssertEqual(viewModel.statusText, "Cloud transcription unavailable.")
+        XCTAssertTrue(viewModel.debugLog.contains { $0.contains("Transcription stopped. Cloud transcription unavailable.") })
     }
 
     func testDeferredTranscriptionBlocksNewRecordingUntilUploadFinishes() async {
@@ -662,7 +663,7 @@ private actor TestSonosController: SonosControlling {
     private var setVolumeCallCount = 0
     private var playEverywhereCallCount = 0
     private var groupEverywhereCallCount = 0
-    private var nextDiscoveryDelay: (@MainActor () async -> Void)?
+    private var nextDiscoveryDelay: (@MainActor () async throws -> Void)?
     private let pauseDelay: Duration
     private let onDiscovery: (@Sendable () -> Void)?
     private let playEverywhereError: SonosControllerError?
@@ -698,7 +699,7 @@ private actor TestSonosController: SonosControlling {
         rooms = updated
     }
 
-    func delayNextDiscovery(_ delay: @escaping @MainActor () async -> Void) {
+    func delayNextDiscovery(_ delay: @escaping @MainActor () async throws -> Void) {
         nextDiscoveryDelay = delay
     }
 
@@ -735,7 +736,7 @@ private actor TestSonosController: SonosControlling {
         let response = rooms.sorted { $0.name < $1.name }
         if let delay = nextDiscoveryDelay {
             nextDiscoveryDelay = nil
-            await delay()
+            try await delay()
         } else {
             try await Task.sleep(for: .milliseconds(120))
         }
@@ -1158,6 +1159,92 @@ extension VoiceRoutingRegressionTests {
         await refresh.value
         XCTAssertEqual(model.rooms.first?.isPlaying, false)
         XCTAssertTrue(model.statusText.contains("paused Office"))
+    }
+
+    func testConfirmedPauseReportsFailedReadbackAndKeepsLastKnownRooms() async {
+        let office = SonosRoom(name: "Office", isPlaying: true)
+        let cloud = TestSonosController(seedRooms: [office])
+        let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: cloud,
+                                         musicPlaybackService: TestMusicPlaybackService(), intentParser: IntentParser())
+        await model.refreshRooms()
+        let reading = expectation(description: "An older room refresh is pending")
+        var finishReading: CheckedContinuation<Void, Never>?
+        await cloud.delayNextDiscovery { await withCheckedContinuation { finishReading = $0; reading.fulfill() } }
+        let oldRead = Task { await model.refreshRooms() }
+        await fulfillment(of: [reading], timeout: 2)
+        await cloud.delayNextDiscovery { throw SonosControllerError.transportFailure("Speaker lookup timed out.") }
+        await model.executeManual(.pause)
+        finishReading?.resume()
+        await oldRead.value
+
+        let actual = await cloud.currentRooms()
+        XCTAssertEqual(actual.first?.isPlaying, false)
+        XCTAssertEqual(model.selectedRoom, office)
+        XCTAssertEqual(model.statusText, "Test Sonos paused Office. The latest room status is unavailable. Speaker lookup timed out.")
+    }
+
+    func testFailedSpotifyReadbackAppliesConfirmedTrackOnlyToCurrentGroupMembers() async throws {
+        let kitchen = SonosRoom(name: "Kitchen", playerID: "kitchen", groupID: "first", householdID: "home")
+        let office = SonosRoom(name: "Office", playerID: "office", groupID: "second", householdID: "home")
+        let cloud = TestSonosController(seedRooms: [kitchen, office])
+        let music = TestMusicPlaybackService()
+        let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: cloud,
+                                         musicPlaybackService: music, intentParser: IntentParser())
+        await model.refreshRooms()
+        model.updateSelectedRoom(id: kitchen.id)
+        let movedOffice = SonosRoom(name: "Office", playerID: "office", groupID: "detached", householdID: "home", currentContent: "Office radio")
+        let cabin = SonosRoom(name: "Cabin", playerID: "cabin", groupID: "everywhere", householdID: "vacation", currentContent: "Cabin radio")
+        music.beforePlayback = { [weak model] in
+            guard var groupedKitchen = await cloud.currentRooms().first(where: { $0.id == kitchen.id }) else {
+                return XCTFail("The grouped readback was missing Kitchen")
+            }
+            groupedKitchen.volume = 47
+            await cloud.replaceDiscoveredRooms([groupedKitchen, movedOffice, cabin])
+            await model?.refreshRooms()
+            model?.updateSelectedRoom(id: cabin.id)
+            await cloud.delayNextDiscovery { throw SonosControllerError.transportFailure("Speaker lookup timed out.") }
+        }
+        await model.processTranscript("play jazz everywhere on Spotify")
+
+        let updated = try XCTUnwrap(model.rooms.first { $0.id == kitchen.id })
+        XCTAssertEqual(updated.volume, 47)
+        XCTAssertEqual(updated.currentContent, "So What - Miles Davis")
+        XCTAssertTrue(updated.isPlaying)
+        XCTAssertEqual(model.rooms.first { $0.id == office.id }, movedOffice)
+        XCTAssertEqual(model.selectedRoom, cabin)
+        XCTAssertTrue(model.statusText.contains("Grouped all rooms. Playing So What"))
+        XCTAssertTrue(model.statusText.contains("The latest room status is unavailable. Speaker lookup timed out."))
+    }
+
+    func testSupersededReadbackFailureKeepsNewerRoomStatus() async {
+        let office = SonosRoom(name: "Office", playerID: "office", householdID: "home")
+        let cloud = TestSonosController(seedRooms: [office])
+        let music = TestMusicPlaybackService()
+        let model = VoiceRemoteViewModel(speechRecognizer: TestSpeechRecognizer(), sonosController: cloud,
+                                         musicPlaybackService: music, intentParser: IntentParser())
+        await model.refreshRooms()
+        let reading = expectation(description: "The post-command readback started")
+        var finishReading: CheckedContinuation<Void, Never>?
+        music.beforePlayback = { [weak model] in
+            await model?.refreshRooms()
+            await cloud.delayNextDiscovery {
+                await withCheckedContinuation { finishReading = $0; reading.fulfill() }
+                throw SonosControllerError.transportFailure("Old read failed.")
+            }
+        }
+        let command = Task { await model.processTranscript("play jazz everywhere on Spotify") }
+        await fulfillment(of: [reading], timeout: 2)
+        let changed = SonosRoom(name: "Office", playerID: "office", groupID: "new", householdID: "home", currentContent: "Office radio")
+        await cloud.replaceDiscoveredRooms([changed])
+        await model.refreshRooms()
+        let newerStatus = model.statusText
+        finishReading?.resume()
+        await command.value
+
+        XCTAssertEqual(model.selectedRoom, changed)
+        XCTAssertEqual(model.statusText, newerStatus)
+        XCTAssertTrue(model.debugLog.contains { $0.contains("Grouped all rooms. Playing So What") })
+        XCTAssertFalse(model.debugLog.contains { $0.contains("Old read failed.") })
     }
 
     func testCloudFallbackRetainsLocalPlayerOrRequiresASelection() async throws {

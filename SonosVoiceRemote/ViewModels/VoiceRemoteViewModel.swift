@@ -72,7 +72,7 @@ final class VoiceRemoteViewModel: ObservableObject {
             .sink { [weak self] notification in
                 guard let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                       type == AVAudioSession.InterruptionType.began.rawValue else { return }
-                self?.cancelRecording(message: "Recording interrupted. Record the command again.")
+                self?.cancelRecording(reason: "Recording interrupted. Record the command again.")
             }
     }
 
@@ -161,31 +161,36 @@ final class VoiceRemoteViewModel: ObservableObject {
         applyConnectionState(state)
     }
 
-    func refreshRooms() async {
-        await refreshRooms(applying: nil)
+    private enum RoomRefreshResult {
+        case refreshed
+        case unavailable(String)
+        case superseded
     }
 
-    private func refreshRooms(applying confirmedPlayback: SpotifyPlaybackUpdate?) async {
-        let refresh = UUID()
+    func refreshRooms() async {
+        _ = await refreshRooms(id: UUID(), applying: nil)
+    }
+
+    private func refreshRooms(id refresh: UUID, applying confirmedPlayback: SpotifyPlaybackUpdate?) async -> RoomRefreshResult {
         roomRefreshID = refresh
         playbackDuringRoomRefresh = confirmedPlayback.map { [$0] } ?? []
         defer {
             if roomRefreshID == refresh { playbackDuringRoomRefresh = nil }
         }
         let state = await connectionCoordinator.sonosConnectionState()
-        guard refresh == roomRefreshID else { return }
+        guard refresh == roomRefreshID else { return .superseded }
         applyConnectionState(state, updateStatus: false)
 
         guard state.isReady else {
             replaceRooms([])
             statusText = state.detail
             appendLog(state.detail)
-            return
+            return .unavailable(state.detail)
         }
 
         do {
             var discoveredRooms = try await connectionCoordinator.discoverRooms()
-            guard refresh == roomRefreshID else { return }
+            guard refresh == roomRefreshID else { return .superseded }
             for playback in playbackDuringRoomRefresh ?? [] { playback.apply(to: &discoveredRooms) }
             replaceRooms(discoveredRooms)
 
@@ -196,10 +201,14 @@ final class VoiceRemoteViewModel: ObservableObject {
                 statusText = "The selected speaker is unavailable. Choose a room."
             }
             appendLog(statusText)
+            return .refreshed
         } catch {
-            guard refresh == roomRefreshID else { return }
+            guard refresh == roomRefreshID else { return .superseded }
+            // Preserve confirmed tracks only for players still displayed in the same group.
+            for playback in playbackDuringRoomRefresh ?? [] { playback.apply(to: &rooms) }
             statusText = error.localizedDescription
             appendLog("Room discovery failed: \(error.localizedDescription)")
+            return .unavailable(error.localizedDescription)
         }
     }
 
@@ -406,8 +415,9 @@ final class VoiceRemoteViewModel: ObservableObject {
         }
     }
 
-    func cancelRecording(message: String = "Voice command canceled.") {
+    func cancelRecording(reason: String? = nil) {
         guard recording != nil else { return }
+        if let reason { appendLog("\(isTranscribing ? "Transcription" : "Recording") stopped. \(reason)") }
         recording = nil
         waitingForActiveScene = false
         transcriptionTask?.cancel()
@@ -417,7 +427,7 @@ final class VoiceRemoteViewModel: ObservableObject {
         isTranscribing = false
         transcript = ""
         parsedIntent = nil
-        statusText = message
+        statusText = reason ?? "Voice command canceled."
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
@@ -439,7 +449,7 @@ final class VoiceRemoteViewModel: ObservableObject {
             permissionState = state
         }
         guard permissionState == .granted else {
-            cancelRecording(message: permissionState.statusMessage)
+            cancelRecording(reason: permissionState.statusMessage)
             return
         }
         // iOS can return permission before dismissing its prompt. Resume only on this same screen.
@@ -468,14 +478,14 @@ final class VoiceRemoteViewModel: ObservableObject {
                 onError: { [weak self] message in
                     Task { @MainActor in
                         guard let self, self.recording?.id == session.id else { return }
-                        self.cancelRecording(message: message)
+                        self.cancelRecording(reason: message)
                     }
                 }
             )
             isRecording = true
             appendLog("Speech recognition started with \(speechRecognizer.sourceDescription).")
         } catch {
-            cancelRecording(message: error.localizedDescription)
+            cancelRecording(reason: error.localizedDescription)
         }
     }
 
@@ -498,11 +508,11 @@ final class VoiceRemoteViewModel: ObservableObject {
             }
         } catch {
             guard recording?.id == session.id else { return }
-            cancelRecording(message: error.localizedDescription)
+            cancelRecording(reason: error.localizedDescription)
             return
         }
         guard selectedRoom?.id == session.roomID, selectedRoom?.householdID == session.householdID else {
-            cancelRecording(message: "The selected room changed. Record the command again.")
+            cancelRecording(reason: "The selected room changed. Record the command again.")
             return
         }
         recording = nil
@@ -545,11 +555,25 @@ final class VoiceRemoteViewModel: ObservableObject {
             )
             let spotifyState = voiceCommandCoordinator.takePendingSpotifyConnectionState()
             guard generation == connectionGeneration else { return }
+            if let spotifyState {
+                applySpotifyConnectionState(spotifyState, updateStatus: false)
+            }
+            var message = result.message
             let overlap = refresh != roomRefreshID || rooms != sourceRooms || playbackDuringRoomRefresh != nil
             if overlap, !result.updatedRooms.isEmpty {
                 // Grouping or transport may have changed the speakers after the earlier read.
-                await refreshRooms(applying: result.spotifyPlayback)
+                let readback = UUID()
+                let outcome = await refreshRooms(id: readback, applying: result.spotifyPlayback)
                 guard generation == connectionGeneration else { return }
+                switch readback == roomRefreshID ? outcome : .superseded {
+                case .refreshed:
+                    break
+                case .unavailable(let detail):
+                    message += " The latest room status is unavailable. \(detail)"
+                case .superseded:
+                    appendLog(message)
+                    return
+                }
             } else {
                 if !result.updatedRooms.isEmpty { replaceRooms(result.updatedRooms) }
                 if let playback = result.spotifyPlayback {
@@ -557,11 +581,8 @@ final class VoiceRemoteViewModel: ObservableObject {
                     playbackDuringRoomRefresh?.append(playback)
                 }
             }
-            if let spotifyState {
-                applySpotifyConnectionState(spotifyState, updateStatus: false)
-            }
-            statusText = result.message
-            appendLog(result.message)
+            statusText = message
+            appendLog(message)
         } catch {
             guard generation == connectionGeneration else { return }
             statusText = error.localizedDescription
