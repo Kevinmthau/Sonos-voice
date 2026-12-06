@@ -32,6 +32,7 @@ struct MusicLibraryView: View {
                     }
                 } else if let searchError { Text(searchError) } else { ProgressView("Searching Apple Music…") }
             } else {
+                NowPlayingSection()
                 if !local.favorites.isEmpty { favoriteSection(local.favorites) }
                 if library.authorization == .authorized {
                     Section("Library") {
@@ -119,14 +120,112 @@ struct MusicLabel: View {
     let subtitle: String?
     let art: URL?
     let icon: String
+    /// Marks the track the selected room is playing.
+    var playing = false
     var body: some View {
         HStack(spacing: 12) {
             ArtworkTile(url: art, icon: icon).frame(width: 48, height: 48)
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.headline)
+                Text(title).font(.headline).foregroundStyle(playing ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
                 if let subtitle, !subtitle.isEmpty { Text(subtitle).font(.subheadline).foregroundStyle(.secondary) }
             }
+            if playing {
+                Spacer(minLength: 0)
+                PlayingIndicator()
+            }
         }.padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(playing ? "Now playing" : "")
+    }
+}
+
+/// The animated speaker shown beside the track the selected room is playing.
+struct PlayingIndicator: View {
+    @Environment(LocalSystem.self) private var local
+    var body: some View {
+        Image(systemName: "speaker.wave.2.fill")
+            .foregroundStyle(.tint)
+            .symbolEffect(.variableColor.iterative, isActive: local.isPlaying)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The stream format the speaker reports, such as "Lossless 16-bit/44.1 kHz".
+struct QualityBadge: View {
+    let quality: TrackQuality
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: quality.immersive ? "airpodspro" : "waveform")
+            Text(quality.label).fontWeight(.semibold)
+            if let detail = quality.detail { Text(detail).foregroundStyle(.secondary) }
+        }
+        .font(.caption2)
+        .lineLimit(1)
+        .padding(.horizontal, 7).padding(.vertical, 3)
+        .background(.quaternary, in: Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Stream quality: " + [quality.label, quality.detail].compactMap { $0 }.joined(separator: ", "))
+    }
+}
+
+/// Starts an Apple Music station in the selected room. The room's queue is kept.
+struct StationButton: View {
+    @Environment(LocalSystem.self) private var local
+    @Environment(AppleMusicLibrary.self) private var library
+    var label = "Create Station"
+    /// What the station is based on, for the message when Apple Music has none.
+    let subject: String
+    let resolve: @Sendable () async throws -> Station?
+    @State private var working = false
+
+    var body: some View {
+        Button { Task { await start() } } label: {
+            HStack {
+                Label(label, systemImage: "dot.radiowaves.left.and.right")
+                if working { Spacer(); ProgressView() }
+            }
+        }
+        .disabled(working || local.busy || local.selected == nil || !local.online || library.authorization != .authorized)
+    }
+
+    private func start() async {
+        working = true
+        defer { working = false }
+        do {
+            guard let station = try await resolve(), let id = AppleStationID(station.id.rawValue) else {
+                local.notice = "Apple Music has no station for \(subject)."
+                return
+            }
+            await local.playStation(id, title: station.name)
+        } catch { local.notice = error.localizedDescription }
+    }
+}
+
+/// The selected room's current track, with its stream quality and a station built from it.
+private struct NowPlayingSection: View {
+    @Environment(LocalSystem.self) private var local
+    var body: some View {
+        if let group = local.selected, let title = local.title {
+            Section("Now playing in \(local.selectedMember?.name ?? group.name)") {
+                HStack(spacing: 12) {
+                    ArtworkTile(url: local.artwork, icon: "hifispeaker").frame(width: 56, height: 56)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(title).font(.headline).lineLimit(2)
+                        if let artist = local.artist, !artist.isEmpty {
+                            Text(artist).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        if let quality = local.trackQuality { QualityBadge(quality: quality) }
+                    }
+                    Spacer(minLength: 0)
+                    if local.isPlaying { PlayingIndicator() }
+                }
+                if let id = local.playingSongID {
+                    StationButton(label: "Create Station from This Song", subject: title) {
+                        try await AppleMusicLibrary.station(songID: id)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -301,7 +400,8 @@ private struct PlaylistDetail: View {
                 Section("\(preview.count) tracks") {
                     ForEach(positions, id: \.self) { index in
                         let song = preview[index]
-                        MusicLabel(title: song.track.title, subtitle: song.track.artist, art: song.artwork?.url(width: 96, height: 96), icon: "music.note")
+                        MusicLabel(title: song.track.title, subtitle: song.track.artist, art: song.artwork?.url(width: 96, height: 96), icon: "music.note",
+                                   playing: local.playingSongID.map(song.track.identifiers.contains) == true)
                     }
                 }
             } else if source != nil && !loading && error == nil { Text("Apple Music returned an empty track list.") }
@@ -343,14 +443,19 @@ private struct SongRow: View {
         let index = local.snapshot?.listing.items.firstIndex { item in
             item.serviceID.map { local.snapshot?.appleIDs.contains($0) == true } == true && item.appleSongID.map(ids.contains) == true
         }
+        let playing = local.playingSongID.map(ids.contains) == true
         HStack {
-            MusicLabel(title: song.title, subtitle: song.artistName, art: song.artwork?.url(width: 96, height: 96), icon: "music.note")
-            if let index, let snapshot = local.snapshot, snapshot.hasSelectedQueue {
+            MusicLabel(title: song.title, subtitle: song.artistName, art: song.artwork?.url(width: 96, height: 96), icon: "music.note",
+                       playing: playing)
+            if !playing, let index, let snapshot = local.snapshot, snapshot.hasSelectedQueue {
                 Spacer()
                 Button { Task { await local.playTrack(index + 1, from: snapshot) } } label: {
                     Image(systemName: "play.circle")
                 }.buttonStyle(.borderless).accessibilityLabel("Play \(song.title) on Sonos")
             }
+        }
+        .contextMenu {
+            StationButton(subject: song.title) { try await AppleMusicLibrary.station(for: song) }
         }
     }
 }
@@ -415,7 +520,13 @@ private struct ArtistDetail: View {
         List {
             if let error { Text(error) }
             ForEach(albums) { albumLink($0, librarySource: librarySource) }
-        }.navigationTitle(artist.name).task {
+        }.navigationTitle(artist.name)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                StationButton(label: "Station", subject: artist.name) { try await AppleMusicLibrary.station(for: artist) }
+            }
+        }
+        .task {
             do {
                 let loaded = try await artist.with([.albums], preferredSource: librarySource ? .library : .catalog)
                 var page = loaded.albums
