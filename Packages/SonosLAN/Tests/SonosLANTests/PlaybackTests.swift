@@ -52,6 +52,48 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(kitchen.queue, ["10"])
     }
 
+    func testPlaylistSavedAsAFavoritePlaysWhenSeveralAccountsAreLinked() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["p.XyZ789"] = ["20"]
+        home.playlists["pl.abc123"] = ["10"]
+        func didl(_ token: String) -> String {
+            "<DIDL-Lite xmlns:upnp=\"urn:upnp\"><item><upnp:class>object.container.playlistContainer</upnp:class><desc>\(token)</desc></item></DIDL-Lite>"
+        }
+        home.favorites = [
+            ("Mine", "x-rincon-cpcontainer:1006206clibraryplaylist%3ap.XyZ789?sid=204&flags=8300&sn=7", didl("SA_RINCON52231_X_#Svc52231-aaaa-Token")),
+            ("Other", "x-rincon-cpcontainer:1006206cplaylist%3apl.other1?sid=204&flags=8300&sn=9", didl("SA_RINCON52231_X_#Svc52231-bbbb-Token"))
+        ]
+
+        let result = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine")
+        XCTAssertEqual(result.added, 1)
+        XCTAssertEqual(home["Kitchen"].requested.last?.uri, "x-rincon-cpcontainer:1006206clibraryplaylist%3ap.XyZ789?sid=204&flags=8300&sn=7")
+
+        // A playlist with no favorite of its own still needs the account to be chosen.
+        do {
+            try await home.speaker("Kitchen").playApplePlaylist([catalog], title: "Jazz")
+            XCTFail("Played with an ambiguous account")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.hasPrefix("Several Apple Music accounts"))
+        }
+    }
+
+    func testAFailedStartIsNotTakenForARefusedPlaylist() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["pl.abc123"] = ["10", "11"]
+        home.playlists["p.XyZ789"] = ["20"]
+        let kitchen = home["Kitchen"]
+        kitchen.faulting = ["Seek"]
+        do {
+            try await home.speaker("Kitchen").playApplePlaylist([catalog, personal], title: "Jazz", songs: songs(["30"]))
+            XCTFail("Started without seeking")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Sonos added “Jazz” to the queue but could not start it (error 701). Try playing it again.")
+        }
+        // The other ID and the songs were not tried, so the playlist was added once.
+        XCTAssertEqual(kitchen.queue, ["10", "11"])
+        XCTAssertEqual(kitchen.log.filter { $0.hasPrefix("Add") }, ["AddURIToQueue"])
+    }
+
     func testTriesThePlaylistsOtherIDWhenSonosRefusesTheFirst() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         home.playlists["p.XyZ789"] = ["20", "21"]

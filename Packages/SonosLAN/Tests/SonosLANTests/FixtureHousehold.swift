@@ -112,6 +112,8 @@ final class FixturePlayer {
     var batchSizes: [Int] = []
     /// Track metadata to report instead of the queue's, as a radio stream does.
     var streamMetadata: String?
+    /// Actions this player answers with a fault, as when its transport is busy.
+    var faulting: Set<String> = []
 
     init(id: String, name: String) {
         self.id = id
@@ -121,6 +123,7 @@ final class FixturePlayer {
     var location: URL { URL(string: "http://\(host):1400/xml/device_description.xml")! }
     var queueURI: String { "x-rincon-queue:\(id)#0" }
 
+    private static let fault701 = (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>701</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
     private static let fault800 = (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>800</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
 
     func reply(to request: URLRequest) throws -> (Int, String) {
@@ -134,6 +137,7 @@ final class FixturePlayer {
         let header = request.value(forHTTPHeaderField: "SOAPACTION") ?? ""
         let action = String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")
         let input = try Element.parse(Self.body(of: request)).descendants(action).first!
+        if faulting.contains(action) { return Self.fault701 }
         var output: [(String, String)] = []
         switch action {
         case "GetZoneGroupState": output = [("ZoneGroupState", household.topology)]

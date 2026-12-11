@@ -9,9 +9,11 @@ struct MusicChoice: Identifiable {
     let artwork: Artwork?
     var id: String { item.id }
 
-    init?(_ playlist: Playlist) {
+    /// Pass `cloudIDs` from `PlaylistSongs.mediaPlaylistIDs()` when making many, so the library is read once.
+    init?(_ playlist: Playlist, cloudIDs: [UInt64: String]? = nil) {
         // Sonos is asked for the shared ID first. It also works when Sonos uses another Apple Account.
-        let ids = PlaylistSongs.identifiers(playlist).filter { ApplePlaylistID($0) != nil }
+        let found = cloudIDs.map { PlaylistSongs.identifiers(playlist, cloudIDs: $0) } ?? PlaylistSongs.identifiers(playlist)
+        let ids = found.filter { ApplePlaylistID($0) != nil }
             .sorted { ($0.hasPrefix("p.") ? 1 : 0, $0) < ($1.hasPrefix("p.") ? 1 : 0, $1) }
         guard let first = ids.first else { return nil }
         let curator = playlist.curatorName.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""
@@ -58,7 +60,9 @@ final class MusicBrowser {
         do {
             var request = MusicLibraryRequest<Playlist>()
             request.sort(by: \.name, ascending: true)
-            playlists = try await PlaylistSongs.libraryPages(request).compactMap(MusicChoice.init)
+            let library = try await PlaylistSongs.libraryPages(request)
+            let cloudIDs = PlaylistSongs.mediaPlaylistIDs()
+            playlists = library.compactMap { MusicChoice($0, cloudIDs: cloudIDs) }
             problem = nil
         } catch {
             problem = "Apple Music could not load your playlists. Check that you are signed in to Music, then try again."
@@ -80,7 +84,7 @@ final class MusicBrowser {
             request.limit = 15
             let response = try await request.response()
             guard !Task.isCancelled else { return }
-            found = response.stations.compactMap(MusicChoice.init) + response.playlists.compactMap(MusicChoice.init)
+            found = response.stations.compactMap(MusicChoice.init) + response.playlists.compactMap { MusicChoice($0) }
             problem = nil
         } catch {
             guard !Task.isCancelled else { return }

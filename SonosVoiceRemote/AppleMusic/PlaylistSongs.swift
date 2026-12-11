@@ -102,7 +102,7 @@ enum PlaylistSongs {
         }
     }
 
-    private static func identifiers(_ playlist: Playlist, cloudIDs: [UInt64: String]) -> Set<String> {
+    static func identifiers(_ playlist: Playlist, cloudIDs: [UInt64: String]) -> Set<String> {
         var ids: Set<String> = [playlist.id.rawValue]
         if let localID = persistentID(playlist.id.rawValue), let cloudID = cloudIDs[localID] { ids.insert(cloudID) }
         ids.formUnion(PlaybackParameters(playlist.playParameters)?.serviceIDs(kind: "playlist") ?? [])
@@ -113,7 +113,7 @@ enum PlaylistSongs {
     }
 
     /// MusicKit names a playlist stored on this iPhone by a number. MediaPlayer knows the cloud ID behind it.
-    private static func mediaPlaylistIDs() -> [UInt64: String] {
+    static func mediaPlaylistIDs() -> [UInt64: String] {
         guard MPMediaLibrary.authorizationStatus() == .authorized else { return [:] }
         var ids: [UInt64: String] = [:]
         for case let playlist as MPMediaPlaylist in MPMediaQuery.playlists().collections ?? [] {

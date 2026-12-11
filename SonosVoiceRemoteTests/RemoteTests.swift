@@ -63,6 +63,29 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(remote.nowPlaying?.title, "Song 1")
     }
 
+    func testUncheckingTheLastRoomStopsItsMusic() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        home.playlists["pl.jazz"] = ["1", "2"]
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.play(playlist)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+
+        XCTAssertEqual(home["Kitchen"].state, "PAUSED_PLAYBACK")
+        XCTAssertTrue(remote.selection.isEmpty)
+        XCTAssertNil(remote.nowPlaying)
+    }
+
+    func testSkippedMessageCountsOneSong() {
+        XCTAssertEqual(Remote.skippedMessage(PlaylistResult(added: 1, skipped: ["A"])),
+                       "1 song is playing. 1 song was left out because Sonos or Apple Music could not find it: “A”.")
+    }
+
     func testPresetChoosesItsRoomsAndVolumes() async {
         let home = FixtureHousehold([["Kitchen"], ["Living Room"], ["Office"]])
         let remote = remote(home)

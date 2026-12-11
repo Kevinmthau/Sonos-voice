@@ -95,6 +95,12 @@ struct AppleContext {
     let serviceID: String
     let account: AppleAccount?
     let favorites: [DirectoryItem]
+    /// Why no account could be chosen. A Sonos favorite of the same playlist still plays without one.
+    var accountProblem: Error? = nil
+
+    private func requireAccount() throws {
+        if let accountProblem { throw accountProblem }
+    }
 
     private var descriptor: String { account?.descriptor ?? AppleAccount.genericDescriptor(serviceID: serviceID) ?? "" }
     private func flags(where matches: (DirectoryItem) -> Bool) -> String? {
@@ -102,12 +108,13 @@ struct AppleContext {
             .flatMap { URLComponents(string: $0.uri)?.queryItems?.first { $0.name == "flags" }?.value }
     }
 
-    func playlist(_ playlist: ApplePlaylistID, title: String) -> ServiceResource {
+    func playlist(_ playlist: ApplePlaylistID, title: String) throws -> ServiceResource {
         // A Sonos favorite of the same playlist carries the exact reference this household uses.
         let exact = favorites.filter { $0.serviceID == serviceID && $0.applePlaylistID == playlist.value }
         if exact.count == 1, let metadata = exact[0].resourceMetadata {
             return ServiceResource(uri: exact[0].uri, metadata: metadata, title: title)
         }
+        try requireAccount()
         let metadata = """
         <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="\(playlist.objectID)" parentID="-1" restricted="true"><dc:title>\(Element.escaped(title))</dc:title><upnp:class>object.container.playlistContainer</upnp:class><desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">\(Element.escaped(descriptor))</desc></item></DIDL-Lite>
         """
@@ -119,7 +126,8 @@ struct AppleContext {
         return ServiceResource(uri: uri, metadata: metadata, title: title)
     }
 
-    func station(_ station: AppleStationID, title: String, playingSerial: String?) -> ServiceResource {
+    func station(_ station: AppleStationID, title: String, playingSerial: String?) throws -> ServiceResource {
+        try requireAccount()
         let metadata = """
         <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/"><item id="\(station.objectID)" parentID="-1" restricted="true"><dc:title>\(Element.escaped(title))</dc:title><upnp:class>object.item.audioItem.audioBroadcast</upnp:class><desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">\(Element.escaped(descriptor))</desc></item></DIDL-Lite>
         """
@@ -131,7 +139,8 @@ struct AppleContext {
     }
 
     /// The songs the speaker can be asked for one at a time, in order, and the titles of those it cannot.
-    func songs(_ entries: [ApplePlaylistTrack]) -> (resources: [ServiceResource], unidentified: [String]) {
+    func songs(_ entries: [ApplePlaylistTrack]) throws -> (resources: [ServiceResource], unidentified: [String]) {
+        try requireAccount()
         var resources: [ServiceResource] = []
         var unidentified: [String] = []
         let serial = account.map { "&sn=\($0.serial)" } ?? ""
@@ -175,8 +184,13 @@ extension Speaker {
         }
         let favorites = try await saved
         let playing = await playingSerial(serviceID: sid)
-        let account = try await appleAccount(serviceID: sid, favorites: favorites, playingSerial: playing)
-        return (AppleContext(serviceID: sid, account: account, favorites: favorites), playing)
+        do {
+            let account = try await appleAccount(serviceID: sid, favorites: favorites, playingSerial: playing)
+            return (AppleContext(serviceID: sid, account: account, favorites: favorites), playing)
+        } catch let problem as SonosError {
+            // Content saved as a Sonos favorite names its own account, so it can still play.
+            return (AppleContext(serviceID: sid, account: nil, favorites: favorites, accountProblem: problem), playing)
+        }
     }
 
     /// The serials of the accounts the household links for a service now, from the player's local control API,

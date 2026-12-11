@@ -61,6 +61,11 @@ public struct PlaylistResult: Equatable, Sendable {
     public let added: Int
     /// Titles of songs left out: Apple Music could not identify them, or Sonos refused them.
     public let skipped: [String]
+
+    public init(added: Int, skipped: [String]) {
+        self.added = added
+        self.skipped = skipped
+    }
 }
 
 extension Speaker {
@@ -115,7 +120,7 @@ extension Speaker {
     /// Replaces what the group plays with an Apple Music station. Ask the group's coordinator.
     public func playAppleStation(_ station: AppleStationID, title: String) async throws {
         let (context, playing) = try await appleContext()
-        let resource = context.station(station, title: title, playingSerial: playing)
+        let resource = try context.station(station, title: title, playingSerial: playing)
         do {
             _ = try await av("SetAVTransportURI", [("CurrentURI", resource.uri), ("CurrentURIMetaData", resource.metadata)])
         } catch let fault as SOAPFault {
@@ -136,24 +141,26 @@ extension Speaker {
                                   progress: (@Sendable (_ added: Int, _ total: Int) async -> Void)? = nil) async throws -> PlaylistResult {
         guard !ids.isEmpty else { throw SonosError("“\(title)” has no Apple Music playlist ID.") }
         let (context, _) = try await appleContext()
-        var refusal = "800"
+        var refusal: String?
         for id in ids {
-            let resource = context.playlist(id, title: title)
+            let resource = try context.playlist(id, title: title)
+            let added: Element
             do {
-                let added = try await av("AddURIToQueue", [
+                added = try await av("AddURIToQueue", [
                     ("EnqueuedURI", resource.uri), ("EnqueuedURIMetaData", resource.metadata),
                     ("DesiredFirstTrackNumberEnqueued", "0"), ("EnqueueAsNext", "0")
                 ])
-                let count = try added.number("NumTracksAdded")
-                guard count > 0 else { continue }
-                try await startQueue(first: added.number("FirstTrackNumberEnqueued"), count: count, shuffle: shuffle)
-                return PlaylistResult(added: count, skipped: [])
             } catch let fault as SOAPFault {
                 refusal = fault.code
+                continue
             }
+            let count = try added.number("NumTracksAdded")
+            guard count > 0 else { continue }
+            try await startQueue(first: added.number("FirstTrackNumberEnqueued"), count: count, shuffle: shuffle, title: title)
+            return PlaylistResult(added: count, skipped: [])
         }
 
-        let rejected = "Sonos could not open “\(title)” (error \(refusal))."
+        let rejected = refusal.map { "Sonos could not open “\(title)” (error \($0))." } ?? "Sonos found no songs in “\(title)”."
         guard let songs else { throw SonosError("\(rejected) Check that the playlist plays in the Sonos app.") }
         let entries: [ApplePlaylistTrack]
         do {
@@ -163,7 +170,7 @@ extension Speaker {
         } catch {
             throw SonosError("\(rejected) The app then tried to add its songs one at a time, which also failed: \(error.localizedDescription)")
         }
-        var (tracks, skipped) = context.songs(entries)
+        var (tracks, skipped) = try context.songs(entries)
         guard !tracks.isEmpty else {
             throw SonosError("\(rejected) The app then tried to add its songs one at a time, but Apple Music could not identify any of them.")
         }
@@ -175,28 +182,18 @@ extension Speaker {
         var started = false
         var refusedInARow = 0
         var retried = false
-        while index < tracks.count {
+        adding: while index < tracks.count {
             try Task.checkCancellation()
             let batch = tracks[index..<min(index + size, tracks.count)]
+            let receipt: Element
             do {
-                let receipt = try await av("AddMultipleURIsToQueue", [
+                receipt = try await av("AddMultipleURIsToQueue", [
                     ("UpdateID", "0"), ("NumberOfURIs", String(batch.count)),
                     ("EnqueuedURIs", batch.map(\.uri).joined(separator: " ")),
                     ("EnqueuedURIsMetaData", batch.map(\.metadata).joined(separator: " ")),
                     ("ContainerURI", ""), ("ContainerMetaData", ""),
                     ("DesiredFirstTrackNumberEnqueued", "0"), ("EnqueueAsNext", "0")
                 ])
-                if !started {
-                    // The songs were shuffled before they were sent, so the queue plays in order.
-                    try await startQueue(first: receipt.number("FirstTrackNumberEnqueued"), count: batch.count, shuffle: false)
-                    started = true
-                }
-                index += batch.count
-                added += batch.count
-                refusedInARow = 0
-                retried = false
-                size = min(16, size * 2)
-                await progress?(index, tracks.count)
             } catch let fault as SOAPFault {
                 // Sonos refuses a whole batch for one song. Narrow down to the song, then leave it out.
                 if batch.count > 1 {
@@ -219,8 +216,23 @@ extension Speaker {
                     throw SonosError("\(rejected) The app then tried to add its songs one at a time, and Sonos refused those too (error \(fault.code)). Check that Apple Music plays in the Sonos app.")
                 }
                 skipped += tracks[index...].map(\.title)
-                break
+                break adding
+            } catch where started && !Task.isCancelled {
+                // The speaker stopped answering, but music is already playing. Keep it, and report the rest as left out.
+                skipped += tracks[index...].map(\.title)
+                break adding
             }
+            if !started {
+                // The songs were shuffled before they were sent, so the queue plays in order.
+                try await startQueue(first: receipt.number("FirstTrackNumberEnqueued"), count: batch.count, shuffle: false, title: title)
+                started = true
+            }
+            index += batch.count
+            added += batch.count
+            refusedInARow = 0
+            retried = false
+            size = min(16, size * 2)
+            await progress?(index, tracks.count)
         }
         guard started else {
             throw SonosError("\(rejected) The app then tried to add its songs one at a time, and Sonos refused them all.")
@@ -232,6 +244,15 @@ extension Speaker {
     @TaskLocal static var songRetryDelay = 2.0
 
     /// The new songs are at the end of the queue. Removes everything before them and plays.
+    private func startQueue(first: Int, count: Int, shuffle: Bool, title: String) async throws {
+        do {
+            try await startQueue(first: first, count: count, shuffle: shuffle)
+        } catch let fault as SOAPFault {
+            // The songs are in the queue already. This is not Sonos refusing them, so do not try them again.
+            throw SonosError("Sonos added “\(title)” to the queue but could not start it (error \(fault.code)). Try playing it again.")
+        }
+    }
+
     private func startQueue(first: Int, count: Int, shuffle: Bool) async throws {
         if first > 1 {
             _ = try await av("RemoveTrackRangeFromQueue", [("UpdateID", "0"), ("StartingIndex", "1"), ("NumberOfTracks", String(first - 1))])

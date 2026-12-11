@@ -48,6 +48,10 @@ final class Remote {
     @ObservationIgnored private var regroupWork: Task<Void, Never>?
     @ObservationIgnored private var presetVolumes: [String: Int]?
     @ObservationIgnored private var playTask: Task<Void, Never>?
+    /// The coordinator a playlist is being added to, while it is.
+    @ObservationIgnored private var loadingOn: String?
+    /// Counts regroups, so a speaker reading taken before one can be told apart from one taken after.
+    @ObservationIgnored private var regroups = 0
     @ObservationIgnored private var volumeQueue: [String: Int] = [:]
     @ObservationIgnored private var volumeSenders: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var volumeHold: [String: Date] = [:]
@@ -121,8 +125,9 @@ final class Remote {
         guard live, !refreshing else { return }
         refreshing = true
         defer { refreshing = false }
+        let generation = regroups
         do {
-            adopt(try await topology())
+            adopt(try await topology(), current: generation == regroups)
         } catch {
             speakers = [:]
             failures += 1
@@ -144,10 +149,11 @@ final class Remote {
         return try await discover(address.isEmpty ? nil : Discovery.address(address))
     }
 
-    private func adopt(_ found: [RoomGroup]) {
+    /// `current` is false when the rooms were regrouped while the reading was taken, so it may show a half-made group.
+    private func adopt(_ found: [RoomGroup], current: Bool) {
         rooms = found.flatMap(\.rooms).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         // While the listener's own choice is being applied, the speakers do not yet show it.
-        guard !roomsBusy else { return }
+        guard current, !roomsBusy else { return }
         if let group = found.first(where: { group in group.members.contains { $0.id == leaderID } }) {
             // Follow changes made elsewhere, such as in the Sonos app.
             leaderID = group.coordinator.id
@@ -246,8 +252,15 @@ final class Remote {
 
     private func regroup() async {
         let target = selection
-        defer { save() }
+        regroups += 1
+        defer {
+            save()
+            // A playlist still being added would go on filling the queue of a room that has left the group.
+            if let loadingOn, loadingOn != leaderID { stopLoading() }
+        }
         guard !target.isEmpty else {
+            // Unchecking the last room stops the music there too.
+            if let leader { try? await speaker(for: leader).control(.pause) }
             leaderID = nil
             nowPlaying = nil
             groupVolume = nil
@@ -348,6 +361,8 @@ final class Remote {
         guard !Task.isCancelled, let leader else { return }
         do {
             let coordinator = try await speaker(for: leader)
+            loadingOn = leader.id
+            defer { if loadingOn == leader.id { loadingOn = nil } }
             switch item.kind {
             case .station:
                 guard let id = AppleStationID(item.id) else { throw SonosError("“\(item.title)” is not a station Sonos can play.") }
@@ -365,6 +380,18 @@ final class Remote {
         }
     }
 
+    private func stopLoading() {
+        guard let task = playTask else { return }
+        task.cancel()
+        playTask = nil
+        loadingOn = nil
+        if loading != nil, let item = saved.first(where: { $0.id == starting }) {
+            notice = "The rest of “\(item.title)” was not added, because the room it was playing in left the group."
+        }
+        starting = nil
+        loading = nil
+    }
+
     private func report(_ item: SavedItem, _ added: Int, _ total: Int) {
         guard starting == item.id else { return }
         loading = added < total ? "Adding songs: \(added) of \(total)" : nil
@@ -374,7 +401,8 @@ final class Remote {
         let count = result.skipped.count
         let named = result.skipped.prefix(3).map { "“\($0)”" }.joined(separator: ", ")
         let rest = count > 3 ? " and \(count - 3) more" : ""
-        return "\(result.added) songs are playing. \(count == 1 ? "1 song was" : "\(count) songs were") left out because Sonos or Apple Music could not find \(count == 1 ? "it" : "them"): \(named)\(rest)."
+        let playing = result.added == 1 ? "1 song is" : "\(result.added) songs are"
+        return "\(playing) playing. \(count == 1 ? "1 song was" : "\(count) songs were") left out because Sonos or Apple Music could not find \(count == 1 ? "it" : "them"): \(named)\(rest)."
     }
 
     func togglePlayback() {
