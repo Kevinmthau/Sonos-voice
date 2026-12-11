@@ -1,1 +1,3 @@
-On the speakers’ Wi-Fi, open Music and connect Apple Music. Open a personal playlist under Sonos Favorites, such as My Shazam Tracks, and check that its songs are listed. Select Reverse order and play it in a room. If Sonos cannot open the playlist, the app adds the songs itself and names any songs it had to skip. Check that the last song plays first. For large playlists, keep the app open while the remaining songs load. In Now Playing, restore the original queue.
+The app is rebuilt around one screen. Voice, Spotify and the queue editor are gone.
+
+On the speakers’ Wi-Fi, check two rooms under Rooms and confirm they group. Save them as a preset, check other rooms, then tap the preset and confirm its rooms come back. Tap Add from Apple Music, save one of your playlists and one station, then tap each to play it in the checked rooms. Uncheck a room while music plays and confirm it stops there and continues in the other room. Check the room and group volume sliders.

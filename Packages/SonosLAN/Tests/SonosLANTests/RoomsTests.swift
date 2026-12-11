@@ -1,0 +1,124 @@
+import XCTest
+@testable import SonosLAN
+
+final class RoomsTests: XCTestCase {
+    private func ids(_ home: FixtureHousehold, _ names: String...) -> Set<String> { Set(names.map { home[$0].id }) }
+
+    private func play(_ player: FixturePlayer) {
+        player.queue = ["1", "2"]
+        player.track = 1
+        player.source = player.queueURI
+        player.state = "PLAYING"
+    }
+
+    func testGroupsRoomsThatStandAlone() async throws {
+        let home = FixtureHousehold([["Kitchen"], ["Living Room"], ["Office"]])
+        let group = try await home.speaker("Office").gather(ids(home, "Kitchen", "Living Room"))
+        XCTAssertEqual(group.rooms.map(\.name).sorted(), ["Kitchen", "Living Room"])
+        XCTAssertEqual(home.layout, [["Kitchen", "Living Room"], ["Office"]])
+    }
+
+    func testAddedRoomJoinsTheMusic() async throws {
+        let home = FixtureHousehold([["Office"], ["Kitchen"], ["Living Room"]])
+        play(home["Office"])
+        let group = try await home.speaker("Kitchen").gather(ids(home, "Kitchen", "Office"), keeping: home["Office"].id)
+        XCTAssertEqual(group.coordinator.name, "Office")
+        XCTAssertEqual(home.layout, [["Living Room"], ["Office", "Kitchen"]])
+        XCTAssertEqual(home["Office"].state, "PLAYING")
+    }
+
+    func testUncheckedLeaderHandsTheMusicToTheRoomsThatStay() async throws {
+        let home = FixtureHousehold([["Kitchen", "Living Room"], ["Office"]])
+        play(home["Kitchen"])
+        let group = try await home.speaker("Kitchen").gather(ids(home, "Living Room"), keeping: home["Kitchen"].id)
+        XCTAssertEqual(group.coordinator.name, "Living Room")
+        XCTAssertEqual(home["Living Room"].state, "PLAYING")
+        XCTAssertEqual(home["Living Room"].queue, ["1", "2"])
+        XCTAssertEqual(home["Kitchen"].state, "STOPPED")
+        XCTAssertEqual(home.layout, [["Kitchen"], ["Living Room"], ["Office"]])
+    }
+
+    func testChoosingOtherRoomsLeavesTheOldGroupPlaying() async throws {
+        let home = FixtureHousehold([["Kitchen", "Living Room"], ["Office"]])
+        play(home["Kitchen"])
+        let group = try await home.speaker("Kitchen").gather(ids(home, "Office"), keeping: home["Kitchen"].id)
+        XCTAssertEqual(group.coordinator.name, "Office")
+        XCTAssertEqual(home.layout, [["Kitchen", "Living Room"], ["Office"]])
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+    }
+
+    func testRoomLeavesAGroupTheListenerWasNotControlling() async throws {
+        let home = FixtureHousehold([["Kitchen", "Living Room"], ["Office"]])
+        play(home["Kitchen"])
+        let group = try await home.speaker("Office").gather(ids(home, "Living Room", "Office"), keeping: home["Office"].id)
+        XCTAssertEqual(group.coordinator.name, "Office")
+        XCTAssertEqual(home.layout, [["Kitchen"], ["Office", "Living Room"]])
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+    }
+
+    func testLeaderOfOtherRoomsLeavesThemItsMusic() async throws {
+        let home = FixtureHousehold([["Kitchen", "Living Room"], ["Office"]])
+        play(home["Kitchen"])
+        let group = try await home.speaker("Office").gather(ids(home, "Kitchen"))
+        XCTAssertEqual(group.rooms.map(\.name), ["Kitchen"])
+        XCTAssertEqual(home["Living Room"].state, "PLAYING")
+        XCTAssertEqual(home["Kitchen"].state, "STOPPED")
+    }
+
+    func testPrefersTheRoomThatIsPlayingAsLeader() async throws {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        play(home["Office"])
+        let group = try await home.speaker("Kitchen").gather(ids(home, "Kitchen", "Office"))
+        XCTAssertEqual(group.coordinator.name, "Office")
+        XCTAssertEqual(home["Office"].state, "PLAYING")
+    }
+
+    func testRefusesARoomThatIsNotAvailable() async throws {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        do {
+            _ = try await home.speaker("Kitchen").gather([home["Kitchen"].id, "RINCON_GONE"])
+            XCTFail("Expected an error")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Some of those rooms are not available right now.")
+        }
+        XCTAssertEqual(home.layout, [["Kitchen"], ["Office"]])
+    }
+
+    func testVolumeAndTransport() async throws {
+        let home = FixtureHousehold([["Kitchen", "Office"]])
+        let kitchen = try await home.speaker("Kitchen")
+        try await home.speaker("Office").setVolume(35)
+        XCTAssertEqual(home["Office"].volume, 35)
+        let volume = try await home.speaker("Office").volume()
+        XCTAssertEqual(volume, 35)
+        try await kitchen.snapshotGroupVolume()
+        try await kitchen.setGroupVolume(40)
+        let groupVolume = try await kitchen.groupVolume()
+        XCTAssertEqual(groupVolume, 40)
+        try await kitchen.control(.play)
+        try await kitchen.control(.pause)
+        XCTAssertEqual(home["Kitchen"].state, "PAUSED_PLAYBACK")
+        XCTAssertEqual(home["Kitchen"].log, ["SnapshotGroupVolume", "SetGroupVolume", "Play", "Pause"])
+    }
+
+    func testTopologyHidesBondedSpeakers() throws {
+        let xml = """
+        <ZoneGroupState><ZoneGroups><ZoneGroup ID="g" Coordinator="RINCON_A">\
+        <ZoneGroupMember UUID="RINCON_A" ZoneName="Den" Location="http://10.0.0.2:1400/xml/device_description.xml"/>\
+        <ZoneGroupMember UUID="RINCON_B" ZoneName="Den" Location="http://10.0.0.3:1400/xml/device_description.xml" Invisible="1"/>\
+        </ZoneGroup></ZoneGroups></ZoneGroupState>
+        """
+        let groups = try Speaker.parseGroups(xml)
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertEqual(groups[0].members.count, 2)
+        XCTAssertEqual(groups[0].rooms.map(\.id), ["RINCON_A"])
+    }
+
+    func testDiscoveryAcceptsOnlyAPlayersOwnAddress() throws {
+        let packet = "HTTP/1.1 200 OK\r\nST: urn:schemas-upnp-org:device:ZonePlayer:1\r\nLOCATION: http://10.0.0.2:1400/xml/device_description.xml\r\n\r\n"
+        XCTAssertEqual(Discovery.responseLocation(packet, sender: "10.0.0.2")?.host, "10.0.0.2")
+        XCTAssertNil(Discovery.responseLocation(packet, sender: "10.0.0.9"))
+        XCTAssertEqual(try Discovery.address(" 192.168.1.20 ").absoluteString, "http://192.168.1.20:1400/xml/device_description.xml")
+        XCTAssertThrowsError(try Discovery.address("example.com"))
+    }
+}

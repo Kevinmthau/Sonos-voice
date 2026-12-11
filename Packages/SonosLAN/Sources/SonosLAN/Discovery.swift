@@ -9,27 +9,14 @@ public enum Discovery {
         guard !host.isEmpty, !host.contains(where: { "/@:?#".contains($0) }),
               inet_pton(AF_INET, host, &ipv4) == 1 || isLocalName,
               let url = URL(string: "http://\(host):1400/xml/device_description.xml") else {
-            throw ProbeError("Enter a speaker's IPv4 address or .local hostname.")
+            throw SonosError("Enter a speaker's IPv4 address or .local hostname.")
         }
         return url
     }
 
-    public static func coordinator(for group: RoomGroup, seed: URL? = nil, session: URLSession = LocalHTTP.session) async throws -> Speaker {
-        if seed == nil, let speaker = try? await Speaker.connect(group.coordinator.location, session: session), speaker.id == group.coordinator.id {
-            return speaker
-        }
-        let found = try await households(seed: seed, session: session).flatMap { $0 }
-        guard let current = found.first(where: { $0.hasSamePlayers(as: group) }) else {
-            throw ProbeError("The original group and coordinator are unavailable. Inspect the rooms again.")
-        }
-        let speaker = try await Speaker.connect(current.coordinator.location, session: session)
-        guard speaker.id == group.coordinator.id else { throw ProbeError("The original coordinator changed address.") }
-        return speaker
-    }
-
     /// Each successfully described seed supplies its whole household. A sleeping member can fail independently.
-    public static func groups(seed: URL? = nil) async throws -> [RoomGroup] {
-        try await households(seed: seed).flatMap { $0 }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    public static func groups(seed: URL? = nil, session: URLSession = LocalHTTP.session) async throws -> [RoomGroup] {
+        try await households(seed: seed, session: session).flatMap { $0 }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     public static func households(seed: URL? = nil, session: URLSession = LocalHTTP.session) async throws -> [[RoomGroup]] {
@@ -42,7 +29,7 @@ public enum Discovery {
             #endif
         }
         guard !locations.isEmpty else {
-            throw ProbeError("No Sonos speakers replied. Check Wi-Fi and Local Network access, or enter a speaker address.")
+            throw SonosError("No Sonos speakers replied. Check Wi-Fi and Local Network access, or enter a speaker address.")
         }
         // Process each household once where possible. Keep trying other responders when a seed is offline.
         var households: [[RoomGroup]] = []
@@ -58,14 +45,14 @@ public enum Discovery {
                 for group in found { members.formUnion(group.members.map { $0.location.absoluteString }) }
             } catch { lastError = error }
         }
-        if households.isEmpty { throw lastError ?? ProbeError("Sonos returned no groups.") }
+        if households.isEmpty { throw lastError ?? SonosError("Sonos returned no groups.") }
         return households
     }
 
     #if os(macOS)
     static func ssdp() throws -> [URL] {
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { throw ProbeError("Could not open an SSDP discovery socket.") }
+        guard fd >= 0 else { throw SonosError("Could not open an SSDP discovery socket.") }
         defer { close(fd) }
         var address = sockaddr_in()
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -80,7 +67,7 @@ public enum Discovery {
                     sendto(fd, bytes, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
                 }
             }
-            guard sent == bytes.count else { throw ProbeError("SSDP discovery failed. Check Local Network access or supply --speaker.") }
+            guard sent == bytes.count else { throw SonosError("SSDP discovery failed. Check Local Network access or pass --speaker.") }
         }
         var urls = Set<URL>()
         var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
@@ -161,7 +148,7 @@ private final class BonjourDiscovery: NSObject, @preconcurrency NetServiceBrowse
     }
 
     func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
-        finish(.failure(ProbeError("Bonjour discovery failed. Allow Local Network access in Settings or enter a speaker address.")))
+        finish(.failure(SonosError("Bonjour discovery failed. Allow Local Network access in Settings or enter a speaker address.")))
     }
 
     private func finish(_ outcome: Result<[URL], Error>) {

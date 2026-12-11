@@ -20,25 +20,12 @@
     <string>$(MARKETING_VERSION)</string>
     <key>CFBundleVersion</key>
     <string>$(CURRENT_PROJECT_VERSION)</string>
-    <key>CFBundleURLTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleTypeRole</key>
-            <string>Editor</string>
-            <key>CFBundleURLName</key>
-            <string>com.kevinthau.SonosVoiceRemote.oauth</string>
-            <key>CFBundleURLSchemes</key>
-            <array>
-                <string>sonosvoiceremote</string>
-            </array>
-        </dict>
-    </array>
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
     <key>NSAppleMusicUsageDescription</key>
-    <string>Browse your Apple Music library and choose playlists to play on Sonos.</string>
+    <string>Find your Apple Music playlists and stations so you can save them and play them on Sonos.</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Find your Sonos rooms and control playback directly over your local network.</string>
+    <string>Find your Sonos rooms and control them directly over your local network.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_sonos._tcp</string>
@@ -48,20 +35,6 @@
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>SonosVoiceRemote uses the microphone to capture tap-to-talk voice commands.</string>
-    <key>NSSpeechRecognitionUsageDescription</key>
-    <string>SonosVoiceRemote uses speech recognition to interpret natural-language Sonos commands.</string>
-    <key>SonosAuthBrokerBaseURL</key>
-    <string>$(SONOS_AUTH_BROKER_BASE_URL)</string>
-    <key>SonosCallbackURL</key>
-    <string>sonosvoiceremote://auth/sonos</string>
-    <key>SonosControlBaseURL</key>
-    <string>https://api.ws.sonos.com/control/api/v1</string>
-    <key>SpotifyClientID</key>
-    <string>$(SPOTIFY_CLIENT_ID)</string>
-    <key>SpotifyRedirectURL</key>
-    <string>$(SPOTIFY_REDIRECT_URL)</string>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>

@@ -1,6 +1,6 @@
 import Foundation
 
-public struct ProbeError: LocalizedError {
+public struct SonosError: LocalizedError {
     public let errorDescription: String?
 
     public init(_ message: String) {
@@ -25,13 +25,13 @@ final class Element {
     func child(_ name: String) -> Element? { children.first { $0.localName == name } }
 
     func value(_ name: String) throws -> String {
-        guard let child = child(name) else { throw ProbeError("The speaker omitted \(name).") }
+        guard let child = child(name) else { throw SonosError("The speaker omitted \(name).") }
         return child.text
     }
 
     func number(_ name: String) throws -> Int {
         guard let n = Int(try value(name)), (0...Int(UInt32.max)).contains(n) else {
-            throw ProbeError("The speaker returned an invalid \(name).")
+            throw SonosError("The speaker returned an invalid \(name).")
         }
         return n
     }
@@ -50,7 +50,7 @@ final class Element {
         parser.delegate = delegate
         parser.shouldResolveExternalEntities = false
         guard parser.parse(), parser.parserError == nil, delegate.stack.isEmpty, let root = delegate.root else {
-            throw ProbeError("The speaker returned malformed XML.")
+            throw SonosError("The speaker returned malformed XML.")
         }
         return root
     }
