@@ -1,0 +1,244 @@
+import Foundation
+
+/// An entry of a speaker directory, such as a Sonos favorite.
+public struct DirectoryItem: Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let uri: String
+    public let kind: String
+    public let resourceMetadata: String?
+
+    public var serviceID: String? {
+        URLComponents(string: uri)?.queryItems?.first(where: { $0.name == "sid" })?.value
+    }
+
+    /// The Apple Music playlist a Sonos favorite points to.
+    public var applePlaylistID: String? {
+        let parts = URLComponents(string: uri)
+        guard parts?.scheme == "x-rincon-cpcontainer", let path = parts?.path else { return nil }
+        for prefix in ["1006206clibraryplaylist:", "1006206cplaylist:"] where path.hasPrefix(prefix) {
+            let id = String(path.dropFirst(prefix.count))
+            if ApplePlaylistID(id) != nil { return id }
+        }
+        return nil
+    }
+
+    init(_ item: Element) {
+        id = item.attributes["id"] ?? ""
+        title = item.child("title")?.text ?? ""
+        uri = item.child("res")?.text ?? ""
+        kind = item.child("class")?.text ?? ""
+        resourceMetadata = item.child("resMD")?.text
+    }
+}
+
+/// What a group is playing, as its coordinator reports it.
+public struct NowPlaying: Equatable, Sendable {
+    public let state: String
+    public let source: String
+    public let title: String
+    public let artist: String
+    public let artwork: URL?
+
+    public init(state: String, source: String, title: String, artist: String, artwork: URL?) {
+        self.state = state
+        self.source = source
+        self.title = title
+        self.artist = artist
+        self.artwork = artwork
+    }
+
+    public var isPlaying: Bool { state == "PLAYING" || state == "TRANSITIONING" }
+    /// A station has no previous track to return to.
+    public var isStation: Bool { source.hasPrefix("x-sonosapi-radio:") || Self.broadcasts.contains(where: source.hasPrefix) }
+    /// Sources that play one continuous stream, such as an internet radio station.
+    static let broadcasts = ["x-sonosapi-stream:", "x-sonosapi-hls:", "x-rincon-mp3radio:"]
+    public var isEmpty: Bool { title.isEmpty }
+}
+
+/// What a playlist load put in the queue.
+public struct PlaylistResult: Equatable, Sendable {
+    public let added: Int
+    /// Titles of songs left out: Apple Music could not identify them, or Sonos refused them.
+    public let skipped: [String]
+}
+
+extension Speaker {
+    /// Reads a whole speaker directory, such as `FV:2` for Sonos favorites.
+    public func directory(_ objectID: String) async throws -> [DirectoryItem] {
+        var items: [DirectoryItem] = []
+        while true {
+            let response = try await soap("ContentDirectory", "Browse", [
+                ("ObjectID", objectID), ("BrowseFlag", "BrowseDirectChildren"), ("Filter", "*"),
+                ("StartingIndex", String(items.count)), ("RequestedCount", "100"), ("SortCriteria", "")
+            ])
+            let xml = try response.value("Result")
+            let page = xml.isEmpty ? [] : try Element.parse(xml).children.map(DirectoryItem.init)
+            let total = try response.number("TotalMatches")
+            items += page
+            if page.isEmpty || items.count >= total { return items }
+        }
+    }
+
+    public func nowPlaying() async throws -> NowPlaying {
+        async let transport = av("GetTransportInfo")
+        async let media = av("GetMediaInfo")
+        async let position = av("GetPositionInfo")
+        let (t, m, p) = try await (transport, media, position)
+        let source = try m.value("CurrentURI")
+        let track = try? Element.parse(p.value("TrackMetaData"))
+        let station = try? Element.parse(m.value("CurrentURIMetaData"))
+        var title = track?.descendants("title").first?.text ?? ""
+        var artist = track?.descendants("creator").first?.text ?? ""
+        if source.hasPrefix("x-sonos-htastream:") { title = "TV" }
+        if source.hasPrefix("x-rincon-stream:") { title = "Line-In" }
+        let stationName = station?.descendants("title").first?.text ?? ""
+        if NowPlaying.broadcasts.contains(where: source.hasPrefix), !stationName.isEmpty {
+            // A broadcast names its stream file as the track. The station and what it says is on air are more use.
+            let onAir = track?.descendants("streamContent").first?.text ?? ""
+            title = stationName
+            artist = onAir.hasPrefix("ZPSTR_") ? "" : onAir
+        } else if title.isEmpty {
+            title = stationName
+            artist = ""
+        }
+        let art = track?.descendants("albumArtURI").first?.text ?? ""
+        let artwork = art.isEmpty ? nil : URL(string: art, relativeTo: location)?.absoluteURL
+        return try NowPlaying(state: t.value("CurrentTransportState"), source: source, title: title, artist: artist,
+                              artwork: artwork.flatMap { ["http", "https"].contains($0.scheme ?? "") ? $0 : nil })
+    }
+}
+
+extension Speaker {
+    private var queueURI: String { "x-rincon-queue:\(id)#0" }
+
+    /// Replaces what the group plays with an Apple Music station. Ask the group's coordinator.
+    public func playAppleStation(_ station: AppleStationID, title: String) async throws {
+        let (context, playing) = try await appleContext()
+        let resource = context.station(station, title: title, playingSerial: playing)
+        do {
+            _ = try await av("SetAVTransportURI", [("CurrentURI", resource.uri), ("CurrentURIMetaData", resource.metadata)])
+        } catch let fault as SOAPFault {
+            throw SonosError("Sonos could not open “\(title)” (error \(fault.code)). Check that the station plays in the Sonos app.")
+        }
+        _ = try await av("Play", [("Speed", "1")])
+    }
+
+    /// Replaces the group's queue with an Apple Music playlist and plays it. Ask the group's coordinator.
+    ///
+    /// `ids` are the identifiers one playlist is known by, tried in order. When Sonos refuses them all,
+    /// `songs` supplies the playlist's songs and they are added one at a time instead. Playback then starts
+    /// after the first few songs, and `progress` reports the rest as they are added. The previous queue is
+    /// left as it was unless at least one song of the playlist was added.
+    @discardableResult
+    public func playApplePlaylist(_ ids: [ApplePlaylistID], title: String, shuffle: Bool = false,
+                                  songs: (@Sendable () async throws -> [ApplePlaylistTrack])? = nil,
+                                  progress: (@Sendable (_ added: Int, _ total: Int) async -> Void)? = nil) async throws -> PlaylistResult {
+        guard !ids.isEmpty else { throw SonosError("“\(title)” has no Apple Music playlist ID.") }
+        let (context, _) = try await appleContext()
+        var refusal = "800"
+        for id in ids {
+            let resource = context.playlist(id, title: title)
+            do {
+                let added = try await av("AddURIToQueue", [
+                    ("EnqueuedURI", resource.uri), ("EnqueuedURIMetaData", resource.metadata),
+                    ("DesiredFirstTrackNumberEnqueued", "0"), ("EnqueueAsNext", "0")
+                ])
+                let count = try added.number("NumTracksAdded")
+                guard count > 0 else { continue }
+                try await startQueue(first: added.number("FirstTrackNumberEnqueued"), count: count, shuffle: shuffle)
+                return PlaylistResult(added: count, skipped: [])
+            } catch let fault as SOAPFault {
+                refusal = fault.code
+            }
+        }
+
+        let rejected = "Sonos could not open “\(title)” (error \(refusal))."
+        guard let songs else { throw SonosError("\(rejected) Check that the playlist plays in the Sonos app.") }
+        let entries: [ApplePlaylistTrack]
+        do {
+            entries = try await songs()
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw SonosError("\(rejected) The app then tried to add its songs one at a time, which also failed: \(error.localizedDescription)")
+        }
+        var (tracks, skipped) = context.songs(entries)
+        guard !tracks.isEmpty else {
+            throw SonosError("\(rejected) The app then tried to add its songs one at a time, but Apple Music could not identify any of them.")
+        }
+        if shuffle { tracks.shuffle() }
+
+        var size = 16
+        var index = 0
+        var added = 0
+        var started = false
+        var refusedInARow = 0
+        var retried = false
+        while index < tracks.count {
+            try Task.checkCancellation()
+            let batch = tracks[index..<min(index + size, tracks.count)]
+            do {
+                let receipt = try await av("AddMultipleURIsToQueue", [
+                    ("UpdateID", "0"), ("NumberOfURIs", String(batch.count)),
+                    ("EnqueuedURIs", batch.map(\.uri).joined(separator: " ")),
+                    ("EnqueuedURIsMetaData", batch.map(\.metadata).joined(separator: " ")),
+                    ("ContainerURI", ""), ("ContainerMetaData", ""),
+                    ("DesiredFirstTrackNumberEnqueued", "0"), ("EnqueueAsNext", "0")
+                ])
+                if !started {
+                    // The songs were shuffled before they were sent, so the queue plays in order.
+                    try await startQueue(first: receipt.number("FirstTrackNumberEnqueued"), count: batch.count, shuffle: false)
+                    started = true
+                }
+                index += batch.count
+                added += batch.count
+                refusedInARow = 0
+                retried = false
+                size = min(16, size * 2)
+                await progress?(index, tracks.count)
+            } catch let fault as SOAPFault {
+                // Sonos refuses a whole batch for one song. Narrow down to the song, then leave it out.
+                if batch.count > 1 {
+                    size = max(1, batch.count / 2)
+                    continue
+                }
+                if !retried {
+                    // Apple Music can refuse a playable song for a moment.
+                    retried = true
+                    try await Task.sleep(for: .seconds(Self.songRetryDelay))
+                    continue
+                }
+                retried = false
+                skipped.append(tracks[index].title)
+                index += 1
+                refusedInARow += 1
+                // This many refusals in a row point to the account or the service, not to the songs.
+                guard refusedInARow >= 5 else { continue }
+                if !started {
+                    throw SonosError("\(rejected) The app then tried to add its songs one at a time, and Sonos refused those too (error \(fault.code)). Check that Apple Music plays in the Sonos app.")
+                }
+                skipped += tracks[index...].map(\.title)
+                break
+            }
+        }
+        guard started else {
+            throw SonosError("\(rejected) The app then tried to add its songs one at a time, and Sonos refused them all.")
+        }
+        return PlaylistResult(added: added, skipped: skipped)
+    }
+
+    /// Seconds to wait before asking again for a song Sonos refused.
+    @TaskLocal static var songRetryDelay = 2.0
+
+    /// The new songs are at the end of the queue. Removes everything before them and plays.
+    private func startQueue(first: Int, count: Int, shuffle: Bool) async throws {
+        if first > 1 {
+            _ = try await av("RemoveTrackRangeFromQueue", [("UpdateID", "0"), ("StartingIndex", "1"), ("NumberOfTracks", String(first - 1))])
+        }
+        _ = try await av("SetAVTransportURI", [("CurrentURI", queueURI), ("CurrentURIMetaData", "")])
+        _ = try await av("SetPlayMode", [("NewPlayMode", shuffle ? "SHUFFLE_NOREPEAT" : "NORMAL")])
+        _ = try await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(shuffle ? Int.random(in: 1...max(1, count)) : 1))])
+        _ = try await av("Play", [("Speed", "1")])
+    }
+}

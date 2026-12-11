@@ -1,0 +1,104 @@
+import Foundation
+import MusicKit
+import Observation
+import SonosLAN
+
+/// A playlist or station found in Apple Music, with the artwork MusicKit can draw for it.
+struct MusicChoice: Identifiable {
+    let item: SavedItem
+    let artwork: Artwork?
+    var id: String { item.id }
+
+    init?(_ playlist: Playlist) {
+        // Sonos is asked for the shared ID first. It also works when Sonos uses another Apple Account.
+        let ids = PlaylistSongs.identifiers(playlist).filter { ApplePlaylistID($0) != nil }
+            .sorted { ($0.hasPrefix("p.") ? 1 : 0, $0) < ($1.hasPrefix("p.") ? 1 : 0, $1) }
+        guard let first = ids.first else { return nil }
+        let curator = playlist.curatorName.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? ""
+        item = SavedItem(id: first, kind: .playlist, appleIDs: ids, title: playlist.name, subtitle: "Playlist" + curator,
+                         artwork: Self.address(playlist.artwork))
+        artwork = playlist.artwork
+    }
+
+    init?(_ station: Station) {
+        let id = station.id.rawValue
+        guard AppleStationID(id) != nil else { return nil }
+        item = SavedItem(id: id, kind: .station, appleIDs: [id], title: station.name, subtitle: "Station", artwork: Self.address(station.artwork))
+        artwork = station.artwork
+    }
+
+    /// Artwork of a personal playlist has an address only MusicKit can load, so it is not kept.
+    private static func address(_ artwork: Artwork?) -> URL? {
+        artwork?.url(width: 240, height: 240).flatMap { $0.scheme == "https" ? $0 : nil }
+    }
+}
+
+/// What the Add Music sheet offers: the listener's playlists, what they played lately, and a catalog search.
+@MainActor @Observable
+final class MusicBrowser {
+    private(set) var authorization = MusicAuthorization.currentStatus
+    private(set) var playlists: [MusicChoice] = []
+    private(set) var recent: [MusicChoice] = []
+    private(set) var found: [MusicChoice] = []
+    private(set) var loading = false
+    private(set) var searching = false
+    private(set) var problem: String?
+
+    func connect() async {
+        authorization = await MusicAuthorization.request()
+        await load()
+    }
+
+    func load() async {
+        authorization = MusicAuthorization.currentStatus
+        guard authorization == .authorized, !loading else { return }
+        loading = true
+        defer { loading = false }
+        async let recents = Self.recentlyPlayed()
+        do {
+            var request = MusicLibraryRequest<Playlist>()
+            request.sort(by: \.name, ascending: true)
+            playlists = try await PlaylistSongs.libraryPages(request).compactMap(MusicChoice.init)
+            problem = nil
+        } catch {
+            problem = "Apple Music could not load your playlists. Check that you are signed in to Music, then try again."
+        }
+        recent = await recents
+    }
+
+    func search(_ text: String) async {
+        let term = text.trimmingCharacters(in: .whitespaces)
+        guard authorization == .authorized, !term.isEmpty else {
+            found = []
+            searching = false
+            return
+        }
+        searching = true
+        defer { if !Task.isCancelled { searching = false } }
+        do {
+            var request = MusicCatalogSearchRequest(term: term, types: [Playlist.self, Station.self])
+            request.limit = 15
+            let response = try await request.response()
+            guard !Task.isCancelled else { return }
+            found = response.stations.compactMap(MusicChoice.init) + response.playlists.compactMap(MusicChoice.init)
+            problem = nil
+        } catch {
+            guard !Task.isCancelled else { return }
+            found = []
+            problem = "Apple Music search is not available right now. \(error.localizedDescription)"
+        }
+    }
+
+    private static func recentlyPlayed() async -> [MusicChoice] {
+        var request = MusicRecentlyPlayedContainerRequest()
+        request.limit = 30
+        guard let items = try? await request.response().items else { return [] }
+        return items.compactMap { item in
+            switch item {
+            case .playlist(let playlist): return MusicChoice(playlist)
+            case .station(let station): return MusicChoice(station)
+            default: return nil
+            }
+        }
+    }
+}
