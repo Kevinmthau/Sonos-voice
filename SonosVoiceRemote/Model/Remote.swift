@@ -45,7 +45,7 @@ final class Remote {
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var needsRegroup = false
     @ObservationIgnored private var regroupDelay: Task<Void, Never>?
-    @ObservationIgnored private var regroupWork: Task<Void, Never>?
+    @ObservationIgnored private var regroupWork: Task<Bool, Never>?
     @ObservationIgnored private var presetVolumes: [String: Int]?
     @ObservationIgnored private var playTask: Task<Void, Never>?
     /// The coordinator a playlist is being added to, while it is.
@@ -222,6 +222,9 @@ final class Remote {
     /// Waits a moment for further taps, then groups the chosen rooms.
     private func roomsChanged(after delay: Duration) {
         guard live else { return }
+        // A pending play belongs to the selection at the tap, even if the listener changes back.
+        // Once the first batch is playing, regroup() handles any coordinator handoff.
+        if starting != nil, loading == nil { stopLoading() }
         needsRegroup = true
         regroupDelay?.cancel()
         regroupDelay = Task { [weak self] in
@@ -231,26 +234,30 @@ final class Remote {
     }
 
     private func startRegroup() {
-        guard regroupWork == nil else { return }
+        guard needsRegroup, regroupWork == nil else { return }
         regroupWork = Task { [weak self] in
+            var grouped = false
             while let self, self.needsRegroup {
                 self.needsRegroup = false
-                await self.regroup()
+                grouped = await self.regroup()
             }
             self?.regroupWork = nil
             await self?.refresh()
+            return grouped
         }
     }
 
-    /// Returns once the speakers match the chosen rooms and volumes, or once setting them has failed.
-    func settle() async {
+    /// Waits for pending volume sends and reports whether the final regroup succeeded.
+    @discardableResult
+    func settle() async -> Bool {
         regroupDelay?.cancel()
-        if needsRegroup { startRegroup() }
-        await regroupWork?.value
+        startRegroup()
+        let grouped = await regroupWork?.value ?? true
         for sender in volumeSenders.values { await sender.value }
+        return grouped && !roomsBusy
     }
 
-    private func regroup() async {
+    private func regroup() async -> Bool {
         let target = selection
         regroups += 1
         defer {
@@ -264,21 +271,23 @@ final class Remote {
             leaderID = nil
             nowPlaying = nil
             groupVolume = nil
-            return
+            return true
         }
         do {
             guard let entry = rooms.first(where: { target.contains($0.id) }) else {
                 throw SonosError("Those rooms are not available right now.")
             }
             leaderID = try await speaker(for: entry).gather(target, keeping: leaderID).coordinator.id
-            if let levels = presetVolumes {
+            if !needsRegroup, let levels = presetVolumes {
                 presetVolumes = nil
                 for (id, level) in levels where target.contains(id) { setVolume(level, for: id) }
             }
+            return true
         } catch {
             speakers = [:]
             // A newer choice is about to replace this one, so its failure no longer matters.
             if !needsRegroup { notice = error.localizedDescription }
+            return false
         }
     }
 
@@ -342,10 +351,12 @@ final class Remote {
             return
         }
         playTask?.cancel()
+        let target = selection
+        loadingOn = nil
         starting = item.id
         loading = nil
         playTask = Task { [weak self] in
-            await self?.start(item, shuffle: shuffle)
+            await self?.start(item, shuffle: shuffle, target: target)
             guard let self, self.starting == item.id, !Task.isCancelled else { return }
             self.starting = nil
             self.loading = nil
@@ -355,22 +366,23 @@ final class Remote {
     /// Returns once the item last asked for has started or failed.
     func finishStarting() async { await playTask?.value }
 
-    private func start(_ item: SavedItem, shuffle: Bool) async {
-        if leaderID == nil { needsRegroup = true }
-        await settle()
-        guard !Task.isCancelled, let leader else { return }
+    private func start(_ item: SavedItem, shuffle: Bool, target: Set<String>) async {
+        guard !Task.isCancelled, selection == target else { return }
+        if leaderID == nil && !roomsBusy { needsRegroup = true }
+        guard await settle(), !Task.isCancelled, selection == target, let leader else { return }
         do {
             let coordinator = try await speaker(for: leader)
+            guard !Task.isCancelled, !roomsBusy, selection == target, leaderID == coordinator.id else { return }
             loadingOn = leader.id
-            defer { if loadingOn == leader.id { loadingOn = nil } }
+            defer { if !Task.isCancelled, loadingOn == leader.id { loadingOn = nil } }
             switch item.kind {
             case .station:
                 guard let id = AppleStationID(item.id) else { throw SonosError("“\(item.title)” is not a station Sonos can play.") }
-                try await coordinator.playAppleStation(id, title: item.title)
+                try await coordinator.playAppleStation(id, title: item.title, expectedRooms: target)
             case .playlist:
                 let songs = songs
                 let result = try await coordinator.playApplePlaylist(item.appleIDs.compactMap(ApplePlaylistID.init), title: item.title, shuffle: shuffle,
-                                                                     songs: { try await songs(item) },
+                                                                     expectedRooms: target, songs: { try await songs(item) },
                                                                      progress: { [weak self] added, total in await self?.report(item, added, total) })
                 if !result.skipped.isEmpty, !Task.isCancelled { notice = Self.skippedMessage(result) }
             }
@@ -393,7 +405,7 @@ final class Remote {
     }
 
     private func report(_ item: SavedItem, _ added: Int, _ total: Int) {
-        guard starting == item.id else { return }
+        guard !Task.isCancelled, starting == item.id else { return }
         loading = added < total ? "Adding songs: \(added) of \(total)" : nil
     }
 
