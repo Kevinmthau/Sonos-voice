@@ -163,6 +163,125 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.notice)
     }
 
+    func testRefusedJoinPreservesThePlayingQueueUntilASuccessfulRetry() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let kitchen = home["Kitchen"]
+        kitchen.queue = ["1", "2"]
+        kitchen.track = 1
+        kitchen.source = kitchen.queueURI
+        kitchen.state = "PLAYING"
+        home.playlists["pl.jazz"] = ["3", "4"]
+        home["Office"].faulting = ["SetAVTransportURI"]
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+
+        remote.toggle(room("Office", remote))
+        remote.play(playlist)
+        await remote.finishStarting()
+
+        XCTAssertTrue(remote.notice?.contains("701") == true)
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.loading)
+        XCTAssertFalse(remote.roomsBusy)
+        XCTAssertEqual(kitchen.queue, ["1", "2"])
+        XCTAssertEqual(kitchen.state, "PLAYING")
+        XCTAssertTrue(home.players.allSatisfy { $0.requested.isEmpty && $0.log.isEmpty })
+
+        home["Office"].faulting = []
+        remote.notice = nil
+        remote.apply(Preset(name: "Both", rooms: home.players.map(\.id)))
+        remote.play(playlist)
+        await remote.finishStarting()
+        XCTAssertEqual(home.layout, [["Kitchen", "Office"]])
+        XCTAssertEqual(kitchen.queue, ["3", "4"])
+        XCTAssertNil(remote.notice)
+    }
+
+    func testRefusedDepartureDoesNotStartAStationInTheOldGroup() async {
+        let home = FixtureHousehold([["Kitchen", "Office"]])
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.toggle(room("Office", remote))
+        await remote.settle()
+        home["Office"].faulting = ["BecomeCoordinatorOfStandaloneGroup"]
+
+        remote.toggle(room("Office", remote))
+        remote.play(station)
+        await remote.finishStarting()
+
+        XCTAssertTrue(remote.notice?.contains("701") == true)
+        XCTAssertNil(remote.starting)
+        XCTAssertEqual(home.layout, [["Kitchen", "Office"]])
+        XCTAssertTrue(home.players.allSatisfy { $0.requested.isEmpty && $0.log.isEmpty })
+    }
+
+    func testRapidRoomChangesCannotRedirectAPendingPlay() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.play(station)
+        // Change the selection before the play task gets a turn on the main actor.
+        remote.toggle(room("Office", remote))
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        await remote.finishStarting()
+
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertNil(remote.starting)
+        XCTAssertTrue(home.players.allSatisfy { $0.requested.isEmpty && $0.log.isEmpty })
+
+        remote.play(station)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Office"].state, "PLAYING")
+        XCTAssertTrue(home["Kitchen"].log.isEmpty)
+    }
+
+    func testChangingRoomsAndBackWhileFetchingSongsCancelsTheStart() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        let office = room("Office", remote)
+        remote.songs = { [weak remote] _ in
+            guard let remote else { throw CancellationError() }
+            await MainActor.run {
+                remote.toggle(office)
+                remote.toggle(office)
+            }
+            return [ApplePlaylistTrack(identifiers: ["10"], title: "Song 10")]
+        }
+        remote.play(playlist)
+        await remote.finishStarting()
+        await remote.settle()
+
+        XCTAssertFalse(home["Kitchen"].requested.isEmpty)
+        XCTAssertTrue(home["Kitchen"].batchSizes.isEmpty)
+        XCTAssertTrue(home.players.allSatisfy { $0.log.isEmpty && $0.queue.isEmpty })
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.notice)
+    }
+
+    func testUnexpectedGroupChangeBeforeNextPollBlocksPlayback() async throws {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        try await home.speaker("Office").join(coordinator: room("Kitchen", remote))
+
+        remote.play(station)
+        await remote.finishStarting()
+
+        XCTAssertNotNil(remote.notice)
+        XCTAssertNil(remote.starting)
+        XCTAssertTrue(home["Kitchen"].log.isEmpty)
+        XCTAssertTrue(home.players.allSatisfy { $0.requested.isEmpty })
+    }
+
     func testAddsSongsItselfWhenSonosRefusesThePlaylist() async {
         let home = FixtureHousehold([["Kitchen"]])
         home.refusedSongs = ["12"]
