@@ -265,6 +265,31 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.notice)
     }
 
+    func testAnotherControllerAddsARoomWhileFetchingSongs() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        home["Kitchen"].queue = ["1", "2"]
+        let remote = remote(home)
+        await remote.refresh()
+        let kitchen = room("Kitchen", remote)
+        let office = room("Office", remote)
+        let session = home.session()
+        remote.toggle(kitchen)
+        remote.songs = { _ in
+            try await Speaker.connect(office.location, session: session).join(coordinator: kitchen)
+            return [ApplePlaylistTrack(identifiers: ["10"], title: "Song 10")]
+        }
+
+        remote.play(playlist)
+        await remote.finishStarting()
+
+        XCTAssertEqual(home.layout, [["Kitchen", "Office"]])
+        XCTAssertEqual(home["Kitchen"].queue, ["1", "2"])
+        XCTAssertTrue(home["Kitchen"].batchSizes.isEmpty)
+        XCTAssertTrue(home["Kitchen"].log.isEmpty)
+        XCTAssertEqual(remote.notice, "The Sonos group changed. Check the rooms and try again.")
+        XCTAssertNil(remote.starting)
+    }
+
     func testUnexpectedGroupChangeBeforeNextPollBlocksPlayback() async throws {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         let remote = remote(home)

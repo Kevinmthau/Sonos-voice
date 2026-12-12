@@ -372,22 +372,17 @@ final class Remote {
         guard await settle(), !Task.isCancelled, selection == target, let leader else { return }
         do {
             let coordinator = try await speaker(for: leader)
-            // A saved leader or a refresh after a failed join can still point at the old group.
-            let groups = try await coordinator.groups()
             guard !Task.isCancelled, !roomsBusy, selection == target, leaderID == coordinator.id else { return }
-            guard groups.contains(where: { $0.coordinator.id == coordinator.id && Set($0.rooms.map(\.id)) == target }) else {
-                throw SonosError("The Sonos group changed. Check the rooms and try again.")
-            }
             loadingOn = leader.id
             defer { if !Task.isCancelled, loadingOn == leader.id { loadingOn = nil } }
             switch item.kind {
             case .station:
                 guard let id = AppleStationID(item.id) else { throw SonosError("“\(item.title)” is not a station Sonos can play.") }
-                try await coordinator.playAppleStation(id, title: item.title)
+                try await coordinator.playAppleStation(id, title: item.title, expectedRooms: target)
             case .playlist:
                 let songs = songs
                 let result = try await coordinator.playApplePlaylist(item.appleIDs.compactMap(ApplePlaylistID.init), title: item.title, shuffle: shuffle,
-                                                                     songs: { try await songs(item) },
+                                                                     expectedRooms: target, songs: { try await songs(item) },
                                                                      progress: { [weak self] added, total in await self?.report(item, added, total) })
                 if !result.skipped.isEmpty, !Task.isCancelled { notice = Self.skippedMessage(result) }
             }
