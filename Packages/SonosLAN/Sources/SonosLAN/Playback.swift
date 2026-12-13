@@ -217,14 +217,14 @@ extension Speaker {
         let (context, _) = try await appleContext()
 
         // A long playlist starts with its first song alone.
-        var opening: (tracks: [ServiceResource], skipped: [String])?
+        var opening: Opening?
         if let early = listing, let entries = await Self.value(of: early, within: Self.quickStartWait),
            let found = try? context.songs(entries), found.resources.count >= Self.quickStartMinimum {
             var tracks = found.resources
             if shuffle { tracks.shuffle() }
             try await confirmPlaybackRooms(expectedRooms)
-            if try await playOpening(tracks[0..<1], expectedRooms: expectedRooms) {
-                opening = (tracks, found.unidentified)
+            if let position = try await playOpening(tracks[0..<1], expectedRooms: expectedRooms) {
+                opening = Opening(tracks: tracks, skipped: found.unidentified, position: position, started: .now)
                 await progress?(1, tracks.count)
             }
         }
@@ -237,8 +237,9 @@ extension Speaker {
             } catch where opening != nil {
                 continue
             }
-            if opening == nil { try await confirmPlaybackRooms(expectedRooms) }
+            try await confirmPlaybackRooms(expectedRooms)
             var reply: Element?
+            var timedOut = false
             do {
                 reply = try await av("AddURIToQueue", [
                     ("EnqueuedURI", resource.uri), ("EnqueuedURIMetaData", resource.metadata),
@@ -249,6 +250,7 @@ extension Speaker {
                 continue
             } catch {
                 guard opening != nil, !Task.isCancelled else { throw error }
+                timedOut = [.timedOut, .networkConnectionLost].contains((error as? URLError)?.code)
             }
             guard let opening else {
                 guard let reply else { continue }
@@ -258,20 +260,21 @@ extension Speaker {
                                      title: title, expectedRooms: expectedRooms)
                 return PlaylistResult(added: count, skipped: [])
             }
-            // Music is playing. Without a readable answer Sonos may have added the playlist anyway, or may still be
-            // adding it, as when a very long one outlasts the request. The queue tells, and the playlist is never sent
-            // a second time, since a late copy would land behind the first.
+            // Music is playing. Without a readable answer Sonos may have added the playlist anyway, or, when the
+            // request ran out of time or lost its answer, may still be adding a long one. The queue tells, and the
+            // playlist is never sent a second time, since a late copy would land behind the first.
             let landed: (first: Int, count: Int)
             if let reply, let count = try? reply.number("NumTracksAdded"), let first = try? reply.number("FirstTrackNumberEnqueued") {
                 guard count > 0 else { continue }
                 landed = (first, count)
-            } else if let length = await settledQueueLength() {
-                landed = (2, length - 1)
+            } else if let length = await settledQueueLength(beyond: opening.position, patient: timedOut) {
+                landed = (opening.position + 1, length - opening.position)
             } else {
                 try Task.checkCancellation()
                 throw SonosError("“\(title)” started, but Sonos did not confirm that the rest of the playlist was added. It may still appear in the queue.")
             }
-            let removed = try await finishQuickStart(opening, first: landed.first, count: landed.count, shuffle: shuffle, progress: progress)
+            let removed = try await finishQuickStart(opening, first: landed.first, count: landed.count, shuffle: shuffle,
+                                                     expectedRooms: expectedRooms, progress: progress)
             return PlaylistResult(added: landed.count + (removed ? 0 : 1), skipped: [])
         }
 
@@ -281,7 +284,7 @@ extension Speaker {
         var index = 0
         var started = false
         if let opening {
-            (tracks, skipped) = opening
+            (tracks, skipped) = (opening.tracks, opening.skipped)
             index = 1
             started = true
         } else {
@@ -375,20 +378,19 @@ extension Speaker {
         ])
     }
 
-    /// Tidies the queue once Sonos has added the whole playlist behind its opening song, which plays at track 1.
+    /// Tidies the queue once Sonos has added the whole playlist behind its opening song.
     /// Music is playing, so a failure to tidy is not worth reporting. Reports whether the second copy was removed.
     @discardableResult
-    private func finishQuickStart(_ opening: (tracks: [ServiceResource], skipped: [String]), first: Int, count: Int, shuffle: Bool,
+    private func finishQuickStart(_ opening: Opening, first: Int, count: Int, shuffle: Bool, expectedRooms: Set<String>?,
                                   progress: (@Sendable (_ added: Int, _ total: Int) async -> Void)?) async throws -> Bool {
-        // A cancelled start means another one has begun, and tidying would change its queue.
-        try Task.checkCancellation()
+        // A cancelled start means another one has begun, and tidying would change its queue. A changed group is not ours to tidy.
+        try await confirmPlaybackRooms(expectedRooms)
         let copy = await removeCopy(of: opening.tracks[0], from: first, count: count)
         if shuffle { _ = try? await av("SetPlayMode", [("NewPlayMode", "SHUFFLE_NOREPEAT")]) }
-        // A short opening song can end before the rest arrives, and Sonos stops at the end of a queue. Sonos
-        // apps pause rather than stop a queue, so a stop here is the queue running out.
-        if (try? await av("GetTransportInfo").value("CurrentTransportState")) == "STOPPED" {
+        // A short opening song can end before the rest arrives, and Sonos stops at the end of a queue.
+        if await openingRanOut(opening) {
             // Skip the opening song's second copy if it stayed right behind it.
-            let next = copy.position == 2 && !copy.removed ? 3 : 2
+            let next = copy.position == opening.position + 1 && !copy.removed ? opening.position + 2 : opening.position + 1
             if (try? await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(next))])) != nil {
                 _ = try? await av("Play", [("Speed", "1")])
             }
@@ -397,19 +399,37 @@ extension Speaker {
         return copy.removed
     }
 
+    /// Whether the queue stopped because the opening song came to its end, rather than because someone stopped it.
+    private func openingRanOut(_ opening: Opening) async -> Bool {
+        guard (try? await av("GetTransportInfo").value("CurrentTransportState")) == "STOPPED" else { return false }
+        // Without a known length, a stop is taken as the end: Sonos apps pause a queue rather than stop it.
+        guard let info = try? await av("GetPositionInfo"), let length = Self.seconds(try? info.value("TrackDuration")), length > 0 else {
+            return true
+        }
+        return ContinuousClock.now - opening.started >= .seconds(length - 3)
+    }
+
+    /// Seconds in an H:MM:SS time. Nil if it is not one.
+    static func seconds(_ time: String?) -> Int? {
+        guard let parts = time?.split(separator: ":").map({ Int($0) }), parts.count == 3, !parts.contains(nil) else { return nil }
+        return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!
+    }
+
     /// The queue's length once three readings agree, after a request to add a playlist went unanswered.
-    /// Nil if the queue does not grow past the opening song in time.
-    private func settledQueueLength() async -> Int? {
+    /// Nil if the queue does not grow past `opening`, the length it had with the opening song: in time when
+    /// `patient`, and at once otherwise, since a request that failed quickly is done.
+    private func settledQueueLength(beyond opening: Int, patient: Bool) async -> Int? {
         var readings: [Int] = []
-        for _ in 0..<Self.timeoutChecks {
+        for check in 0..<Self.timeoutChecks {
             guard !Task.isCancelled else { return nil }
             if let length = try? await soap("ContentDirectory", "Browse", [
                 ("ObjectID", "Q:0"), ("BrowseFlag", "BrowseDirectChildren"), ("Filter", ""),
                 ("StartingIndex", "0"), ("RequestedCount", "1"), ("SortCriteria", "")
             ]).number("TotalMatches") {
                 readings.append(length)
-                if length > 1, readings.suffix(3) == [length, length, length] { return length }
+                if length > opening, readings.suffix(3) == [length, length, length] { return length }
             }
+            if !patient, check == 0, (readings.last ?? 0) <= opening { return nil }
             try? await Task.sleep(for: Self.timeoutCheckInterval)
         }
         return nil
@@ -417,11 +437,11 @@ extension Speaker {
 
     /// Adds `song` behind the queue and plays it, then removes the songs before it. The previous queue stays as
     /// it was unless the song plays, and when Sonos refuses to play it the previous source is put back.
-    /// Reports whether the song plays alone in the queue.
-    private func playOpening(_ song: ArraySlice<ServiceResource>, expectedRooms: Set<String>?) async throws -> Bool {
+    /// Reports where the song plays in the queue: 1, unless the songs before it could not be removed. Nil if it does not play.
+    private func playOpening(_ song: ArraySlice<ServiceResource>, expectedRooms: Set<String>?) async throws -> Int? {
         guard let position = try? await addSongs(song).number("FirstTrackNumberEnqueued") else {
             try Task.checkCancellation()
-            return false
+            return nil
         }
         let previous = try? await transportSource()
         let previousTrack = try? await av("GetPositionInfo").number("Track")
@@ -448,12 +468,13 @@ extension Speaker {
             }
             try Task.checkCancellation()
             // The usual way checks the rooms again, and replaces the queue only once the playlist is in it.
-            return false
+            return nil
         }
         _ = try? await av("SetPlayMode", [("NewPlayMode", "NORMAL")])
-        guard position > 1 else { return true }
-        // If the songs before it stay, the usual way replaces the queue once the playlist is in it.
-        return (try? await av("RemoveTrackRangeFromQueue", [("UpdateID", "0"), ("StartingIndex", "1"), ("NumberOfTracks", String(position - 1))])) != nil
+        guard position > 1 else { return 1 }
+        // Songs before it that cannot be removed stay there, behind what plays.
+        let removed = (try? await av("RemoveTrackRangeFromQueue", [("UpdateID", "0"), ("StartingIndex", "1"), ("NumberOfTracks", String(position - 1))])) != nil
+        return removed ? 1 : position
     }
 
     /// How often, and how far apart, the queue is checked after adding a playlist ran out of time.
@@ -498,8 +519,9 @@ extension Speaker {
             for (index, item) in page.enumerated() {
                 let position = first + offset + index
                 guard position < first + count else { break scan }
-                let uri = item.child("res")?.text ?? ""
-                if song.keys.contains(where: { uri.hasPrefix("x-sonos-http:\($0).mp4") }) {
+                // Sonos may spell the escape in capitals.
+                let uri = (item.child("res")?.text ?? "").lowercased()
+                if song.keys.contains(where: { uri.hasPrefix("x-sonos-http:\($0.lowercased()).mp4") }) {
                     found = position
                     break scan
                 }
@@ -582,4 +604,15 @@ private final class FirstAnswer<T: Sendable>: @unchecked Sendable {
         waiting?.resume(returning: value)
         work?()
     }
+}
+
+/// A long playlist's first song, playing on its own while Sonos adds the playlist.
+private struct Opening {
+    /// The playlist's songs in the order they play, the opening song first.
+    let tracks: [ServiceResource]
+    /// Songs Apple Music could not identify.
+    let skipped: [String]
+    /// Where the opening song is in the queue.
+    let position: Int
+    let started: ContinuousClock.Instant
 }

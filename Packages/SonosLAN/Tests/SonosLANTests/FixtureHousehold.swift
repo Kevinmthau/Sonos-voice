@@ -147,6 +147,8 @@ final class FixturePlayer {
     var losesPlaylistReply = false
     /// Sonos fails to add a playlist, and answers with no SOAP fault.
     var failsPlaylistAdd = false
+    /// The length the current track reports, as H:MM:SS.
+    var trackDuration: String?
 
     init(id: String, name: String) {
         self.id = id
@@ -202,6 +204,7 @@ final class FixturePlayer {
             let metadata = streamMetadata ?? song.map { "<DIDL-Lite xmlns:dc=\"urn:dc\" xmlns:upnp=\"urn:upnp\"><item><dc:title>Song \($0)</dc:title><dc:creator>Artist \($0)</dc:creator><upnp:albumArtURI>/getaa?u=\($0)</upnp:albumArtURI></item></DIDL-Lite>" } ?? ""
             let trackURI = streamTrack ?? song.map { "x-sonos-http:song%3a\($0).mp4?sid=\(household.serviceID)" } ?? ""
             output = [("Track", String(track)), ("TrackURI", trackURI), ("TrackMetaData", metadata)]
+            if let trackDuration { output.append(("TrackDuration", trackDuration)) }
         case "AddURIToQueue":
             let uri = try input.value("EnqueuedURI")
             requested.append((uri, try input.value("EnqueuedURIMetaData")))

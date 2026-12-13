@@ -192,6 +192,21 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(Array(kitchen.log.suffix(2)), ["Seek", "Play"])
     }
 
+    func testDoesNotRestartAQueueSomeoneStoppedDuringTheFirstSong() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let ids = (100..<160).map(String.init)
+        home.playlists["p.XyZ789"] = ids
+        let kitchen = home["Kitchen"]
+        kitchen.stopsWhileAddingPlaylist = true
+        kitchen.trackDuration = "0:04:00"
+
+        _ = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+
+        XCTAssertEqual(kitchen.queue, ids)
+        XCTAssertEqual(kitchen.state, "STOPPED")
+        XCTAssertEqual(kitchen.track, 1)
+    }
+
     func testAPlaylistThatOutlastsItsRequestIsFoundInTheQueue() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         let ids = (100..<160).map(String.init)
