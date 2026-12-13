@@ -34,6 +34,15 @@ extension Speaker {
         _ = try await soap("GroupRenderingControl", "SetGroupVolume", [("InstanceID", "0"), ("DesiredVolume", String(value))])
     }
 
+    /// Whether every room of the group this speaker coordinates is muted.
+    public func groupMuted() async throws -> Bool {
+        try await soap("GroupRenderingControl", "GetGroupMute", [("InstanceID", "0")]).value("CurrentMute") == "1"
+    }
+
+    public func setGroupMuted(_ muted: Bool) async throws {
+        _ = try await soap("GroupRenderingControl", "SetGroupMute", [("InstanceID", "0"), ("DesiredMute", muted ? "1" : "0")])
+    }
+
     /// Whether the group this speaker coordinates is playing.
     func isPlaying() async -> Bool {
         (try? await av("GetTransportInfo").value("CurrentTransportState")) == "PLAYING"

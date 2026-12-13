@@ -193,6 +193,112 @@ final class PlaybackTests: XCTestCase {
         XCTAssertTrue(playing.isPlaying)
     }
 
+    func testSongStationPlaysByItsSongSeededID() async throws {
+        // Verified on real speakers: Sonos plays ra.<song catalog ID> with the address and metadata of any station.
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        let speaker = try await home.speaker("Kitchen")
+        try await speaker.playAppleStation(AppleStationID("ra.268443131")!, title: "Blue In Green Station", expectedRooms: [kitchen.id])
+        XCTAssertEqual(kitchen.source, "x-sonosapi-radio:radio%3ara.268443131?sid=204&flags=8300")
+        XCTAssertEqual(kitchen.state, "PLAYING")
+        let didl = try Element.parse(kitchen.requested[0].metadata)
+        XCTAssertEqual(didl.descendants("title").first?.text, "Blue In Green Station")
+        XCTAssertEqual(didl.descendants("item").first?.attributes["id"], "100c706cradio%3ara.268443131")
+    }
+
+    func testAStationAppleMusicLacksPutsBackWhatWasThere() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        home.missingStations = ["ra.999"]
+        kitchen.queue = ["1", "2"]
+        kitchen.source = kitchen.queueURI
+        kitchen.state = "PAUSED_PLAYBACK"
+        let speaker = try await home.speaker("Kitchen")
+        do {
+            try await speaker.playAppleStation(AppleStationID("ra.999")!, title: "Gone Station")
+            XCTFail("A missing station should not play")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.hasPrefix("Sonos could not play “Gone Station” (error 701)."), error.localizedDescription)
+        }
+        XCTAssertEqual(kitchen.source, kitchen.queueURI)
+        XCTAssertEqual(kitchen.queue, ["1", "2"])
+        XCTAssertNotEqual(kitchen.state, "PLAYING")
+    }
+
+    func testAStationAppleMusicLacksResumesWhatWasPlaying() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        home.missingStations = ["ra.999"]
+        kitchen.queue = ["1", "2"]
+        kitchen.source = kitchen.queueURI
+        kitchen.state = "PLAYING"
+        let speaker = try await home.speaker("Kitchen")
+        do {
+            try await speaker.playAppleStation(AppleStationID("ra.999")!, title: "Gone Station")
+            XCTFail("A missing station should not play")
+        } catch {}
+        XCTAssertEqual(kitchen.source, kitchen.queueURI)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
+    func testAStationDoesNotStartWhenTheGroupChanged() async throws {
+        let home = FixtureHousehold([["Kitchen", "Den"]])
+        let speaker = try await home.speaker("Kitchen")
+        do {
+            try await speaker.playAppleStation(AppleStationID("ra.268443131")!, title: "Blue In Green Station", expectedRooms: [home["Kitchen"].id])
+            XCTFail("The station should not play in rooms that were not chosen")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "The Sonos group changed. Check the rooms and try again.")
+        }
+        XCTAssertEqual(home["Kitchen"].state, "STOPPED")
+        XCTAssertTrue(home["Kitchen"].requested.isEmpty)
+    }
+
+    func testReadsTheAppleMusicSongPlayingNow() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        let speaker = try await home.speaker("Kitchen")
+        // A station names its songs with this address, as seen on real speakers.
+        kitchen.streamTrack = "x-sonosprog-http:song%3a1440950520.mp4?sid=204&flags=8232&sn=18"
+        let playing = try await speaker.nowPlaying()
+        XCTAssertEqual(playing.appleSong, .catalog("1440950520"))
+        let fromStation = try await speaker.appleSong(trackURI: playing.track)
+        XCTAssertEqual(fromStation, .catalog("1440950520"))
+        let fromLibrary = try await speaker.appleSong(trackURI: "x-sonos-http:librarytrack%3ai.V7BazdZFVoN4MR.mp4?sid=204&flags=8232&sn=18")
+        XCTAssertEqual(fromLibrary, .library("i.V7BazdZFVoN4MR"))
+        // Another service's song is not taken for an Apple Music one.
+        let other = try await speaker.appleSong(trackURI: "x-sonos-http:song%3a1440950520.mp4?sid=9&flags=8232")
+        XCTAssertNil(other)
+        let broadcast = try await speaker.appleSong(trackURI: "x-sonosapi-stream:station%3aFIP?sid=585&flags=8232")
+        XCTAssertNil(broadcast)
+    }
+
+    func testAppleSongReference() {
+        XCTAssertEqual(AppleSongReference(trackURI: "x-sonos-http:song%3A42.mp4?sid=204"), .catalog("42"))
+        XCTAssertEqual(AppleSongReference(trackURI: "x-sonos-http:song%3a42.mp4?sid=204", serviceID: "204"), .catalog("42"))
+        XCTAssertNil(AppleSongReference(trackURI: "x-sonos-http:song%3a42.mp4?sid=204", serviceID: "52231"))
+        XCTAssertNil(AppleSongReference(trackURI: "x-sonos-http:song%3a42.mp4"))
+        XCTAssertNil(AppleSongReference(trackURI: "x-sonos-http:song%3a042.mp4?sid=204"))
+        XCTAssertNil(AppleSongReference(trackURI: "x-sonos-http:song%3a4x2.mp4?sid=204"))
+        XCTAssertNil(AppleSongReference(trackURI: "x-sonos-http:librarytrack%3ai..mp4?sid=204"))
+        XCTAssertNil(AppleSongReference(trackURI: "x-sonos-spotify:spotify%3atrack%3a1?sid=9"))
+        XCTAssertNil(AppleSongReference(trackURI: ""))
+    }
+
+    func testTransportSourceRoundTrips() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        let speaker = try await home.speaker("Kitchen")
+        kitchen.source = kitchen.queueURI
+        let saved = try await speaker.transportSource()
+        try await speaker.playAppleStation(AppleStationID("ra.268443131")!, title: "Blue In Green Station")
+        try await speaker.restore(saved)
+        XCTAssertEqual(kitchen.source, kitchen.queueURI)
+        try await speaker.setGroupMuted(true)
+        let muted = try await speaker.groupMuted()
+        XCTAssertTrue(muted)
+    }
+
     func testNowPlayingReadsTheTrackAndItsArtwork() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         home.playlists["pl.abc123"] = ["10", "11"]

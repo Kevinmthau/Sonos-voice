@@ -13,6 +13,8 @@ struct Probe {
       group --rooms "A,B"                     Make these rooms one group.
       playlist --room NAME --id ID [--shuffle]  Replace the room's queue with an Apple Music playlist (p. or pl. ID).
       station --room NAME --id ID             Play an Apple Music station (ra. ID).
+      station-trial --room NAME --id ID       Mute the room's group, play an Apple Music station, report what Sonos
+                                              plays, then pause and put back the source and mute setting. The room must not be playing.
       pause --room NAME                       Pause the room's group.
     """
 
@@ -59,6 +61,7 @@ struct Probe {
             let playing = try await coordinator(of: required("--room")).nowPlaying()
             print("\(playing.state): \(playing.title.isEmpty ? "nothing" : playing.title)\(playing.artist.isEmpty ? "" : " by \(playing.artist)")")
             print("source: \(playing.source)")
+            if !playing.track.isEmpty { print("track: \(playing.track)") }
         case "favorites":
             guard let first = groups.first else { return }
             for item in try await Speaker.connect(first.coordinator.location).directory("FV:2") {
@@ -80,10 +83,46 @@ struct Probe {
             guard let id = AppleStationID(raw) else { throw SonosError("“\(raw)” is not an Apple Music station ID.") }
             try await coordinator(of: required("--room")).playAppleStation(id, title: raw)
             print("Playing.")
+        case "station-trial":
+            let raw = try required("--id")
+            guard let id = AppleStationID(raw) else { throw SonosError("“\(raw)” is not an Apple Music station ID.") }
+            try await stationTrial(id, on: coordinator(of: required("--room")))
         case "pause":
             try await coordinator(of: required("--room")).control(.pause)
         default:
             print(usage)
         }
+    }
+
+    /// Checks that Sonos plays a station without being heard: the group stays muted throughout,
+    /// and its source and mute setting are put back afterward.
+    static func stationTrial(_ id: AppleStationID, on speaker: Speaker) async throws {
+        let before = try await speaker.nowPlaying()
+        guard !before.isPlaying else { throw SonosError("The room is playing. Pick a room that is not, so the trial does not interrupt it.") }
+        let source = try await speaker.transportSource()
+        let wasMuted = try await speaker.groupMuted()
+        try await speaker.setGroupMuted(true)
+        var outcome: Result<NowPlaying, Error>
+        do {
+            try await speaker.playAppleStation(id, title: id.value)
+            var latest = try await speaker.nowPlaying()
+            for _ in 0..<20 where !(latest.isPlaying && latest.state == "PLAYING" && !latest.title.isEmpty) {
+                try await Task.sleep(for: .seconds(1))
+                latest = try await speaker.nowPlaying()
+            }
+            outcome = .success(latest)
+        } catch {
+            outcome = .failure(error)
+        }
+        try? await speaker.control(.pause)
+        try? await Task.sleep(for: .milliseconds(500))
+        let restored = (try? await speaker.restore(source)) != nil
+        try? await speaker.setGroupMuted(wasMuted)
+        print("Put back source: \(restored ? "yes" : "NO") (\(source.uri.isEmpty ? "none" : source.uri))")
+        let playing = try outcome.get()
+        print("\(playing.state): \(playing.title)\(playing.artist.isEmpty ? "" : " by \(playing.artist)")")
+        print("source: \(playing.source)")
+        print("track: \(playing.track)")
+        guard playing.state == "PLAYING" else { throw SonosError("Sonos accepted the station but did not start playing it.") }
     }
 }

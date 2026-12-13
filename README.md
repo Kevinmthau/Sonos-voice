@@ -1,6 +1,6 @@
 # Sonos Remote
 
-A one-screen iPhone remote for Sonos. Choose the rooms to play in, keep room presets, and keep a list of Apple Music playlists and stations that start with one tap.
+A one-screen iPhone remote for Sonos. Choose the rooms to play in, keep room presets, and keep a list of Apple Music playlists and stations that start with one tap. Make a station from any song, as Create Station does in Apple Music.
 
 The app talks to the speakers directly over Wi-Fi. The speakers stream the music themselves, using the Apple Music account linked in the Sonos app, so playback continues after the app closes.
 
@@ -13,6 +13,12 @@ The app talks to the speakers directly over Wi-Fi. The speakers stream the music
 5. Tap a saved playlist or station to play it in the checked rooms. Swipe a playlist right, or touch and hold it, to shuffle it. Swipe left to remove an item, and tap **Edit** to reorder the list.
 
 A playlist replaces the queue of the checked rooms. A station leaves the queue as it was.
+
+### Stations from songs
+
+In **Add from Apple Music**, recently played songs and song search results open a menu when tapped. **Create Station** plays the station Apple Music makes from that song in the checked rooms. **Save Station to Music** keeps it in the Music list without playing it. Tap the song in the bar at the bottom to make a station from what is playing, and tap **+** there to save a station made from a song while it plays.
+
+The station is the song's own station, such as “Blue In Green Station”, not the artist's station. Apple Music names it `ra.` followed by the song's catalog ID, and the app plays nothing when Apple Music offers a different station. Sonos streams the station itself, as it does any Apple Music station. The app can make a station from what is playing when the song is from Apple Music; for a song from your library, this iPhone must use the same Apple Account as Sonos.
 
 If the app finds no speakers, enter the IP address of one speaker when asked. The Sonos app lists it under Settings → System → About My System.
 
@@ -42,11 +48,12 @@ xcodebuild test -project SonosVoiceRemote.xcodeproj -scheme SonosVoiceRemote -de
 
 Both suites run against simulated speakers. To see the screen with sample rooms and no network, launch a debug build with the argument `-sample`.
 
-`sonos-probe` checks the speaker package against real speakers from a Mac on the same network. `rooms`, `status` and `favorites` only read. `group`, `playlist`, `station` and `pause` change what the rooms do.
+`sonos-probe` checks the speaker package against real speakers from a Mac on the same network. `rooms`, `status` and `favorites` only read. `group`, `playlist`, `station` and `pause` change what the rooms do. `station-trial` plays a station in a room that is not playing with the room muted, reports what Sonos played, then pauses and puts back the room's source and mute setting.
 
 ```sh
 swift run --package-path Packages/SonosLAN sonos-probe rooms
 swift run --package-path Packages/SonosLAN sonos-probe playlist --room Office --id pl.0cb63941a27a478c9bfd0c0615e0ddbe
+swift run --package-path Packages/SonosLAN sonos-probe station-trial --room Gallery --id ra.268443131
 ```
 
 ## TestFlight

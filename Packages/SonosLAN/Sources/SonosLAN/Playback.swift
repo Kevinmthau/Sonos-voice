@@ -39,13 +39,16 @@ public struct NowPlaying: Equatable, Sendable {
     public let title: String
     public let artist: String
     public let artwork: URL?
+    /// The address of the song playing now, which names its Apple Music ID when it comes from Apple Music.
+    public let track: String
 
-    public init(state: String, source: String, title: String, artist: String, artwork: URL?) {
+    public init(state: String, source: String, title: String, artist: String, artwork: URL?, track: String = "") {
         self.state = state
         self.source = source
         self.title = title
         self.artist = artist
         self.artwork = artwork
+        self.track = track
     }
 
     public var isPlaying: Bool { state == "PLAYING" || state == "TRANSITIONING" }
@@ -54,6 +57,9 @@ public struct NowPlaying: Equatable, Sendable {
     /// Sources that play one continuous stream, such as an internet radio station.
     static let broadcasts = ["x-sonosapi-stream:", "x-sonosapi-hls:", "x-rincon-mp3radio:"]
     public var isEmpty: Bool { title.isEmpty }
+    /// The Apple Music song playing now, judged by the form of its address alone.
+    /// `Speaker.appleSong(trackURI:)` also checks that the address is from Apple Music.
+    public var appleSong: AppleSongReference? { AppleSongReference(trackURI: track) }
 }
 
 /// What a playlist load put in the queue.
@@ -91,6 +97,7 @@ extension Speaker {
         async let position = av("GetPositionInfo")
         let (t, m, p) = try await (transport, media, position)
         let source = try m.value("CurrentURI")
+        let trackURI = (try? p.value("TrackURI")) ?? ""
         let track = try? Element.parse(p.value("TrackMetaData"))
         let station = try? Element.parse(m.value("CurrentURIMetaData"))
         var title = track?.descendants("title").first?.text ?? ""
@@ -110,7 +117,25 @@ extension Speaker {
         let art = track?.descendants("albumArtURI").first?.text ?? ""
         let artwork = art.isEmpty ? nil : URL(string: art, relativeTo: location)?.absoluteURL
         return try NowPlaying(state: t.value("CurrentTransportState"), source: source, title: title, artist: artist,
-                              artwork: artwork.flatMap { ["http", "https"].contains($0.scheme ?? "") ? $0 : nil })
+                              artwork: artwork.flatMap { ["http", "https"].contains($0.scheme ?? "") ? $0 : nil }, track: trackURI)
+    }
+}
+
+/// What a group's transport is set to, kept so that a trial can put it back.
+public struct TransportSource: Equatable, Sendable {
+    public let uri: String
+    public let metadata: String
+}
+
+extension Speaker {
+    public func transportSource() async throws -> TransportSource {
+        let media = try await av("GetMediaInfo")
+        return try TransportSource(uri: media.value("CurrentURI"), metadata: media.value("CurrentURIMetaData"))
+    }
+
+    /// Sets the group's transport back to `source` without playing it.
+    public func restore(_ source: TransportSource) async throws {
+        _ = try await av("SetAVTransportURI", [("CurrentURI", source.uri), ("CurrentURIMetaData", source.metadata)])
     }
 }
 
@@ -131,17 +156,39 @@ extension Speaker {
     }
 
     /// Replaces what the group plays with an Apple Music station. Ask the group's coordinator.
+    ///
+    /// Sonos accepts any station address and only refuses one that Apple Music lacks when asked to play it.
+    /// The group's previous source is then put back, and played again if it was playing, so the group is not
+    /// left on a station that cannot play. Nothing is put back after other failures: the group may have
+    /// changed by then, and setting a source on a speaker that joined another group would pull it out.
     public func playAppleStation(_ station: AppleStationID, title: String, expectedRooms: Set<String>? = nil) async throws {
         let (context, playing) = try await appleContext()
         let resource = try context.station(station, title: title, playingSerial: playing)
         try await confirmPlaybackRooms(expectedRooms)
+        let previous = try? await transportSource()
+        let wasPlaying = await isPlaying()
         do {
             _ = try await av("SetAVTransportURI", [("CurrentURI", resource.uri), ("CurrentURIMetaData", resource.metadata)])
         } catch let fault as SOAPFault {
             throw SonosError("Sonos could not open “\(title)” (error \(fault.code)). Check that the station plays in the Sonos app.")
         }
         try await confirmPlaybackRooms(expectedRooms)
-        _ = try await av("Play", [("Speed", "1")])
+        do {
+            _ = try await av("Play", [("Speed", "1")])
+        } catch let fault as SOAPFault {
+            if let previous, !previous.uri.isEmpty, (try? await restore(previous)) != nil, wasPlaying {
+                _ = try? await av("Play", [("Speed", "1")])
+            }
+            throw SonosError("Sonos could not play “\(title)” (error \(fault.code)). Apple Music may not offer this station in your country, or the Apple Music account linked to Sonos cannot play it.")
+        }
+    }
+
+    /// The Apple Music song a track address from this household names, checked against its Apple Music service.
+    /// Nil when the address is from another service.
+    public func appleSong(trackURI: String) async throws -> AppleSongReference? {
+        let services = try await appleServiceIDs()
+        guard services.count == 1, let sid = services.first else { return nil }
+        return AppleSongReference(trackURI: trackURI, serviceID: sid)
     }
 
     /// Replaces the group's queue with an Apple Music playlist and plays it. Ask the group's coordinator.

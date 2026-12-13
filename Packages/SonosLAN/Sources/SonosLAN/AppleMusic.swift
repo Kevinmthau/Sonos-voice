@@ -31,6 +31,40 @@ public struct AppleStationID: Equatable, Sendable {
     var objectID: String { "100c706cradio%3a" + value }
 }
 
+/// An Apple Music song as Sonos names it in the address of what is playing.
+public enum AppleSongReference: Hashable, Sendable {
+    /// A catalog song, such as `1440950520`.
+    case catalog(String)
+    /// A song in the cloud library of the Apple Account linked to Sonos, such as `i.V7BazdZFVoN4MR`.
+    case library(String)
+
+    /// Reads a track address such as `x-sonosprog-http:song%3a1440950520.mp4?sid=204&flags=8232&sn=18`.
+    /// Nil unless the address is from `serviceID`, when given, and names one Apple Music song.
+    public init?(trackURI uri: String, serviceID: String? = nil) {
+        guard let colon = uri.firstIndex(of: ":") else { return nil }
+        let scheme = uri[..<colon]
+        guard ["x-sonos-http", "x-sonosprog-http"].contains(scheme) else { return nil }
+        let query = URLComponents(string: uri)?.queryItems
+        guard let sid = query?.first(where: { $0.name == "sid" })?.value, serviceID == nil || sid == serviceID else { return nil }
+        let rest = uri[uri.index(after: colon)...]
+        let key = (rest.split(separator: "?").first ?? "").replacingOccurrences(of: "%3A", with: "%3a")
+        guard key.hasSuffix(".mp4") else { return nil }
+        let name = key.dropLast(".mp4".count)
+        let song = "song%3a", library = "librarytrack%3a"
+        if name.hasPrefix(song) {
+            let id = name.dropFirst(song.count)
+            guard !id.isEmpty, id.first != "0", id.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            self = .catalog(String(id))
+        } else if name.hasPrefix(library + "i.") {
+            let id = name.dropFirst(library.count)
+            guard id.count > 2, id.dropFirst(2).utf8.allSatisfy({ $0 != 46 && ApplePlaylistID.allowed($0) }) else { return nil }
+            self = .library(String(id))
+        } else {
+            return nil
+        }
+    }
+}
+
 /// One song of a playlist, for adding the playlist to a speaker song by song.
 /// Identifiers may hold both the personal library ID and the catalog ID of the same song.
 public struct ApplePlaylistTrack: Codable, Sendable {

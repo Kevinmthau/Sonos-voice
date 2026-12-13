@@ -132,6 +132,13 @@ enum PlaylistSongs {
         return PlaybackParameters(track.playParameters)?.serviceIDs(kind: "song") ?? []
     }
 
+    /// A song's one catalog ID, which a library song carries in its play parameters. Nil when it has none,
+    /// as for a song added from outside Apple Music, or when its IDs disagree.
+    static func catalogID(of song: Song) -> String? {
+        let catalog = identifiers(song).filter { $0.first != "0" && !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
+        return catalog.count == 1 ? catalog.first : nil
+    }
+
     private static func identifiers(_ song: Song) -> Set<String> {
         var ids = PlaybackParameters(song.playParameters)?.serviceIDs(kind: "song") ?? []
         if song.id.rawValue.hasPrefix("i.") { ids.insert(song.id.rawValue) }

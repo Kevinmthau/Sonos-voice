@@ -2,6 +2,7 @@ import MusicKit
 import SwiftUI
 
 /// Finds playlists and stations in Apple Music. Tapping one saves it, and tapping it again removes it.
+/// Tapping a song offers to play or save the station Apple Music makes from it.
 struct AddMusicView: View {
     @Environment(Remote.self) private var remote
     @Environment(\.dismiss) private var dismiss
@@ -16,6 +17,12 @@ struct AddMusicView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                }
+                // The home screen's alert cannot show over this sheet.
+                .alert("Sonos", isPresented: Binding(get: { remote.notice != nil }, set: { if !$0 { remote.notice = nil } })) {
+                    Button("OK") {}
+                } message: {
+                    Text(remote.notice ?? "")
                 }
         }
     }
@@ -55,6 +62,9 @@ struct AddMusicView: View {
             if term.isEmpty, !browser.recent.isEmpty {
                 Section("Recently Played") { rows(browser.recent) }
             }
+            if term.isEmpty, !browser.recentSongs.isEmpty {
+                Section("Recently Played Songs") { songRows(browser.recentSongs) }
+            }
             if !mine.isEmpty {
                 Section("Your Playlists") { rows(mine) }
             }
@@ -66,18 +76,21 @@ struct AddMusicView: View {
                             ProgressView()
                             Text("Searching…").foregroundStyle(.secondary)
                         }
-                    } else if browser.found.isEmpty, browser.problem == nil {
-                        Text("No playlists or stations match “\(term)”.").foregroundStyle(.secondary)
+                    } else if browser.found.isEmpty, browser.foundSongs.isEmpty, browser.problem == nil {
+                        Text("Nothing in Apple Music matches “\(term)”.").foregroundStyle(.secondary)
                     }
+                }
+                if !browser.foundSongs.isEmpty {
+                    Section("Songs") { songRows(browser.foundSongs) }
                 }
             }
         }
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Playlists and stations")
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Playlists, stations and songs")
         .overlay {
-            if browser.loading, browser.playlists.isEmpty, browser.recent.isEmpty, term.isEmpty {
+            if browser.loading, browser.playlists.isEmpty, browser.recent.isEmpty, browser.recentSongs.isEmpty, term.isEmpty {
                 ProgressView("Loading your music…")
-            } else if !browser.loading, mine.isEmpty, browser.recent.isEmpty, term.isEmpty, browser.problem == nil {
-                ContentUnavailableView("No Playlists Yet", systemImage: "music.note.list", description: Text("Search for a playlist or station to save."))
+            } else if !browser.loading, mine.isEmpty, browser.recent.isEmpty, browser.recentSongs.isEmpty, term.isEmpty, browser.problem == nil {
+                ContentUnavailableView("No Playlists Yet", systemImage: "music.note.list", description: Text("Search for a playlist, station or song."))
             }
         }
         .task { await browser.load() }
@@ -85,6 +98,44 @@ struct AddMusicView: View {
             // Wait for a pause in typing before asking Apple Music.
             try? await Task.sleep(for: .milliseconds(350))
             if !Task.isCancelled { await browser.search(query) }
+        }
+    }
+
+    /// A song row opens a menu: play its station now, or keep the station in Music for later.
+    private func songRows(_ songs: [SongChoice]) -> some View {
+        ForEach(songs) { song in
+            let saved = remote.isStationSaved(ofSong: song.catalogID)
+            Menu {
+                Button("Create Station", systemImage: "dot.radiowaves.left.and.right") {
+                    remote.playStation(ofSong: song.catalogID, title: song.title)
+                    if !remote.selection.isEmpty { dismiss() }
+                }
+                Button(saved ? "Remove Station from Music" : "Save Station to Music", systemImage: saved ? "minus.circle" : "plus.circle") {
+                    Task { await remote.toggleStation(ofSong: song.catalogID) }
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    Group {
+                        if let artwork = song.artwork {
+                            ArtworkImage(artwork, width: 44, height: 44).clipShape(RoundedRectangle(cornerRadius: 7))
+                        } else {
+                            ArtworkTile(address: nil, size: 44)
+                        }
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(song.title).lineLimit(1)
+                        Text(song.artist.isEmpty ? "Song" : "Song · \(song.artist)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer()
+                    Image(systemName: saved ? "checkmark.circle.fill" : "dot.radiowaves.left.and.right")
+                        .font(.title3)
+                        .foregroundStyle(saved ? AnyShapeStyle(.green) : AnyShapeStyle(.tint))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(saved ? "Station saved" : "")
+            .accessibilityHint("Shows Create Station")
         }
     }
 
