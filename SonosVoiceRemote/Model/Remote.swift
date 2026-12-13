@@ -48,6 +48,8 @@ final class Remote {
     @ObservationIgnored private var leaderID: String?
     @ObservationIgnored private var speakers: [String: Speaker] = [:]
     @ObservationIgnored private var failures = 0
+    /// Whether the speaker is adding a playlist in one request, behind its first song.
+    @ObservationIgnored private var addingInOneGo = false
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var needsRegroup = false
@@ -509,22 +511,26 @@ final class Remote {
         task.cancel()
         playTask = nil
         loadingOn = nil
-        if loading != nil, let item = saved.first(where: { $0.id == starting }) {
+        // While a long playlist's first song plays, the speaker goes on adding the rest regardless.
+        if loading != nil, !addingInOneGo, let item = saved.first(where: { $0.id == starting }) {
             notice = "The rest of “\(item.title)” was not added, because the room it was playing in left the group."
         }
         starting = nil
         loading = nil
+        addingInOneGo = false
         creatingStation = nil
     }
 
     private func report(_ item: SavedItem, _ added: Int, _ total: Int) {
         guard !Task.isCancelled, starting == item.id else { return }
+        addingInOneGo = false
         loading = added < total ? "Adding songs: \(added) of \(total)" : nil
     }
 
     /// A long playlist plays its first song while Sonos adds the rest in one go, which gives no count.
     private func reportOpening(_ item: SavedItem, _ total: Int) {
         guard !Task.isCancelled, starting == item.id else { return }
+        addingInOneGo = true
         loading = "Playing · adding \(total - 1) more songs"
     }
 

@@ -220,6 +220,25 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(kitchen.state, "STOPPED")
     }
 
+    func testPlaysTheNextBatchWhenTheFirstSongEndedAlone() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let ids = (100..<160).map(String.init)
+        home.refusedSongs = ["101"]
+        let kitchen = home["Kitchen"]
+        kitchen.delays["AddURIToQueue"] = 0.3
+        kitchen.stopsOnFirstSongBatch = true
+        kitchen.trackDuration = "0:00:01"
+
+        let result = try await Speaker.$songRetryDelay.withValue(0) {
+            try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+        }
+
+        XCTAssertEqual(result.skipped, ["Song 101"])
+        XCTAssertEqual(kitchen.queue, ids.filter { $0 != "101" })
+        XCTAssertEqual(kitchen.track, 2)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
     func testAPlaylistThatOutlastsItsRequestIsFoundInTheQueue() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         let ids = (100..<160).map(String.init)
@@ -323,9 +342,11 @@ final class PlaybackTests: XCTestCase {
         earlier.cancel()
         // The new request is quicker, so without the wait it would land before the earlier one.
         kitchen.setDelay(0.05, for: "AddURIToQueue")
-        _ = try await speaker.playApplePlaylist([ApplePlaylistID("p.Other1")!], title: "Other")
+        _ = try await speaker.playApplePlaylist([ApplePlaylistID("p.Other1")!], title: "Other", songs: songs(["7", "8"]))
         try await Task.sleep(for: .milliseconds(400))
 
+        // While it waited, the new playlist's first song played on its own.
+        XCTAssertEqual(kitchen.requested.contains { $0.uri.contains("song%3a7.mp4") }, true)
         // The earlier playlist landed first, and went with the old queue.
         XCTAssertEqual(kitchen.queue, ["7", "8"])
         XCTAssertEqual(kitchen.state, "PLAYING")

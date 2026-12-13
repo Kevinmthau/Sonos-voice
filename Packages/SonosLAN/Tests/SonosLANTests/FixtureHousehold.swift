@@ -155,6 +155,8 @@ final class FixturePlayer {
     var seekedTime: String?
     /// Sonos's request to add a playlist runs out of time without adding it.
     var timesOutPlaylistAdd = false
+    /// The current song ends, and the transport stops, as the first batch of songs is added.
+    var stopsOnFirstSongBatch = false
     /// Seconds an action takes to answer. Its change happens when it answers.
     var delays: [String: Double] = [:]
 
@@ -247,6 +249,7 @@ final class FixturePlayer {
                 throw SonosError("Invalid song batch")
             }
             batchSizes.append(uris.count)
+            if stopsOnFirstSongBatch { stopsOnFirstSongBatch = false; state = "STOPPED" }
             let songs = uris.map { $0.components(separatedBy: "%3a")[1].components(separatedBy: ".mp4")[0] }
             if !household.refusedSongs.isDisjoint(with: songs) { return Self.fault800 }
             for uri in uris { requested.append((uri, "")) }

@@ -216,7 +216,10 @@ extension Speaker {
                                   progress: (@Sendable (_ added: Int, _ total: Int) async -> Void)? = nil) async throws -> PlaylistResult {
         guard !ids.isEmpty else { throw SonosError("“\(title)” has no Apple Music playlist ID.") }
         // The songs of a playlist that may be long are read at once, so its first song can play while Sonos adds it.
-        let mayBeLong = expectedLength.map { $0 >= Self.quickStartMinimum } ?? true
+        // So are those of any playlist that must wait for an add an earlier start left running.
+        let behind = await QueueAdds.shared.isRunning(on: id)
+        let minimum = behind ? 1 : Self.quickStartMinimum
+        let mayBeLong = behind || expectedLength.map { $0 >= minimum } ?? true
         var listing = mayBeLong ? songs.map { read in Task { try await read() } } : nil
         defer { listing?.cancel() }
         let (context, _) = try await appleContext()
@@ -228,16 +231,15 @@ extension Speaker {
         for id in ids {
             let resource = try context.playlist(id, title: title)
             try await confirmPlaybackRooms(expectedRooms)
-            try await waitForEarlierAdd()
-            let before = try? await queueLength()
-            let request = Task { try await self.addToQueue(resource) }
-            await QueueAdds.shared.started(request, on: self.id)
+            try Task.checkCancellation()
+            // The request waits for any earlier one at this speaker, then notes the queue's length and adds the playlist.
+            let request = await QueueAdds.shared.add(on: self.id) { try? await self.queueLength() } adding: { try await self.addToQueue(resource) }
 
             // Whichever comes first: the playlist in the queue, or its songs from Apple Music.
             if !listed, let early = listing, try await Self.finishes(early, before: request) {
                 listed = true
                 if let entries = try? await early.value, let found = try? context.songs(entries),
-                   found.resources.count >= Self.quickStartMinimum {
+                   found.resources.count >= minimum {
                     var tracks = found.resources
                     if shuffle { tracks.shuffle() }
                     if try await playAlone(tracks[0], expectedRooms: expectedRooms) {
@@ -248,7 +250,9 @@ extension Speaker {
             }
 
             let landed: Added
-            switch try await Self.outcome(of: request) {
+            let attempt = try await Self.outcome(of: request).get()
+            let before = attempt.before
+            switch attempt.result {
             case .success(let added):
                 guard added.count > 0 else { continue }
                 landed = added
@@ -273,8 +277,8 @@ extension Speaker {
                 }
             }
             if let alone {
-                try await moveToQueue(alone, first: landed.first, count: landed.count, copyAt: nil, shuffle: shuffle,
-                                      title: title, expectedRooms: expectedRooms)
+                _ = try await moveToQueue(alone, first: landed.first, count: landed.count, copyAt: nil, shuffle: shuffle,
+                                          title: title, expectedRooms: expectedRooms)
                 await progress?(landed.count, landed.count)
             } else {
                 try await startQueue(first: landed.first, count: landed.count, shuffle: shuffle, title: title, expectedRooms: expectedRooms)
@@ -309,6 +313,8 @@ extension Speaker {
 
         var index = 0
         var started = false
+        // The song played on its own ended with no song after it yet, so the next batch starts playing.
+        var playNext = false
         var size = 16
         var added = 0
         var refusedInARow = 0
@@ -353,12 +359,17 @@ extension Speaker {
                 let first = try receipt.number("FirstTrackNumberEnqueued")
                 if let alone, index == 0 {
                     // The song playing on its own leads the batch.
-                    try await moveToQueue(alone, first: first, count: batch.count, copyAt: first, shuffle: false,
-                                          title: title, expectedRooms: expectedRooms)
+                    playNext = try await moveToQueue(alone, first: first, count: batch.count, copyAt: first, shuffle: false,
+                                                     title: title, expectedRooms: expectedRooms)
                 } else {
                     try await startQueue(first: first, count: batch.count, shuffle: false, title: title, expectedRooms: expectedRooms)
                 }
                 started = true
+            } else if playNext {
+                playNext = false
+                if (try? await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(receipt.number("FirstTrackNumberEnqueued")))])) != nil {
+                    _ = try? await av("Play", [("Speed", "1")])
+                }
             }
             index += batch.count
             added += batch.count
@@ -394,11 +405,6 @@ extension Speaker {
         return Added(first: try reply.number("FirstTrackNumberEnqueued"), count: try reply.number("NumTracksAdded"))
     }
 
-    /// Waits for a playlist this speaker may still be adding for an earlier start.
-    private func waitForEarlierAdd() async throws {
-        if let earlier = await QueueAdds.shared.request(on: id) { _ = try await Self.outcome(of: earlier) }
-    }
-
     private func queueLength() async throws -> Int {
         try await soap("ContentDirectory", "Browse", [
             ("ObjectID", "Q:0"), ("BrowseFlag", "BrowseDirectChildren"), ("Filter", ""),
@@ -407,7 +413,7 @@ extension Speaker {
     }
 
     /// The queue's length once three readings agree, after a request to add a playlist went unanswered.
-    /// Nil if the queue does not grow past `before`: in time when `patient`, and at its first reading otherwise,
+    /// Nil if the queue does not grow past `before`: in time when `patient`, and at the first attempt otherwise,
     /// since a request that failed quickly is over.
     private func settledQueueLength(beyond before: Int, patient: Bool) async -> Int? {
         var readings: [Int] = []
@@ -415,9 +421,9 @@ extension Speaker {
             guard !Task.isCancelled else { return nil }
             if let length = try? await queueLength() {
                 readings.append(length)
-                if length > before, readings.suffix(3) == [length, length, length] { return length }
+                if length > before, readings.suffix(3) == [length, length, length] || !patient { return length }
             }
-            if !patient, check == 0, let last = readings.last, last <= before { return nil }
+            if !patient, check == 0 { return nil }
             try? await Task.sleep(for: Self.timeoutCheckInterval)
         }
         return nil
@@ -461,15 +467,19 @@ extension Speaker {
     /// Moves playback from the song playing on its own to its place among the new songs at the end of the queue,
     /// `first..<first + count`, at the same point in the song, and removes everything before them. If the song
     /// came to its end, the next one plays. If someone paused or stopped it, it stays paused or stopped.
+    /// Reports whether the song ended with no song after it among the new ones, so nothing plays yet.
     private func moveToQueue(_ opening: Opening, first: Int, count: Int, copyAt known: Int?, shuffle: Bool,
-                             title: String, expectedRooms: Set<String>?) async throws {
-        let state = try? await av("GetTransportInfo").value("CurrentTransportState")
+                             title: String, expectedRooms: Set<String>?) async throws -> Bool {
+        // The song was just started, so a state that cannot be read is taken as playing.
+        let state = (try? await av("GetTransportInfo").value("CurrentTransportState")) ?? "PLAYING"
         let position = try? await av("GetPositionInfo")
         let read = ContinuousClock.now
         let elapsed = Self.seconds(try? position?.value("RelTime")) ?? 0
         let length = Self.seconds(try? position?.value("TrackDuration")) ?? 0
         let ranOut = state == "STOPPED" && length > 0 && ContinuousClock.now - opening.started >= .seconds(length - 3)
-        var resume = ranOut || state == "PLAYING" || state == "TRANSITIONING"
+        let wasPlaying = state == "PLAYING" || state == "TRANSITIONING"
+        var resume = ranOut || wasPlaying
+        var nothingNext = false
         // Shuffled, the song can be anywhere among the new songs. In order, it is the first of them.
         let copy: Int?
         if let known {
@@ -486,9 +496,12 @@ extension Speaker {
                 resumeAt = elapsed > 0
             } else if copy < last {
                 track = copy + 1
+            } else if shuffle && count > 1 {
+                track = (first..<last).randomElement() ?? first
             } else {
                 track = copy
                 resume = false
+                nothingNext = true
             }
         }
         try await confirmPlaybackRooms(expectedRooms)
@@ -500,8 +513,8 @@ extension Speaker {
             _ = try await av("SetPlayMode", [("NewPlayMode", shuffle ? "SHUFFLE_NOREPEAT" : "NORMAL")])
             _ = try await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(track - first + 1))])
             if resumeAt {
-                // The song went on playing while the queue was set up.
-                let now = elapsed + Int((ContinuousClock.now - read).components.seconds)
+                // A playing song went on while the queue was set up.
+                let now = elapsed + (wasPlaying ? Int((ContinuousClock.now - read).components.seconds) : 0)
                 _ = try? await av("Seek", [("Unit", "REL_TIME"), ("Target", Self.time(now))])
             }
             if resume {
@@ -511,6 +524,7 @@ extension Speaker {
         } catch let fault as SOAPFault {
             throw SonosError("Sonos added “\(title)” to the queue but could not start it (error \(fault.code)). Try playing it again.")
         }
+        return nothingNext
     }
 
     /// Seconds in an H:MM:SS time. Nil if it is not one.
@@ -525,7 +539,7 @@ extension Speaker {
     }
 
     /// The task's result. Cancelling this task does not cancel `task`, and throws CancellationError at once.
-    private static func outcome<T: Sendable>(of task: Task<T, Error>) async throws -> Result<T, Error> {
+    private static func outcome<T: Sendable, F: Error>(of task: Task<T, F>) async throws -> Result<T, Error> {
         let answer = FirstAnswer<Result<T, Error>>()
         let result = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -543,7 +557,7 @@ extension Speaker {
     }
 
     /// Whether `task` finishes before `other`. Neither is cancelled. Cancelling this task throws CancellationError at once.
-    private static func finishes<A: Sendable, B: Sendable>(_ task: Task<A, Error>, before other: Task<B, Error>) async throws -> Bool {
+    private static func finishes<A: Sendable, B: Sendable, F: Error>(_ task: Task<A, Error>, before other: Task<B, F>) async throws -> Bool {
         let answer = FirstAnswer<Bool>()
         let first = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -563,6 +577,8 @@ extension Speaker {
     /// another of its IDs, so its title is the fallback, used only when no other entry has that title and, if
     /// given, at `expectedAt`.
     private func place(of song: ServiceResource, from first: Int, count: Int, expectedAt: Int?) async -> Int? {
+        // In order, only the expected entry is read.
+        let (first, count) = expectedAt.map { ($0, 1) } ?? (first, count)
         var byTitle: [Int] = []
         var complete = true
         var offset = 0
@@ -577,9 +593,9 @@ extension Speaker {
             for (index, item) in page.enumerated() {
                 let position = first + offset + index
                 guard position < first + count else { break scan }
-                // Sonos may spell the escape in capitals.
-                let uri = (item.child("res")?.text ?? "").lowercased()
-                if song.keys.contains(where: { uri.hasPrefix("x-sonos-http:\($0.lowercased()).mp4") }) { return position }
+                // Sonos may spell the escape in capitals. IDs keep their case.
+                let uri = (item.child("res")?.text ?? "").replacingOccurrences(of: "%3A", with: "%3a")
+                if song.keys.contains(where: { uri.hasPrefix("x-sonos-http:\($0).mp4") }) { return position }
                 if !song.title.isEmpty, item.child("title")?.text == song.title { byTitle.append(position) }
             }
             offset += page.count
@@ -673,11 +689,37 @@ private struct Added: Sendable {
     let count: Int
 }
 
+/// What a request to add a playlist found: the queue's length before, and where the playlist went.
+private struct Attempt: @unchecked Sendable {
+    let before: Int?
+    let result: Result<Added, Error>
+}
+
 /// The latest request to add a playlist at each speaker, which may still be running after its start was cancelled.
+/// Each request waits for the one before it at the same speaker, so playlists land in the order they were asked for.
 private actor QueueAdds {
     static let shared = QueueAdds()
-    private var requests: [String: Task<Added, Error>] = [:]
+    private var requests: [String: (id: UUID, task: Task<Attempt, Never>)] = [:]
 
-    func started(_ request: Task<Added, Error>, on speaker: String) { requests[speaker] = request }
-    func request(on speaker: String) -> Task<Added, Error>? { requests[speaker] }
+    func isRunning(on speaker: String) -> Bool { requests[speaker] != nil }
+
+    func add(on speaker: String, measuring before: @escaping @Sendable () async -> Int?,
+             adding: @escaping @Sendable () async throws -> Added) -> Task<Attempt, Never> {
+        let earlier = requests[speaker]?.task
+        let id = UUID()
+        let task = Task {
+            _ = await earlier?.value
+            let length = await before()
+            let result: Result<Added, Error>
+            do { result = .success(try await adding()) } catch { result = .failure(error) }
+            self.finished(id, on: speaker)
+            return Attempt(before: length, result: result)
+        }
+        requests[speaker] = (id, task)
+        return task
+    }
+
+    private func finished(_ id: UUID, on speaker: String) {
+        if requests[speaker]?.id == id { requests[speaker] = nil }
+    }
 }
