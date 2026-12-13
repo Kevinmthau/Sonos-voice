@@ -145,6 +145,8 @@ final class FixturePlayer {
     var stopsWhileAddingPlaylist = false
     /// Sonos adds a playlist but its answer never arrives, as when the request runs out of time.
     var losesPlaylistReply = false
+    /// Sonos fails to add a playlist, and answers with no SOAP fault.
+    var failsPlaylistAdd = false
 
     init(id: String, name: String) {
         self.id = id
@@ -205,6 +207,7 @@ final class FixturePlayer {
             requested.append((uri, try input.value("EnqueuedURIMetaData")))
             guard uri.hasPrefix("x-rincon-cpcontainer:"), let id = uri.components(separatedBy: "%3a").last?.components(separatedBy: "?").first,
                   let songs = household.playlists[id] else { return Self.fault800 }
+            if failsPlaylistAdd { return (500, "") }
             if stopsWhileAddingPlaylist { state = "STOPPED"; track = 1 }
             let first = queue.count + 1
             queue += songs
