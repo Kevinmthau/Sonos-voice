@@ -149,6 +149,27 @@ final class FixturePlayer {
     var failsPlaylistAdd = false
     /// The length the current track reports, as H:MM:SS.
     var trackDuration: String?
+    /// How far into the current track it is, as H:MM:SS.
+    var relTime: String?
+    /// The last time a seek went to, as H:MM:SS.
+    var seekedTime: String?
+    /// Sonos's request to add a playlist runs out of time without adding it.
+    var timesOutPlaylistAdd = false
+    /// Seconds an action takes to answer. Its change happens when it answers.
+    var delays: [String: Double] = [:]
+
+    func setDelay(_ seconds: Double, for action: String) {
+        household.lock.lock()
+        defer { household.lock.unlock() }
+        delays[action] = seconds
+    }
+
+    func delay(for request: URLRequest) -> Double {
+        household.lock.lock()
+        defer { household.lock.unlock() }
+        let header = request.value(forHTTPHeaderField: "SOAPACTION") ?? ""
+        return delays[String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")] ?? 0
+    }
 
     init(id: String, name: String) {
         self.id = id
@@ -205,12 +226,14 @@ final class FixturePlayer {
             let trackURI = streamTrack ?? song.map { "x-sonos-http:song%3a\($0).mp4?sid=\(household.serviceID)" } ?? ""
             output = [("Track", String(track)), ("TrackURI", trackURI), ("TrackMetaData", metadata)]
             if let trackDuration { output.append(("TrackDuration", trackDuration)) }
+            if let relTime { output.append(("RelTime", relTime)) }
         case "AddURIToQueue":
             let uri = try input.value("EnqueuedURI")
             requested.append((uri, try input.value("EnqueuedURIMetaData")))
             guard uri.hasPrefix("x-rincon-cpcontainer:"), let id = uri.components(separatedBy: "%3a").last?.components(separatedBy: "?").first,
                   let songs = household.playlists[id] else { return Self.fault800 }
             if failsPlaylistAdd { return (500, "") }
+            if timesOutPlaylistAdd { throw URLError(.timedOut) }
             if stopsWhileAddingPlaylist { state = "STOPPED"; track = 1 }
             let first = queue.count + 1
             queue += songs
@@ -253,8 +276,11 @@ final class FixturePlayer {
             log.append(action)
         case "SetPlayMode": playMode = try input.value("NewPlayMode"); log.append(action)
         case "Seek":
-            guard try input.value("Unit") == "TRACK_NR" else { throw SonosError("Unexpected seek") }
-            track = try input.number("Target")
+            switch try input.value("Unit") {
+            case "TRACK_NR": track = try input.number("Target")
+            case "REL_TIME": seekedTime = try input.value("Target")
+            default: throw SonosError("Unexpected seek")
+            }
             log.append(action)
         case "Play":
             if household.missingStations.contains(where: { source.contains("radio%3a\($0)?") }) { return Self.fault701 }
@@ -308,8 +334,14 @@ private final class StubProtocol: URLProtocol {
         Self.lock.lock()
         let player = Self.players[request.url!.host!]
         Self.lock.unlock()
+        guard let player else { return client!.urlProtocol(self, didFailWithError: SonosError("Unregistered fixture")) }
+        let delay = player.delay(for: request)
+        guard delay > 0 else { return answer(player) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { self.answer(player) }
+    }
+
+    private func answer(_ player: FixturePlayer) {
         do {
-            guard let player else { throw SonosError("Unregistered fixture") }
             let (code, body) = try player.reply(to: request)
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil)!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(body.utf8))

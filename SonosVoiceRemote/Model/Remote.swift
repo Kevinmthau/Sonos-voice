@@ -103,6 +103,11 @@ final class Remote {
         store(rooms, Key.rooms)
         defaults.set(selection.sorted(), forKey: Key.selection)
         defaults.set(leaderID, forKey: Key.leader)
+        // Lengths are kept only for playlists that are still saved.
+        if let lengths = defaults.dictionary(forKey: Key.playlistLengths) {
+            let kept = Set(saved.map(\.id))
+            defaults.set(lengths.filter { kept.contains($0.key) }, forKey: Key.playlistLengths)
+        }
     }
 
     // MARK: Finding the speakers
@@ -482,10 +487,13 @@ final class Remote {
                 let result = try await coordinator.playApplePlaylist(item.appleIDs.compactMap(ApplePlaylistID.init), title: item.title, shuffle: shuffle,
                                                                      expectedRooms: target, expectedLength: known,
                                                                      songs: { try await songs(item) },
+                                                                     opening: { [weak self] total in await self?.reportOpening(item, total) },
                                                                      progress: { [weak self] added, total in await self?.report(item, added, total) })
-                var lengths = defaults.dictionary(forKey: Key.playlistLengths) as? [String: Int] ?? [:]
-                lengths[item.id] = result.added + result.skipped.count
-                defaults.set(lengths, forKey: Key.playlistLengths)
+                if saved.contains(where: { $0.id == item.id }) {
+                    var lengths = defaults.dictionary(forKey: Key.playlistLengths) as? [String: Int] ?? [:]
+                    lengths[item.id] = result.added + result.skipped.count
+                    defaults.set(lengths, forKey: Key.playlistLengths)
+                }
                 if !result.skipped.isEmpty, !Task.isCancelled { notice = Self.skippedMessage(result) }
             }
             await refreshPlayback()
@@ -511,8 +519,13 @@ final class Remote {
 
     private func report(_ item: SavedItem, _ added: Int, _ total: Int) {
         guard !Task.isCancelled, starting == item.id else { return }
-        // A long playlist plays its first song while Sonos adds the rest in one go, which gives no count.
-        loading = added >= total ? nil : added == 1 ? "Playing · adding \(total - 1) more songs" : "Adding songs: \(added) of \(total)"
+        loading = added < total ? "Adding songs: \(added) of \(total)" : nil
+    }
+
+    /// A long playlist plays its first song while Sonos adds the rest in one go, which gives no count.
+    private func reportOpening(_ item: SavedItem, _ total: Int) {
+        guard !Task.isCancelled, starting == item.id else { return }
+        loading = "Playing · adding \(total - 1) more songs"
     }
 
     static func skippedMessage(_ result: PlaylistResult) -> String {
