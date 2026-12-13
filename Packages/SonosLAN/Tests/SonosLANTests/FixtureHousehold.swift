@@ -12,6 +12,8 @@ final class FixtureHousehold {
     var playlists: [String: [String]] = [:]
     /// Song IDs Sonos refuses to add.
     var refusedSongs: Set<String> = []
+    /// Station IDs Apple Music lacks. Sonos accepts their address and refuses to play them, as real speakers do.
+    var missingStations: Set<String> = []
     /// Player IDs of each group. The first one coordinates.
     private var groups: [[String]]
     fileprivate let lock = NSRecursiveLock()
@@ -130,6 +132,9 @@ final class FixturePlayer {
     var batchSizes: [Int] = []
     /// Track metadata to report instead of the queue's, as a radio stream does.
     var streamMetadata: String?
+    /// A track address to report instead of the queue's, as a station does.
+    var streamTrack: String?
+    var groupMuted = false
     /// Actions this player answers with a fault, as when its transport is busy.
     var faulting: Set<String> = []
 
@@ -175,7 +180,8 @@ final class FixturePlayer {
         case "GetPositionInfo":
             let song = queue.indices.contains(track - 1) && source == queueURI ? queue[track - 1] : nil
             let metadata = streamMetadata ?? song.map { "<DIDL-Lite xmlns:dc=\"urn:dc\" xmlns:upnp=\"urn:upnp\"><item><dc:title>Song \($0)</dc:title><dc:creator>Artist \($0)</dc:creator><upnp:albumArtURI>/getaa?u=\($0)</upnp:albumArtURI></item></DIDL-Lite>" } ?? ""
-            output = [("Track", String(track)), ("TrackURI", song.map { "x-sonos-http:song%3a\($0).mp4?sid=\(household.serviceID)" } ?? ""), ("TrackMetaData", metadata)]
+            let trackURI = streamTrack ?? song.map { "x-sonos-http:song%3a\($0).mp4?sid=\(household.serviceID)" } ?? ""
+            output = [("Track", String(track)), ("TrackURI", trackURI), ("TrackMetaData", metadata)]
         case "AddURIToQueue":
             let uri = try input.value("EnqueuedURI")
             requested.append((uri, try input.value("EnqueuedURIMetaData")))
@@ -221,7 +227,10 @@ final class FixturePlayer {
             guard try input.value("Unit") == "TRACK_NR" else { throw SonosError("Unexpected seek") }
             track = try input.number("Target")
             log.append(action)
-        case "Play": state = "PLAYING"; log.append(action)
+        case "Play":
+            if household.missingStations.contains(where: { source.contains("radio%3a\($0)?") }) { return Self.fault701 }
+            state = "PLAYING"
+            log.append(action)
         case "Pause": state = "PAUSED_PLAYBACK"; log.append(action)
         case "Next": track += 1; log.append(action)
         case "Previous": track -= 1; log.append(action)
@@ -230,6 +239,8 @@ final class FixturePlayer {
         case "GetGroupVolume": output = [("CurrentVolume", String(groupVolume))]
         case "SnapshotGroupVolume": log.append(action)
         case "SetGroupVolume": groupVolume = try input.number("DesiredVolume"); log.append(action)
+        case "GetGroupMute": output = [("CurrentMute", groupMuted ? "1" : "0")]
+        case "SetGroupMute": groupMuted = try input.value("DesiredMute") == "1"; log.append(action)
         default: throw SonosError("Unexpected action \(action)")
         }
         let fields = output.map { "<\($0.0)>\(Element.escaped($0.1))</\($0.0)>" }.joined()

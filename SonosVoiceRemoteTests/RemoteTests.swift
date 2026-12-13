@@ -338,6 +338,261 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(home["Kitchen"].state, "STOPPED")
     }
 
+    // MARK: Stations made from songs
+
+    private let songStation = SavedItem(id: "ra.268443131", kind: .station, appleIDs: ["ra.268443131"], title: "Blue In Green Station",
+                                        subtitle: "Station · Miles Davis", artwork: URL(string: "https://example.com/a.jpg"))
+
+    /// Records the songs asked for, and answers with the station of the song.
+    private final class SongLookups: @unchecked Sendable {
+        private let lock = NSLock()
+        private var asked: [AppleSongReference] = []
+        var songs: [AppleSongReference] { lock.withLock { asked } }
+        func record(_ song: AppleSongReference) { lock.withLock { asked.append(song) } }
+    }
+
+    private func stationLookup(_ lookups: SongLookups) -> @Sendable (AppleSongReference) async throws -> SavedItem {
+        { song in
+            lookups.record(song)
+            guard case .catalog(let id) = song else { throw SonosError("Not in the catalog") }
+            return try SongStation.item(stationID: "ra.\(id)", songID: id, name: id == "268443131" ? "Blue In Green Station" : "Song \(id) Station",
+                                        artist: "Miles Davis", artwork: URL(string: "https://example.com/a.jpg"))
+        }
+    }
+
+    func testCreateStationPlaysTheSongsOwnStationInTheCheckedRoomsAndCanBeSaved() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        home["Kitchen"].queue = ["1", "2"]
+        let remote = remote(home)
+        let lookups = SongLookups()
+        remote.songStation = stationLookup(lookups)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.setVolume(33, for: home["Kitchen"].id)
+
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        XCTAssertEqual(remote.creatingStation, "Blue In Green")
+        await remote.finishStarting()
+
+        XCTAssertEqual(lookups.songs, [.catalog("268443131")])
+        XCTAssertEqual(home["Kitchen"].source, "x-sonosapi-radio:radio%3ara.268443131?sid=204&flags=8300")
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertEqual(home["Kitchen"].queue, ["1", "2"])
+        XCTAssertEqual(home["Kitchen"].volume, 33)
+        XCTAssertTrue(home["Office"].requested.isEmpty && home["Office"].log.isEmpty)
+        XCTAssertEqual(home.layout, [["Kitchen"], ["Office"]])
+        XCTAssertNil(remote.notice)
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.creatingStation)
+        XCTAssertEqual(remote.nowPlaying?.title, "Blue In Green Station")
+        XCTAssertEqual(remote.createdStation, songStation)
+
+        // The station is offered for saving while it plays, and kept with its name and artwork.
+        XCTAssertEqual(remote.stationToSave, songStation)
+        remote.toggleSaved(songStation)
+        XCTAssertNil(remote.stationToSave)
+        XCTAssertTrue(remote.isStationSaved(ofSong: "268443131"))
+        let later = self.remote(home)
+        XCTAssertEqual(later.saved, [songStation])
+
+        // A saved song station plays like any other station.
+        await later.refresh()
+        home["Kitchen"].state = "STOPPED"
+        later.play(later.saved[0])
+        await later.finishStarting()
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertNil(later.notice)
+    }
+
+    func testCreateStationNeedsACheckedRoom() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let remote = remote(home)
+        let lookups = SongLookups()
+        remote.songStation = stationLookup(lookups)
+        await remote.refresh()
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+        XCTAssertEqual(remote.notice, "Choose a room to play in first.")
+        XCTAssertTrue(lookups.songs.isEmpty)
+        XCTAssertNil(remote.creatingStation)
+        XCTAssertTrue(home["Kitchen"].log.isEmpty)
+    }
+
+    func testChangingRoomsWhileTheStationIsFoundCancelsIt() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        let office = room("Office", remote)
+        let lookups = SongLookups()
+        let lookup = stationLookup(lookups)
+        remote.songStation = { [weak remote] song in
+            guard let remote else { throw CancellationError() }
+            await MainActor.run {
+                remote.toggle(office)
+                remote.toggle(office)
+            }
+            return try await lookup(song)
+        }
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+        await remote.settle()
+
+        XCTAssertEqual(lookups.songs.count, 1)
+        XCTAssertTrue(home.players.allSatisfy { $0.requested.isEmpty && !$0.log.contains("Play") })
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.creatingStation)
+        XCTAssertNil(remote.createdStation)
+        XCTAssertNil(remote.notice)
+    }
+
+    func testRapidRoomChangesCannotRedirectACreatedStation() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let remote = remote(home)
+        remote.songStation = stationLookup(SongLookups())
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        remote.toggle(room("Office", remote))
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        await remote.finishStarting()
+
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertTrue(home.players.allSatisfy { $0.requested.isEmpty && !$0.log.contains("Play") })
+        XCTAssertNil(remote.creatingStation)
+    }
+
+    func testAnotherControllerAddsARoomWhileTheStationIsFound() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let remote = remote(home)
+        await remote.refresh()
+        let kitchen = room("Kitchen", remote)
+        let office = room("Office", remote)
+        remote.toggle(kitchen)
+        await remote.settle()
+        let session = home.session()
+        let lookup = stationLookup(SongLookups())
+        remote.songStation = { song in
+            try await Speaker.connect(office.location, session: session).join(coordinator: kitchen)
+            return try await lookup(song)
+        }
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+
+        XCTAssertEqual(remote.notice, "The Sonos group changed. Check the rooms and try again.")
+        XCTAssertFalse(home["Kitchen"].log.contains("Play"))
+        XCTAssertNil(remote.createdStation)
+    }
+
+    func testAStationAppleMusicLacksIsReportedAndNotOfferedForSaving() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.missingStations = ["ra.268443131"]
+        home["Kitchen"].source = home["Kitchen"].queueURI
+        let remote = remote(home)
+        remote.songStation = stationLookup(SongLookups())
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+
+        XCTAssertTrue(remote.notice?.hasPrefix("Sonos could not play “Blue In Green Station” (error 701).") == true, remote.notice ?? "")
+        XCTAssertEqual(home["Kitchen"].source, home["Kitchen"].queueURI)
+        XCTAssertNil(remote.createdStation)
+        XCTAssertNil(remote.stationToSave)
+        XCTAssertNil(remote.creatingStation)
+    }
+
+    func testAStationAppleMusicCannotFindIsReported() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let remote = remote(home)
+        remote.songStation = { _ in throw SonosError("Apple Music has no station for “Blue In Green”.") }
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+
+        XCTAssertEqual(remote.notice, "Apple Music has no station for “Blue In Green”.")
+        XCTAssertTrue(home["Kitchen"].requested.isEmpty)
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.creatingStation)
+    }
+
+    func testCreateStationFromTheSongPlayingNow() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        kitchen.source = "x-sonosapi-radio:radio%3ara.1767078991?sid=204&flags=28780&sn=18"
+        kitchen.state = "PLAYING"
+        kitchen.streamTrack = "x-sonosprog-http:song%3a1440950520.mp4?sid=204&flags=8232&sn=18"
+        kitchen.streamMetadata = "<DIDL-Lite xmlns:dc=\"urn:dc\"><item><dc:title>Down On the Corner</dc:title><dc:creator>Creedence Clearwater Revival</dc:creator></item></DIDL-Lite>"
+        let remote = remote(home)
+        let lookups = SongLookups()
+        remote.songStation = stationLookup(lookups)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        XCTAssertTrue(remote.canMakeStationOfCurrentSong)
+
+        remote.playStationOfCurrentSong()
+        XCTAssertEqual(remote.creatingStation, "Down On the Corner")
+        await remote.finishStarting()
+
+        XCTAssertEqual(lookups.songs, [.catalog("1440950520")])
+        XCTAssertEqual(kitchen.source, "x-sonosapi-radio:radio%3ara.1440950520?sid=204&flags=8300&sn=18")
+        XCTAssertEqual(remote.createdStation?.title, "Song 1440950520 Station")
+        XCTAssertNil(remote.notice)
+    }
+
+    func testNoStationFromASongOfAnotherService() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home["Kitchen"].streamTrack = "x-sonos-http:song%3a42.mp4?sid=9&flags=8232"
+        home["Kitchen"].streamMetadata = "<DIDL-Lite xmlns:dc=\"urn:dc\"><item><dc:title>Elsewhere</dc:title></item></DIDL-Lite>"
+        let remote = remote(home)
+        let lookups = SongLookups()
+        remote.songStation = stationLookup(lookups)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        // The address looks like Apple Music's, so the speaker is asked which service it is from.
+        remote.playStationOfCurrentSong()
+        await remote.finishStarting()
+        XCTAssertEqual(remote.notice, "The song playing now is not from Apple Music.")
+        XCTAssertTrue(lookups.songs.isEmpty)
+        XCTAssertTrue(home["Kitchen"].requested.isEmpty)
+    }
+
+    func testSavesAndRemovesASongsStationWithoutPlayingIt() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let remote = remote(home)
+        remote.songStation = stationLookup(SongLookups())
+        await remote.toggleStation(ofSong: "268443131")
+        XCTAssertEqual(remote.saved, [songStation])
+        XCTAssertTrue(remote.isStationSaved(ofSong: "268443131"))
+        XCTAssertFalse(remote.isStationSaved(ofSong: "300865222"))
+        XCTAssertEqual(self.remote(home).saved, [songStation])
+        await remote.toggleStation(ofSong: "268443131")
+        XCTAssertTrue(remote.saved.isEmpty)
+        XCTAssertTrue(home["Kitchen"].log.isEmpty)
+
+        remote.songStation = { _ in throw SonosError("Apple Music no longer has this song.") }
+        await remote.toggleStation(ofSong: "268443131")
+        XCTAssertEqual(remote.notice, "Apple Music no longer has this song.")
+        XCTAssertTrue(remote.saved.isEmpty)
+    }
+
+    func testOnlyTheSongsOwnStationIsAccepted() throws {
+        let item = try SongStation.item(stationID: "ra.268443131", songID: "268443131", name: "Blue In Green Station",
+                                        artist: "Miles Davis", artwork: nil)
+        XCTAssertEqual(item.kind, .station)
+        XCTAssertEqual(item.appleIDs, ["ra.268443131"])
+        XCTAssertEqual(item.subtitle, "Station · Miles Davis")
+        // Miles Davis's artist station is not the station of his song.
+        XCTAssertThrowsError(try SongStation.item(stationID: "ra.44984", songID: "268443131", name: "Miles Davis & Similar Artists Station",
+                                                  artist: "Miles Davis", artwork: nil))
+        XCTAssertThrowsError(try SongStation.item(stationID: "pl.268443131", songID: "268443131", name: "", artist: "", artwork: nil))
+    }
+
     func testRemembersPresetsSavedMusicAndRooms() async {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         let first = remote(home)

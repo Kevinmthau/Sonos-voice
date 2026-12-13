@@ -30,18 +30,21 @@ struct MusicChoice: Identifiable {
     }
 
     /// Artwork of a personal playlist has an address only MusicKit can load, so it is not kept.
-    private static func address(_ artwork: Artwork?) -> URL? {
+    static func address(_ artwork: Artwork?) -> URL? {
         artwork?.url(width: 240, height: 240).flatMap { $0.scheme == "https" ? $0 : nil }
     }
 }
 
 /// What the Add Music sheet offers: the listener's playlists, what they played lately, and a catalog search.
+/// Songs are offered for making a station from.
 @MainActor @Observable
 final class MusicBrowser {
     private(set) var authorization = MusicAuthorization.currentStatus
     private(set) var playlists: [MusicChoice] = []
     private(set) var recent: [MusicChoice] = []
+    private(set) var recentSongs: [SongChoice] = []
     private(set) var found: [MusicChoice] = []
+    private(set) var foundSongs: [SongChoice] = []
     private(set) var loading = false
     private(set) var searching = false
     private(set) var problem: String?
@@ -57,6 +60,7 @@ final class MusicBrowser {
         loading = true
         defer { loading = false }
         async let recents = Self.recentlyPlayed()
+        async let songs = Self.recentlyPlayedSongs()
         do {
             var request = MusicLibraryRequest<Playlist>()
             request.sort(by: \.name, ascending: true)
@@ -68,29 +72,41 @@ final class MusicBrowser {
             problem = "Apple Music could not load your playlists. Check that you are signed in to Music, then try again."
         }
         recent = await recents
+        recentSongs = await songs
     }
 
     func search(_ text: String) async {
         let term = text.trimmingCharacters(in: .whitespaces)
         guard authorization == .authorized, !term.isEmpty else {
             found = []
+            foundSongs = []
             searching = false
             return
         }
         searching = true
         defer { if !Task.isCancelled { searching = false } }
         do {
-            var request = MusicCatalogSearchRequest(term: term, types: [Playlist.self, Station.self])
+            var request = MusicCatalogSearchRequest(term: term, types: [Playlist.self, Station.self, Song.self])
             request.limit = 15
             let response = try await request.response()
             guard !Task.isCancelled else { return }
             found = response.stations.compactMap(MusicChoice.init) + response.playlists.compactMap { MusicChoice($0) }
+            foundSongs = response.songs.compactMap(SongChoice.init)
             problem = nil
         } catch {
             guard !Task.isCancelled else { return }
             found = []
+            foundSongs = []
             problem = "Apple Music search is not available right now. \(error.localizedDescription)"
         }
+    }
+
+    private static func recentlyPlayedSongs() async -> [SongChoice] {
+        var request = MusicRecentlyPlayedRequest<Song>()
+        request.limit = 10
+        guard let songs = try? await request.response().items else { return [] }
+        var seen: Set<String> = []
+        return songs.compactMap(SongChoice.init).filter { seen.insert($0.id).inserted }
     }
 
     private static func recentlyPlayed() async -> [MusicChoice] {

@@ -22,6 +22,10 @@ final class Remote {
     /// The saved item being started, and how far a song-by-song load has got.
     private(set) var starting: SavedItem.ID?
     private(set) var loading: String?
+    /// The song a station is being made from, while it is.
+    private(set) var creatingStation: String?
+    /// The station last made from a song and played, so it can be saved.
+    private(set) var createdStation: SavedItem?
     /// A message for the listener, shown as an alert.
     var notice: String?
     /// An address to find the speakers by when the network search finds none.
@@ -37,6 +41,8 @@ final class Remote {
     @ObservationIgnored private let discover: (URL?) async throws -> [RoomGroup]
     /// Reads a playlist's songs from Apple Music, for when Sonos will not open the playlist itself.
     @ObservationIgnored var songs: @Sendable (SavedItem) async throws -> [ApplePlaylistTrack] = { try await PlaylistSongs.tracks(for: $0) }
+    /// Finds the station Apple Music makes from a song.
+    @ObservationIgnored var songStation: @Sendable (AppleSongReference) async throws -> SavedItem = { try await SongStation.item(for: $0) }
     /// The coordinator of the chosen rooms' group.
     @ObservationIgnored private var leaderID: String?
     @ObservationIgnored private var speakers: [String: Speaker] = [:]
@@ -332,6 +338,35 @@ final class Remote {
         save()
     }
 
+    /// Whether the station made from this catalog song is saved.
+    func isStationSaved(ofSong catalogID: String) -> Bool {
+        let id = SongStation.stationID(forSong: catalogID)
+        return saved.contains { $0.appleIDs.contains(id) }
+    }
+
+    /// Saves, or removes, the station made from a catalog song, without playing it.
+    func toggleStation(ofSong catalogID: String) async {
+        let id = SongStation.stationID(forSong: catalogID)
+        if let existing = saved.first(where: { $0.appleIDs.contains(id) }) {
+            toggleSaved(existing)
+            return
+        }
+        do {
+            let item = try await songStation(.catalog(catalogID))
+            if !isSaved(item) { toggleSaved(item) }
+        } catch {
+            notice = error.localizedDescription
+        }
+    }
+
+    /// The station made from a song that is playing now and is not saved yet.
+    var stationToSave: SavedItem? {
+        guard let station = createdStation, !isSaved(station),
+              let source = nowPlaying?.source.lowercased(),
+              source.hasPrefix("x-sonosapi-radio:radio%3a\(station.id.lowercased())?") else { return nil }
+        return station
+    }
+
     func removeSaved(at offsets: IndexSet) {
         saved.remove(atOffsets: offsets)
         save()
@@ -355,6 +390,7 @@ final class Remote {
         loadingOn = nil
         starting = item.id
         loading = nil
+        creatingStation = nil
         playTask = Task { [weak self] in
             await self?.start(item, shuffle: shuffle, target: target)
             guard let self, self.starting == item.id, !Task.isCancelled else { return }
@@ -363,16 +399,73 @@ final class Remote {
         }
     }
 
+    /// Plays the station Apple Music makes from a catalog song in the chosen rooms, as Create Station does.
+    func playStation(ofSong catalogID: String, title: String) {
+        playStation(title: title) { .catalog(catalogID) }
+    }
+
+    /// Whether the song playing now is from Apple Music, so a station can be made from it.
+    var canMakeStationOfCurrentSong: Bool { nowPlaying?.appleSong != nil }
+
+    func playStationOfCurrentSong() {
+        guard live, let leader, let playing = nowPlaying, playing.appleSong != nil else { return }
+        playStation(title: playing.title) { [weak self] in
+            guard let self, let song = try await self.speaker(for: leader).appleSongPlaying() else {
+                throw SonosError("The song playing now is not from Apple Music.")
+            }
+            return song
+        }
+    }
+
+    /// The station is found first, then started on the rooms chosen at the tap, through the same checks as saved music.
+    /// Changing rooms while the station is being found cancels it.
+    private func playStation(title: String, song: @escaping () async throws -> AppleSongReference) {
+        guard !selection.isEmpty else {
+            notice = "Choose a room to play in first."
+            return
+        }
+        playTask?.cancel()
+        let target = selection
+        let pending = "station-of:" + UUID().uuidString
+        let resolve = songStation
+        loadingOn = nil
+        starting = pending
+        loading = nil
+        creatingStation = title
+        playTask = Task { [weak self] in
+            let item: SavedItem
+            do {
+                item = try await resolve(song())
+            } catch {
+                guard let self, !Task.isCancelled, self.starting == pending else { return }
+                self.notice = error.localizedDescription
+                self.starting = nil
+                self.creatingStation = nil
+                return
+            }
+            guard let self, !Task.isCancelled, self.starting == pending else { return }
+            self.starting = item.id
+            let started = await self.start(item, shuffle: false, target: target)
+            guard self.starting == item.id, !Task.isCancelled else { return }
+            if started { self.createdStation = item }
+            self.starting = nil
+            self.loading = nil
+            self.creatingStation = nil
+        }
+    }
+
     /// Returns once the item last asked for has started or failed.
     func finishStarting() async { await playTask?.value }
 
-    private func start(_ item: SavedItem, shuffle: Bool, target: Set<String>) async {
-        guard !Task.isCancelled, selection == target else { return }
+    /// Reports whether the item started.
+    @discardableResult
+    private func start(_ item: SavedItem, shuffle: Bool, target: Set<String>) async -> Bool {
+        guard !Task.isCancelled, selection == target else { return false }
         if leaderID == nil && !roomsBusy { needsRegroup = true }
-        guard await settle(), !Task.isCancelled, selection == target, let leader else { return }
+        guard await settle(), !Task.isCancelled, selection == target, let leader else { return false }
         do {
             let coordinator = try await speaker(for: leader)
-            guard !Task.isCancelled, !roomsBusy, selection == target, leaderID == coordinator.id else { return }
+            guard !Task.isCancelled, !roomsBusy, selection == target, leaderID == coordinator.id else { return false }
             loadingOn = leader.id
             defer { if !Task.isCancelled, loadingOn == leader.id { loadingOn = nil } }
             switch item.kind {
@@ -387,8 +480,10 @@ final class Remote {
                 if !result.skipped.isEmpty, !Task.isCancelled { notice = Self.skippedMessage(result) }
             }
             await refreshPlayback()
+            return true
         } catch {
             if !Task.isCancelled { notice = error.localizedDescription }
+            return false
         }
     }
 
@@ -402,6 +497,7 @@ final class Remote {
         }
         starting = nil
         loading = nil
+        creatingStation = nil
     }
 
     private func report(_ item: SavedItem, _ added: Int, _ total: Int) {
@@ -420,7 +516,7 @@ final class Remote {
     func togglePlayback() {
         guard let playing = nowPlaying else { return }
         nowPlaying = NowPlaying(state: playing.isPlaying ? "PAUSED_PLAYBACK" : "PLAYING", source: playing.source,
-                                title: playing.title, artist: playing.artist, artwork: playing.artwork)
+                                title: playing.title, artist: playing.artist, artwork: playing.artwork, track: playing.track)
         send(playing.isPlaying ? .pause : .play)
     }
 
@@ -506,7 +602,8 @@ extension Remote {
             SavedItem(id: "p.sample2", kind: .playlist, appleIDs: ["p.sample2"], title: "Dinner Party", subtitle: "Playlist", artwork: nil),
             SavedItem(id: "ra.sample2", kind: .station, appleIDs: ["ra.sample2"], title: "Apple Music Chill", subtitle: "Station", artwork: nil)
         ]
-        remote.nowPlaying = NowPlaying(state: "PLAYING", source: "x-rincon-queue:RINCON_SAMPLE2#0", title: "Blue in Green", artist: "Miles Davis", artwork: nil)
+        remote.nowPlaying = NowPlaying(state: "PLAYING", source: "x-rincon-queue:RINCON_SAMPLE2#0", title: "Blue in Green", artist: "Miles Davis", artwork: nil,
+                                       track: "x-sonos-http:song%3a268443131.mp4?sid=204&flags=8232")
         remote.phase = .ready
         return remote
     }
