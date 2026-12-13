@@ -258,7 +258,7 @@ final class RemoteTests: XCTestCase {
         await remote.finishStarting()
         await remote.settle()
 
-        XCTAssertFalse(home["Kitchen"].requested.isEmpty)
+        // The songs are read as the start begins, so the change of rooms can cancel it before anything is added.
         XCTAssertTrue(home["Kitchen"].batchSizes.isEmpty)
         XCTAssertTrue(home.players.allSatisfy { $0.log.isEmpty && $0.queue.isEmpty })
         XCTAssertNil(remote.starting)

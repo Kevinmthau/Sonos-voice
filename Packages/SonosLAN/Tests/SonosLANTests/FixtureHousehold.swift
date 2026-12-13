@@ -123,6 +123,8 @@ final class FixturePlayer {
     var source = ""
     /// Song IDs in the queue.
     var queue: [String] = []
+    /// Titles the queue lists songs under, when not "Song" and the ID.
+    var queueTitles: [String: String] = [:]
     var track = 0
     var playMode = "NORMAL"
     /// Every action that changed something, in order.
@@ -168,6 +170,15 @@ final class FixturePlayer {
         case "GetZoneGroupState": output = [("ZoneGroupState", household.topology)]
         case "ListAvailableServices":
             output = [("AvailableServiceDescriptorList", "<Services><Service Id=\"\(household.serviceID)\" Name=\"Apple Music\"/><Service Id=\"9\" Name=\"Spotify\"/></Services>")]
+        case "Browse" where try input.value("ObjectID") == "Q:0":
+            let start = try input.number("StartingIndex")
+            let page = queue.indices.contains(start) ? Array(queue[start..<min(queue.count, start + (try input.number("RequestedCount")))]) : []
+            let items = page.enumerated().map { index, song in
+                let key = song.hasPrefix("i.") ? "librarytrack%3a\(song)" : "song%3a\(song)"
+                return "<item id=\"Q:0/\(start + index + 1)\"><res>x-sonos-http:\(key).mp4?sid=\(household.serviceID)&amp;flags=8232</res><dc:title>\(Element.escaped(queueTitles[song] ?? "Song \(song)"))</dc:title></item>"
+            }.joined()
+            output = [("Result", "<DIDL-Lite xmlns:dc=\"urn:dc\">\(items)</DIDL-Lite>"), ("NumberReturned", String(page.count)),
+                      ("TotalMatches", String(queue.count)), ("UpdateID", "1")]
         case "Browse":
             guard try input.value("ObjectID") == "FV:2" else { throw SonosError("Unexpected directory") }
             let items = household.favorites.enumerated().map { index, favorite in

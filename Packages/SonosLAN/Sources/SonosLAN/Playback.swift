@@ -193,21 +193,46 @@ extension Speaker {
 
     /// Replaces the group's queue with an Apple Music playlist and plays it. Ask the group's coordinator.
     ///
-    /// `ids` are the identifiers one playlist is known by, tried in order. When Sonos refuses them all,
-    /// `songs` supplies the playlist's songs and they are added one at a time instead. Playback then starts
-    /// after the first few songs, and `progress` reports the rest as they are added. The previous queue is
-    /// left as it was unless at least one song of the playlist was added.
+    /// `ids` are the identifiers one playlist is known by, tried in order. Sonos fetches every song of a
+    /// playlist from Apple Music before it answers, which takes about 16 ms a song: over half a minute for a
+    /// playlist of two thousand. So when `songs` lists a long playlist soon enough, its first song is added
+    /// and played on its own first, and the whole playlist is then added behind it while it plays, without
+    /// that song's second copy.
+    ///
+    /// When Sonos refuses every ID, `songs` supplies the playlist's songs and they are added a few at a time
+    /// instead, at about half a second a song. Playback then starts after the first few songs, and `progress`
+    /// reports the rest as they are added. The previous queue is left as it was unless at least one song of
+    /// the playlist was added.
     @discardableResult
     public func playApplePlaylist(_ ids: [ApplePlaylistID], title: String, shuffle: Bool = false,
                                   expectedRooms: Set<String>? = nil,
                                   songs: (@Sendable () async throws -> [ApplePlaylistTrack])? = nil,
                                   progress: (@Sendable (_ added: Int, _ total: Int) async -> Void)? = nil) async throws -> PlaylistResult {
         guard !ids.isEmpty else { throw SonosError("“\(title)” has no Apple Music playlist ID.") }
+        // The songs are read from Apple Music while the speaker is asked about the account.
+        let listing = songs.map { read in Task { try await read() } }
+        defer { listing?.cancel() }
         let (context, _) = try await appleContext()
+
+        // A long playlist starts with its first song alone.
+        var opening: (tracks: [ServiceResource], skipped: [String])?
+        if let listing, let entries = await Self.value(of: listing, within: Self.quickStartWait),
+           let found = try? context.songs(entries), found.resources.count >= Self.quickStartMinimum {
+            var tracks = found.resources
+            if shuffle { tracks.shuffle() }
+            try await confirmPlaybackRooms(expectedRooms)
+            if let receipt = try? await addSongs(tracks[0..<1]) {
+                try await startQueue(first: receipt.number("FirstTrackNumberEnqueued"), count: 1,
+                                     shuffle: false, title: title, expectedRooms: expectedRooms)
+                opening = (tracks, found.unidentified)
+                await progress?(1, tracks.count)
+            }
+        }
+
         var refusal: String?
         for id in ids {
             let resource = try context.playlist(id, title: title)
-            try await confirmPlaybackRooms(expectedRooms)
+            if opening == nil { try await confirmPlaybackRooms(expectedRooms) }
             let added: Element
             do {
                 added = try await av("AddURIToQueue", [
@@ -217,34 +242,51 @@ extension Speaker {
             } catch let fault as SOAPFault {
                 refusal = fault.code
                 continue
+            } catch where opening != nil && !Task.isCancelled {
+                throw SonosError("“\(title)” started, but Sonos did not confirm that the rest of the playlist was added. Try playing it again.")
             }
             let count = try added.number("NumTracksAdded")
             guard count > 0 else { continue }
-            try await startQueue(first: added.number("FirstTrackNumberEnqueued"), count: count,
-                                 shuffle: shuffle, title: title, expectedRooms: expectedRooms)
-            return PlaylistResult(added: count, skipped: [])
+            let first = try added.number("FirstTrackNumberEnqueued")
+            guard let opening else {
+                try await startQueue(first: first, count: count, shuffle: shuffle, title: title, expectedRooms: expectedRooms)
+                return PlaylistResult(added: count, skipped: [])
+            }
+            // Music is playing, so a failure to tidy the queue is not worth reporting.
+            let removed = await removeCopy(of: opening.tracks[0], from: first, count: count)
+            if shuffle { _ = try? await av("SetPlayMode", [("NewPlayMode", "SHUFFLE_NOREPEAT")]) }
+            await progress?(opening.tracks.count, opening.tracks.count)
+            return PlaylistResult(added: count + (removed ? 0 : 1), skipped: [])
         }
 
         let rejected = refusal.map { "Sonos could not open “\(title)” (error \($0))." } ?? "Sonos found no songs in “\(title)”."
-        guard let songs else { throw SonosError("\(rejected) Check that the playlist plays in the Sonos app.") }
-        let entries: [ApplePlaylistTrack]
-        do {
-            entries = try await songs()
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw SonosError("\(rejected) The app then tried to add its songs one at a time, which also failed: \(error.localizedDescription)")
+        var tracks: [ServiceResource]
+        var skipped: [String]
+        var index = 0
+        var started = false
+        if let opening {
+            (tracks, skipped) = opening
+            index = 1
+            started = true
+        } else {
+            guard let listing else { throw SonosError("\(rejected) Check that the playlist plays in the Sonos app.") }
+            let entries: [ApplePlaylistTrack]
+            do {
+                entries = try await withTaskCancellationHandler { try await listing.value } onCancel: { listing.cancel() }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw SonosError("\(rejected) The app then tried to add its songs one at a time, which also failed: \(error.localizedDescription)")
+            }
+            (tracks, skipped) = try context.songs(entries)
+            guard !tracks.isEmpty else {
+                throw SonosError("\(rejected) The app then tried to add its songs one at a time, but Apple Music could not identify any of them.")
+            }
+            if shuffle { tracks.shuffle() }
         }
-        var (tracks, skipped) = try context.songs(entries)
-        guard !tracks.isEmpty else {
-            throw SonosError("\(rejected) The app then tried to add its songs one at a time, but Apple Music could not identify any of them.")
-        }
-        if shuffle { tracks.shuffle() }
 
         var size = 16
-        var index = 0
-        var added = 0
-        var started = false
+        var added = index
         var refusedInARow = 0
         var retried = false
         adding: while index < tracks.count {
@@ -253,13 +295,7 @@ extension Speaker {
             let batch = tracks[index..<min(index + size, tracks.count)]
             let receipt: Element
             do {
-                receipt = try await av("AddMultipleURIsToQueue", [
-                    ("UpdateID", "0"), ("NumberOfURIs", String(batch.count)),
-                    ("EnqueuedURIs", batch.map(\.uri).joined(separator: " ")),
-                    ("EnqueuedURIsMetaData", batch.map(\.metadata).joined(separator: " ")),
-                    ("ContainerURI", ""), ("ContainerMetaData", ""),
-                    ("DesiredFirstTrackNumberEnqueued", "0"), ("EnqueueAsNext", "0")
-                ])
+                receipt = try await addSongs(batch)
             } catch let fault as SOAPFault {
                 // Sonos refuses a whole batch for one song. Narrow down to the song, then leave it out.
                 if batch.count > 1 {
@@ -307,6 +343,63 @@ extension Speaker {
         return PlaylistResult(added: added, skipped: skipped)
     }
 
+    /// Playlists with at least this many songs start with their first song alone.
+    @TaskLocal static var quickStartMinimum = 50
+    /// How long to wait for the songs of a playlist before adding it the slow way.
+    @TaskLocal static var quickStartWait = Duration.seconds(5)
+
+    private func addSongs(_ batch: ArraySlice<ServiceResource>) async throws -> Element {
+        try await av("AddMultipleURIsToQueue", [
+            ("UpdateID", "0"), ("NumberOfURIs", String(batch.count)),
+            ("EnqueuedURIs", batch.map(\.uri).joined(separator: " ")),
+            ("EnqueuedURIsMetaData", batch.map(\.metadata).joined(separator: " ")),
+            ("ContainerURI", ""), ("ContainerMetaData", ""),
+            ("DesiredFirstTrackNumberEnqueued", "0"), ("EnqueueAsNext", "0")
+        ])
+    }
+
+    /// The task's value if it arrives in time. The task goes on either way.
+    private static func value<T: Sendable>(of task: Task<T, Error>, within limit: Duration) async -> T? {
+        // Waiting for a task's value cannot be cancelled, so the first answer is taken without waiting for the other.
+        await withCheckedContinuation { continuation in
+            let answer = FirstAnswer(continuation)
+            Task { answer.give(try? await task.value) }
+            Task {
+                try? await Task.sleep(for: limit)
+                answer.give(nil)
+            }
+        }
+    }
+
+    /// Removes the copy of `song` that Sonos added among the queue entries `first..<first + count`.
+    /// Sonos may name the song by another of its IDs, so its title is the fallback. The song playing now
+    /// is never removed. Reports whether a copy was removed.
+    private func removeCopy(of song: ServiceResource, from first: Int, count: Int) async -> Bool {
+        var byTitle: Int?
+        var found: Int?
+        var offset = 0
+        scan: while offset < count, !Task.isCancelled {
+            guard let response = try? await soap("ContentDirectory", "Browse", [
+                ("ObjectID", "Q:0"), ("BrowseFlag", "BrowseDirectChildren"), ("Filter", "*"),
+                ("StartingIndex", String(first - 1 + offset)), ("RequestedCount", String(min(100, count - offset))), ("SortCriteria", "")
+            ]), let xml = try? response.value("Result"), let page = try? Element.parse(xml).children, !page.isEmpty else { return false }
+            for (index, item) in page.enumerated() {
+                let position = first + offset + index
+                guard position < first + count else { break scan }
+                let uri = item.child("res")?.text ?? ""
+                if song.keys.contains(where: { uri.hasPrefix("x-sonos-http:\($0).mp4") }) {
+                    found = position
+                    break scan
+                }
+                if byTitle == nil, !song.title.isEmpty, item.child("title")?.text == song.title { byTitle = position }
+            }
+            offset += page.count
+        }
+        guard let position = found ?? byTitle,
+              let playing = try? await av("GetPositionInfo").number("Track"), playing != position else { return false }
+        return (try? await av("RemoveTrackRangeFromQueue", [("UpdateID", "0"), ("StartingIndex", String(position)), ("NumberOfTracks", "1")])) != nil
+    }
+
     /// Seconds to wait before asking again for a song Sonos refused.
     @TaskLocal static var songRetryDelay = 2.0
 
@@ -330,5 +423,21 @@ extension Speaker {
         _ = try await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(shuffle ? Int.random(in: 1...max(1, count)) : 1))])
         try await confirmPlaybackRooms(expectedRooms)
         _ = try await av("Play", [("Speed", "1")])
+    }
+}
+
+/// Resumes a continuation with the first value given and ignores the rest.
+private final class FirstAnswer<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T?, Never>?
+
+    init(_ continuation: CheckedContinuation<T?, Never>) { self.continuation = continuation }
+
+    func give(_ value: T?) {
+        lock.lock()
+        let waiting = continuation
+        continuation = nil
+        lock.unlock()
+        waiting?.resume(returning: value)
     }
 }

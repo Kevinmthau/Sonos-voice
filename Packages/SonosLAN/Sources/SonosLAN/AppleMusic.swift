@@ -79,13 +79,22 @@ public struct ApplePlaylistTrack: Codable, Sendable {
     /// The percent-encoded Sonos item key for this song. Nil when the song has no single catalog ID
     /// and no single library ID, as happens for songs that have left Apple Music.
     var sonosKey: String? {
-        let catalog = identifiers.filter { $0.first != "0" && !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
-        if catalog.count == 1, let id = catalog.first { return "song%3a" + id }
-        let library = identifiers.filter { id in
-            id.hasPrefix("i.") && id.count > 2 && id.dropFirst(2).utf8.allSatisfy { $0 != 46 && ApplePlaylistID.allowed($0) }
-        }
-        if library.count == 1, let id = library.first { return "librarytrack%3a" + id }
+        if catalogKeys.count == 1 { return catalogKeys.first }
+        if libraryKeys.count == 1 { return libraryKeys.first }
         return nil
+    }
+
+    /// Every Sonos item key this song could be listed under, as when Sonos expands a playlist itself.
+    var sonosKeys: Set<String> { catalogKeys.union(libraryKeys) }
+
+    private var catalogKeys: Set<String> {
+        Set(identifiers.filter { $0.first != "0" && !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }.map { "song%3a" + $0 })
+    }
+
+    private var libraryKeys: Set<String> {
+        Set(identifiers.filter { id in
+            id.hasPrefix("i.") && id.count > 2 && id.dropFirst(2).utf8.allSatisfy { $0 != 46 && ApplePlaylistID.allowed($0) }
+        }.map { "librarytrack%3a" + $0 })
     }
 }
 
@@ -94,6 +103,8 @@ struct ServiceResource: Equatable {
     let uri: String
     let metadata: String
     var title = ""
+    /// For a song, the Sonos item keys it could be listed under in a queue.
+    var keys: Set<String> = []
 }
 
 /// The Apple Music account Sonos addresses content with: its `sn` serial and its `desc` token.
@@ -186,7 +197,8 @@ struct AppleContext {
             let metadata = """
             <DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"><item id="10032020\(key)" parentID="-1" restricted="true"><dc:title>\(Element.escaped(entry.title))</dc:title><upnp:class>object.item.audioItem.musicTrack</upnp:class><desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">\(Element.escaped(descriptor))</desc></item></DIDL-Lite>
             """
-            resources.append(ServiceResource(uri: "x-sonos-http:\(key).mp4?sid=\(serviceID)&flags=8232\(serial)", metadata: metadata, title: entry.title))
+            resources.append(ServiceResource(uri: "x-sonos-http:\(key).mp4?sid=\(serviceID)&flags=8232\(serial)", metadata: metadata, title: entry.title,
+                                             keys: entry.sonosKeys))
         }
         return (resources, unidentified)
     }

@@ -503,7 +503,8 @@ final class Remote {
 
     private func report(_ item: SavedItem, _ added: Int, _ total: Int) {
         guard !Task.isCancelled, starting == item.id else { return }
-        loading = added < total ? "Adding songs: \(added) of \(total)" : nil
+        // A long playlist plays its first song while Sonos adds the rest in one go, which gives no count.
+        loading = added >= total ? nil : added == 1 ? "Playing · adding \(total - 1) more songs" : "Adding songs: \(added) of \(total)"
     }
 
     static func skippedMessage(_ result: PlaylistResult) -> String {
