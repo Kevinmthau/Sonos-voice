@@ -58,8 +58,14 @@ enum SongStation {
             station = try await MusicCatalogResourceRequest<Station>(matching: \.id, equalTo: MusicItemID(expected)).response().items.first
         }
         guard let station else { throw SonosError("Apple Music has no station for “\(found.title)”.") }
-        return try item(stationID: station.id.rawValue, songID: found.id.rawValue, name: station.name, artist: found.artistName,
-                        artwork: MusicChoice.address(station.artwork) ?? MusicChoice.address(found.artwork))
+        let item = try item(stationID: station.id.rawValue, songID: found.id.rawValue, name: station.name, artist: found.artistName,
+                            artwork: MusicChoice.address(station.artwork) ?? MusicChoice.address(found.artwork))
+        // Apple Music can answer with the same song under another ID. Keep the ID asked for too, so the
+        // song's row shows its station as saved.
+        let asked = stationID(forSong: catalogID)
+        guard !item.appleIDs.contains(asked) else { return item }
+        return SavedItem(id: item.id, kind: item.kind, appleIDs: item.appleIDs + [asked], title: item.title,
+                         subtitle: item.subtitle, artwork: item.artwork)
     }
 
     /// Sonos names a library song by its ID in the cloud library of the account linked to Sonos.

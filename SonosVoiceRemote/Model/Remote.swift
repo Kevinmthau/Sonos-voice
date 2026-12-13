@@ -409,8 +409,9 @@ final class Remote {
 
     func playStationOfCurrentSong() {
         guard live, let leader, let playing = nowPlaying, playing.appleSong != nil else { return }
+        // The song shown at the tap, even if the next one has started by the time the speaker answers.
         playStation(title: playing.title) { [weak self] in
-            guard let self, let song = try await self.speaker(for: leader).appleSongPlaying() else {
+            guard let self, let song = try await self.speaker(for: leader).appleSong(trackURI: playing.track) else {
                 throw SonosError("The song playing now is not from Apple Music.")
             }
             return song

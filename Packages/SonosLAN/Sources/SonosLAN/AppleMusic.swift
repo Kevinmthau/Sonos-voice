@@ -49,13 +49,14 @@ public enum AppleSongReference: Hashable, Sendable {
         let rest = uri[uri.index(after: colon)...]
         let key = (rest.split(separator: "?").first ?? "").replacingOccurrences(of: "%3A", with: "%3a")
         guard key.hasSuffix(".mp4") else { return nil }
-        let name = key.dropLast(4)
-        if name.hasPrefix("song%3a") {
-            let id = name.dropFirst(7)
+        let name = key.dropLast(".mp4".count)
+        let song = "song%3a", library = "librarytrack%3a"
+        if name.hasPrefix(song) {
+            let id = name.dropFirst(song.count)
             guard !id.isEmpty, id.first != "0", id.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
             self = .catalog(String(id))
-        } else if name.hasPrefix("librarytrack%3ai.") {
-            let id = name.dropFirst(15)
+        } else if name.hasPrefix(library + "i.") {
+            let id = name.dropFirst(library.count)
             guard id.count > 2, id.dropFirst(2).utf8.allSatisfy({ $0 != 46 && ApplePlaylistID.allowed($0) }) else { return nil }
             self = .library(String(id))
         } else {

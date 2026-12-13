@@ -544,6 +544,52 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.notice)
     }
 
+    func testTheStationIsOfTheSongShownAtTheTap() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        kitchen.state = "PLAYING"
+        kitchen.streamTrack = "x-sonosprog-http:song%3a1440950520.mp4?sid=204&flags=8232"
+        kitchen.streamMetadata = "<DIDL-Lite xmlns:dc=\"urn:dc\"><item><dc:title>Down On the Corner</dc:title></item></DIDL-Lite>"
+        let remote = remote(home)
+        let lookups = SongLookups()
+        remote.songStation = stationLookup(lookups)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+
+        remote.playStationOfCurrentSong()
+        // The next song starts before the speaker is asked.
+        kitchen.streamTrack = "x-sonosprog-http:song%3a1440857781.mp4?sid=204&flags=8232"
+        await remote.finishStarting()
+        XCTAssertEqual(lookups.songs, [.catalog("1440950520")])
+    }
+
+    func testANewerPlayWhileTheStationIsFoundWins() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["pl.jazz"] = ["1", "2"]
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        let lookup = stationLookup(SongLookups())
+        remote.songStation = { [weak remote] song in
+            guard let remote else { throw CancellationError() }
+            let playlist = SavedItem(id: "pl.jazz", kind: .playlist, appleIDs: ["pl.jazz"], title: "Jazz", subtitle: "Playlist", artwork: nil)
+            await MainActor.run { remote.play(playlist) }
+            return try await lookup(song)
+        }
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        // Wait for the station task to reach the lookup, then for the newer play.
+        while remote.starting?.hasPrefix("station-of:") == true { await Task.yield() }
+        await remote.finishStarting()
+
+        XCTAssertEqual(home["Kitchen"].source, home["Kitchen"].queueURI)
+        XCTAssertFalse(home["Kitchen"].requested.contains { $0.uri.contains("ra.268443131") })
+        XCTAssertNil(remote.creatingStation)
+        XCTAssertNil(remote.createdStation)
+        XCTAssertNil(remote.starting)
+    }
+
     func testNoStationFromASongOfAnotherService() async {
         let home = FixtureHousehold([["Kitchen"]])
         home["Kitchen"].streamTrack = "x-sonos-http:song%3a42.mp4?sid=9&flags=8232"

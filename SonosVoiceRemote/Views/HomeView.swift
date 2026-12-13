@@ -18,7 +18,8 @@ struct HomeView: View {
                 if !remote.selection.isEmpty { PlayerBar() }
             }
             .sheet(isPresented: $addingMusic) { AddMusicView() }
-            .alert("Sonos", isPresented: Binding(get: { remote.notice != nil }, set: { if !$0 { remote.notice = nil } })) {
+            // While Add Music is open, its own alert shows the notice.
+            .alert("Sonos", isPresented: Binding(get: { remote.notice != nil && !addingMusic }, set: { if !$0 { remote.notice = nil } })) {
                 Button("OK") {}
             } message: {
                 Text(remote.notice ?? "")

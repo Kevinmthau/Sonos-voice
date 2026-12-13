@@ -225,6 +225,22 @@ final class PlaybackTests: XCTestCase {
         XCTAssertNotEqual(kitchen.state, "PLAYING")
     }
 
+    func testAStationAppleMusicLacksResumesWhatWasPlaying() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        home.missingStations = ["ra.999"]
+        kitchen.queue = ["1", "2"]
+        kitchen.source = kitchen.queueURI
+        kitchen.state = "PLAYING"
+        let speaker = try await home.speaker("Kitchen")
+        do {
+            try await speaker.playAppleStation(AppleStationID("ra.999")!, title: "Gone Station")
+            XCTFail("A missing station should not play")
+        } catch {}
+        XCTAssertEqual(kitchen.source, kitchen.queueURI)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
     func testAStationDoesNotStartWhenTheGroupChanged() async throws {
         let home = FixtureHousehold([["Kitchen", "Den"]])
         let speaker = try await home.speaker("Kitchen")
@@ -244,19 +260,16 @@ final class PlaybackTests: XCTestCase {
         let speaker = try await home.speaker("Kitchen")
         // A station names its songs with this address, as seen on real speakers.
         kitchen.streamTrack = "x-sonosprog-http:song%3a1440950520.mp4?sid=204&flags=8232&sn=18"
-        let fromStation = try await speaker.appleSongPlaying()
-        XCTAssertEqual(fromStation, .catalog("1440950520"))
         let playing = try await speaker.nowPlaying()
         XCTAssertEqual(playing.appleSong, .catalog("1440950520"))
-        kitchen.streamTrack = "x-sonos-http:librarytrack%3ai.V7BazdZFVoN4MR.mp4?sid=204&flags=8232&sn=18"
-        let fromLibrary = try await speaker.appleSongPlaying()
+        let fromStation = try await speaker.appleSong(trackURI: playing.track)
+        XCTAssertEqual(fromStation, .catalog("1440950520"))
+        let fromLibrary = try await speaker.appleSong(trackURI: "x-sonos-http:librarytrack%3ai.V7BazdZFVoN4MR.mp4?sid=204&flags=8232&sn=18")
         XCTAssertEqual(fromLibrary, .library("i.V7BazdZFVoN4MR"))
         // Another service's song is not taken for an Apple Music one.
-        kitchen.streamTrack = "x-sonos-http:song%3a1440950520.mp4?sid=9&flags=8232"
-        let other = try await speaker.appleSongPlaying()
+        let other = try await speaker.appleSong(trackURI: "x-sonos-http:song%3a1440950520.mp4?sid=9&flags=8232")
         XCTAssertNil(other)
-        kitchen.streamTrack = "x-sonosapi-stream:station%3aFIP?sid=585&flags=8232"
-        let broadcast = try await speaker.appleSongPlaying()
+        let broadcast = try await speaker.appleSong(trackURI: "x-sonosapi-stream:station%3aFIP?sid=585&flags=8232")
         XCTAssertNil(broadcast)
     }
 
