@@ -139,6 +139,10 @@ final class FixturePlayer {
     var groupMuted = false
     /// Actions this player answers with a fault, as when its transport is busy.
     var faulting: Set<String> = []
+    /// The opening song ends, and the queue stops, while Sonos adds a playlist.
+    var stopsWhileAddingPlaylist = false
+    /// Sonos adds a playlist but its answer never arrives, as when the request runs out of time.
+    var losesPlaylistReply = false
 
     init(id: String, name: String) {
         self.id = id
@@ -198,9 +202,11 @@ final class FixturePlayer {
             requested.append((uri, try input.value("EnqueuedURIMetaData")))
             guard uri.hasPrefix("x-rincon-cpcontainer:"), let id = uri.components(separatedBy: "%3a").last?.components(separatedBy: "?").first,
                   let songs = household.playlists[id] else { return Self.fault800 }
+            if stopsWhileAddingPlaylist { state = "STOPPED"; track = 1 }
             let first = queue.count + 1
             queue += songs
             log.append(action)
+            if losesPlaylistReply { throw URLError(.timedOut) }
             output = [("FirstTrackNumberEnqueued", String(first)), ("NumTracksAdded", String(songs.count)), ("NewQueueLength", String(queue.count))]
         case "AddMultipleURIsToQueue":
             let uris = try input.value("EnqueuedURIs").split(separator: " ").map(String.init)

@@ -177,6 +177,54 @@ final class PlaybackTests: XCTestCase {
         }
     }
 
+    func testPlaysOnWhenTheFirstSongEndsBeforeSonosAddsTheRest() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let ids = (100..<160).map(String.init)
+        home.playlists["p.XyZ789"] = ids
+        let kitchen = home["Kitchen"]
+        kitchen.stopsWhileAddingPlaylist = true
+
+        _ = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+
+        XCTAssertEqual(kitchen.queue, ids)
+        XCTAssertEqual(kitchen.track, 2)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+        XCTAssertEqual(Array(kitchen.log.suffix(2)), ["Seek", "Play"])
+    }
+
+    func testAPlaylistThatOutlastsItsRequestIsFoundInTheQueue() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let ids = (100..<160).map(String.init)
+        home.playlists["p.XyZ789"] = ids
+        let kitchen = home["Kitchen"]
+        kitchen.losesPlaylistReply = true
+
+        let result = try await Speaker.$timeoutCheckInterval.withValue(.milliseconds(1)) {
+            try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+        }
+
+        XCTAssertEqual(result.added, 60)
+        XCTAssertEqual(kitchen.queue, ids)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
+    func testKeepsTheFirstSongsCopyWhenAnotherSongSharesItsTitle() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let library = (0..<60).map { "i.Lib\($0)" }
+        home.playlists["p.XyZ789"] = library
+        let kitchen = home["Kitchen"]
+        kitchen.queueTitles = ["i.Lib0": "Intro", "i.Lib30": "Intro"]
+        let entries: @Sendable () async throws -> [ApplePlaylistTrack] = {
+            (0..<60).map { ApplePlaylistTrack(identifiers: $0 == 0 ? ["900"] : ["\(900 + $0)", "i.Lib\($0)"],
+                                              title: $0 == 0 || $0 == 30 ? "Intro" : "Song \($0)") }
+        }
+
+        let result = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: entries)
+
+        XCTAssertEqual(result.added, 61)
+        XCTAssertEqual(kitchen.queue, ["900"] + library)
+    }
+
     func testAShuffledLongPlaylistStartsOnARandomSongAndShufflesOnceAdded() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         let ids = (100..<160).map(String.init)
