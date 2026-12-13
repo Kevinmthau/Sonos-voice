@@ -239,7 +239,6 @@ extension Speaker {
             }
             if opening == nil { try await confirmPlaybackRooms(expectedRooms) }
             var reply: Element?
-            var timedOut = false
             do {
                 reply = try await av("AddURIToQueue", [
                     ("EnqueuedURI", resource.uri), ("EnqueuedURIMetaData", resource.metadata),
@@ -250,7 +249,6 @@ extension Speaker {
                 continue
             } catch {
                 guard opening != nil, !Task.isCancelled else { throw error }
-                timedOut = [.timedOut, .networkConnectionLost].contains((error as? URLError)?.code)
             }
             guard let opening else {
                 guard let reply else { continue }
@@ -260,21 +258,18 @@ extension Speaker {
                                      title: title, expectedRooms: expectedRooms)
                 return PlaylistResult(added: count, skipped: [])
             }
-            // Music is playing. Without a readable answer Sonos may have added the playlist anyway, and the queue
-            // tells. A request that ran out of time or lost its answer may still be adding a long playlist, so it is
-            // waited for and never sent again. Otherwise the next ID, and then the songs one at a time, are tried.
+            // Music is playing. Without a readable answer Sonos may have added the playlist anyway, or may still be
+            // adding it, as when a very long one outlasts the request. The queue tells, and the playlist is never sent
+            // a second time, since a late copy would land behind the first.
             let landed: (first: Int, count: Int)
             if let reply, let count = try? reply.number("NumTracksAdded"), let first = try? reply.number("FirstTrackNumberEnqueued") {
                 guard count > 0 else { continue }
                 landed = (first, count)
-            } else if let length = await settledQueueLength(patient: timedOut) {
+            } else if let length = await settledQueueLength() {
                 landed = (2, length - 1)
-            } else if timedOut {
-                try Task.checkCancellation()
-                throw SonosError("“\(title)” started, but Sonos did not confirm that the rest of the playlist was added. Try playing it again.")
             } else {
                 try Task.checkCancellation()
-                continue
+                throw SonosError("“\(title)” started, but Sonos did not confirm that the rest of the playlist was added. It may still appear in the queue.")
             }
             let removed = try await finishQuickStart(opening, first: landed.first, count: landed.count, shuffle: shuffle, progress: progress)
             return PlaylistResult(added: landed.count + (removed ? 0 : 1), skipped: [])
@@ -403,10 +398,10 @@ extension Speaker {
     }
 
     /// The queue's length once three readings agree, after a request to add a playlist went unanswered.
-    /// Nil if the queue does not grow past the opening song: at once, or when `patient`, in time.
-    private func settledQueueLength(patient: Bool) async -> Int? {
+    /// Nil if the queue does not grow past the opening song in time.
+    private func settledQueueLength() async -> Int? {
         var readings: [Int] = []
-        for check in 0..<Self.timeoutChecks {
+        for _ in 0..<Self.timeoutChecks {
             guard !Task.isCancelled else { return nil }
             if let length = try? await soap("ContentDirectory", "Browse", [
                 ("ObjectID", "Q:0"), ("BrowseFlag", "BrowseDirectChildren"), ("Filter", ""),
@@ -415,7 +410,6 @@ extension Speaker {
                 readings.append(length)
                 if length > 1, readings.suffix(3) == [length, length, length] { return length }
             }
-            if !patient, check == 0, (readings.last ?? 0) <= 1 { return nil }
             try? await Task.sleep(for: Self.timeoutCheckInterval)
         }
         return nil
@@ -430,18 +424,27 @@ extension Speaker {
             return false
         }
         let previous = try? await transportSource()
+        let previousTrack = try? await av("GetPositionInfo").number("Track")
         let wasPlaying = await isPlaying()
+        var switched = false
         do {
             try await confirmPlaybackRooms(expectedRooms)
             _ = try await av("SetAVTransportURI", [("CurrentURI", queueURI), ("CurrentURIMetaData", "")])
+            switched = true
             _ = try await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(position))])
             try await confirmPlaybackRooms(expectedRooms)
             _ = try await av("Play", [("Speed", "1")])
         } catch {
             _ = try? await av("RemoveTrackRangeFromQueue", [("UpdateID", "0"), ("StartingIndex", String(position)), ("NumberOfTracks", "1")])
             // As for a station: only a refusal puts the source back, since after other failures the group may have changed.
-            if error is SOAPFault, let previous, !previous.uri.isEmpty, (try? await restore(previous)) != nil, wasPlaying {
-                _ = try? await av("Play", [("Speed", "1")])
+            if error is SOAPFault, switched, let previous, !previous.uri.isEmpty {
+                let back: Bool
+                if previous.uri == queueURI {
+                    back = (try? await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(previousTrack ?? 1))])) != nil
+                } else {
+                    back = (try? await restore(previous)) != nil
+                }
+                if back, wasPlaying { _ = try? await av("Play", [("Speed", "1")]) }
             }
             try Task.checkCancellation()
             // The usual way checks the rooms again, and replaces the queue only once the playlist is in it.

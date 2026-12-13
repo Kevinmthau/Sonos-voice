@@ -242,18 +242,25 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(Array(kitchen.log.prefix(5)), ["AddMultipleURIsToQueue", "SetAVTransportURI", "Seek", "RemoveTrackRangeFromQueue", "AddURIToQueue"])
     }
 
-    func testAPlaylistSonosFailsToAddGoesOnSongBySongAfterItsFirstSong() async throws {
+    func testAPlaylistSonosFailsToAddIsNotSentAgainOnceItsFirstSongPlays() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         let ids = (100..<160).map(String.init)
         home.playlists["p.XyZ789"] = ids
         let kitchen = home["Kitchen"]
         kitchen.failsPlaylistAdd = true
 
-        let result = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
-
-        XCTAssertEqual(result, PlaylistResult(added: 60, skipped: []))
-        XCTAssertEqual(kitchen.queue, ids)
-        XCTAssertEqual(kitchen.batchSizes, [1, 16, 16, 16, 11])
+        do {
+            _ = try await Speaker.$timeoutCheckInterval.withValue(.milliseconds(1)) {
+                try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+            }
+            XCTFail("Expected an error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("started"))
+        }
+        // Sonos may still be adding the playlist, so neither a second request nor song batches follow.
+        XCTAssertEqual(kitchen.batchSizes, [1])
+        XCTAssertEqual(kitchen.queue, ["100"])
+        XCTAssertEqual(kitchen.state, "PLAYING")
     }
 
     func testAShortPlaylistGoesStraightToSonos() async throws {
