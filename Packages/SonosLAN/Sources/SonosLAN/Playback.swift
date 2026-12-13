@@ -221,11 +221,15 @@ extension Speaker {
             var tracks = found.resources
             if shuffle { tracks.shuffle() }
             try await confirmPlaybackRooms(expectedRooms)
-            if let receipt = try? await addSongs(tracks[0..<1]) {
-                try await startQueue(first: receipt.number("FirstTrackNumberEnqueued"), count: 1,
-                                     shuffle: false, title: title, expectedRooms: expectedRooms)
+            do {
+                let receipt = try await addSongs(tracks[0..<1])
+                try await startQueue(first: receipt.number("FirstTrackNumberEnqueued"), count: 1, shuffle: false, expectedRooms: expectedRooms)
                 opening = (tracks, found.unidentified)
                 await progress?(1, tracks.count)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Add the playlist the usual way instead, which replaces the queue and checks the rooms again.
             }
         }
 
@@ -242,13 +246,14 @@ extension Speaker {
             } catch let fault as SOAPFault {
                 refusal = fault.code
                 continue
-            } catch where opening != nil && !Task.isCancelled {
+            } catch let error as URLError where error.code == .timedOut && opening != nil && !Task.isCancelled {
                 // A very long playlist can outlast the request while Sonos goes on adding it. Wait for it to land.
-                guard let length = await queueLengthAfterTimeout(), length > 1 else {
-                    throw SonosError("“\(title)” started, but Sonos did not confirm that the rest of the playlist was added. Try playing it again.")
-                }
+                guard let length = await queueLengthAfterTimeout(), length > 1 else { continue }
                 let removed = try await finishQuickStart(opening!, first: 2, count: length - 1, shuffle: shuffle, progress: progress)
                 return PlaylistResult(added: length - (removed ? 1 : 0), skipped: [])
+            } catch where opening != nil && !Task.isCancelled {
+                // Music is playing. Try the next ID, and then add the songs one at a time.
+                continue
             }
             let count = try added.number("NumTracksAdded")
             guard count > 0 else { continue }
@@ -368,7 +373,8 @@ extension Speaker {
         try Task.checkCancellation()
         let removed = await removeCopy(of: opening.tracks[0], from: first, count: count)
         if shuffle { _ = try? await av("SetPlayMode", [("NewPlayMode", "SHUFFLE_NOREPEAT")]) }
-        // A short opening song can end before the rest arrives, and Sonos stops at the end of a queue.
+        // A short opening song can end before the rest arrives, and Sonos stops at the end of a queue. Sonos
+        // apps pause rather than stop a queue, so a stop here is the queue running out.
         if (try? await av("GetTransportInfo").value("CurrentTransportState")) == "STOPPED" {
             if (try? await av("Seek", [("Unit", "TRACK_NR"), ("Target", "2")])) != nil {
                 _ = try? await av("Play", [("Speed", "1")])
