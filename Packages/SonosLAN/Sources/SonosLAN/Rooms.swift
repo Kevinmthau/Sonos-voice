@@ -49,8 +49,10 @@ extension Speaker {
             throw SonosError("Both rooms must be available in the same household.")
         }
         if target.members.contains(where: { $0.id == id }) { return }
-        _ = try await av("SetAVTransportURI", [("CurrentURI", "x-rincon:\(coordinator.id)"), ("CurrentURIMetaData", "")])
-        try await waitForGroup { $0.coordinator.id == coordinator.id && $0.members.contains { $0.id == self.id } }
+        try await requestJoin(coordinator.id)
+        _ = try await waitForHousehold { household in
+            household.contains { $0.coordinator.id == coordinator.id && $0.members.contains { $0.id == self.id } }
+        }
     }
 
     /// Takes this room out of its group. The room goes quiet. If it led the group, Sonos hands the music
@@ -60,23 +62,56 @@ extension Speaker {
             throw SonosError("The room is unavailable.")
         }
         if current.coordinator.id == id && current.rooms.count == 1 { return }
+        try await requestLeave()
+        _ = try await waitForHousehold { Self.standsAlone(self.id, in: $0) }
+    }
+
+    private func requestJoin(_ coordinatorID: String) async throws {
+        _ = try await av("SetAVTransportURI", [("CurrentURI", "x-rincon:\(coordinatorID)"), ("CurrentURIMetaData", "")])
+    }
+
+    private func requestLeave() async throws {
         _ = try await av("BecomeCoordinatorOfStandaloneGroup")
-        try await waitForGroup { $0.coordinator.id == self.id && $0.rooms.count == 1 }
     }
 
-    private func waitForGroup(_ matches: (RoomGroup) -> Bool) async throws {
-        for attempt in 0..<10 {
-            if try await groups().contains(where: matches) { return }
-            if attempt < 9 { try await Task.sleep(for: .milliseconds(250)) }
+    private static func standsAlone(_ room: String, in household: [RoomGroup]) -> Bool {
+        household.contains { $0.coordinator.id == room && $0.rooms.count == 1 }
+    }
+
+    /// Reads the household until `done` holds, and returns that reading.
+    private func waitForHousehold(_ done: ([RoomGroup]) -> Bool) async throws -> [RoomGroup] {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while true {
+            let household = try await groups()
+            if done(household) { return household }
+            guard ContinuousClock.now < deadline else { throw SonosError("Sonos has not confirmed the new group. Try again.") }
+            try await Task.sleep(for: .milliseconds(150))
         }
-        throw SonosError("Sonos has not confirmed the new group. Try again.")
     }
 
-    private func member(_ room: RoomMember) async throws -> Speaker {
-        if room.id == id { return self }
-        let speaker = try await Speaker.connect(room.location, session: session)
-        guard speaker.id == room.id else { throw SonosError("\(room.name) changed address. Try again.") }
-        return speaker
+    /// Connects to each room at once. The rooms' own addresses answer their own actions.
+    private func members(_ rooms: [RoomMember]) async throws -> [String: Speaker] {
+        try await withThrowingTaskGroup(of: Speaker.self) { group in
+            for room in rooms {
+                group.addTask {
+                    if room.id == id { return self }
+                    let speaker = try await Speaker.connect(room.location, session: session)
+                    guard speaker.id == room.id else { throw SonosError("\(room.name) changed address. Try again.") }
+                    return speaker
+                }
+            }
+            var found: [String: Speaker] = [:]
+            for try await speaker in group { found[speaker.id] = speaker }
+            return found
+        }
+    }
+
+    /// Sends `action` to each speaker at once.
+    private static func each(_ speakers: [Speaker], _ action: @escaping @Sendable (Speaker) async throws -> Void) async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for speaker in speakers { group.addTask { try await action(speaker) } }
+            try await group.waitForAll()
+        }
     }
 
     /// Makes `rooms` one group and returns it. Any speaker in the household can be asked.
@@ -85,20 +120,43 @@ extension Speaker {
     /// `rooms`, it keeps its music: the rooms no longer wanted leave it and go quiet, and the new rooms join.
     /// Otherwise the wanted rooms are separated from any other rooms they were grouped with, and those other
     /// rooms keep playing.
+    ///
+    /// Rooms that move are asked at the same time, and the household is read again only to confirm a change.
     public func gather(_ rooms: Set<String>, keeping previous: String? = nil) async throws -> RoomGroup {
         var household = try await groups()
         func group(of room: String) -> RoomGroup? { household.first { $0.members.contains { $0.id == room } } }
         func isWanted(_ room: RoomMember) -> Bool { room.invisible || rooms.contains(room.id) }
+        func finished(_ household: [RoomGroup]) -> RoomGroup? {
+            household.first { rooms.contains($0.coordinator.id) && Set($0.rooms.map(\.id)) == rooms }
+        }
         let wanted = household.flatMap(\.rooms).filter { rooms.contains($0.id) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         guard !wanted.isEmpty, wanted.count == rooms.count else {
             throw SonosError("Some of those rooms are not available right now.")
         }
+        if let done = finished(household) { return done }
+        var connected: [String: Speaker] = [id: self]
+        func members(_ rooms: [RoomMember]) async throws -> [String: Speaker] {
+            connected.merge(try await self.members(rooms.filter { connected[$0.id] == nil })) { old, _ in old }
+            return connected
+        }
 
         var leader: RoomMember?
         if let previous, let kept = group(of: previous), let staying = kept.rooms.first(where: { rooms.contains($0.id) }) {
-            for room in kept.rooms where !rooms.contains(room.id) { try await member(room).leaveGroup() }
-            household = try await groups()
+            let leaving = kept.rooms.filter { !rooms.contains($0.id) }
+            if !leaving.isEmpty {
+                let speakers = try await members(leaving)
+                // The rooms that follow leave first, so the leader hands its music to a room that stays.
+                let followers = leaving.filter { $0.id != kept.coordinator.id }.compactMap { speakers[$0.id] }
+                try await Self.each(followers) { try await $0.requestLeave() }
+                if let coordinator = speakers[kept.coordinator.id] {
+                    if !followers.isEmpty {
+                        household = try await waitForHousehold { now in followers.allSatisfy { Self.standsAlone($0.id, in: now) } }
+                    }
+                    try await coordinator.requestLeave()
+                }
+                household = try await waitForHousehold { now in leaving.allSatisfy { Self.standsAlone($0.id, in: now) } }
+            }
             if let coordinator = group(of: staying.id)?.coordinator, rooms.contains(coordinator.id) { leader = coordinator }
         }
         if leader == nil {
@@ -108,32 +166,43 @@ extension Speaker {
             }
             leader = leading.first
             if leading.count > 1 {
-                for room in leading {
-                    guard try await member(room).isPlaying() else { continue }
-                    leader = room
-                    break
+                let speakers = try await members(leading)
+                let playing = await withTaskGroup(of: String?.self) { group in
+                    for speaker in speakers.values { group.addTask { await speaker.isPlaying() ? speaker.id : nil } }
+                    var found = Set<String>()
+                    for await id in group { if let id { found.insert(id) } }
+                    return found
                 }
+                leader = leading.first { playing.contains($0.id) } ?? leader
             }
         }
         if leader == nil {
             // Every wanted room is grouped with a room that is not wanted. Take one out to lead.
-            try await member(wanted[0]).leaveGroup()
-            leader = wanted[0]
+            let first = wanted[0]
+            try await members([first])[first.id]?.requestLeave()
+            household = try await waitForHousehold { Self.standsAlone(first.id, in: $0) }
+            leader = first
         }
         guard let leader else { throw SonosError("Sonos could not choose a room to lead the group.") }
 
-        for room in wanted where room.id != leader.id {
-            household = try await groups()
-            guard let current = group(of: room.id) else { throw SonosError("\(room.name) is not available right now.") }
-            if current.coordinator.id == leader.id { continue }
-            let speaker = try await member(room)
-            // A room that leads other rooms hands them its music before it moves.
-            if current.coordinator.id == room.id, current.rooms.count > 1 { try await speaker.leaveGroup() }
-            try await speaker.join(coordinator: leader)
+        let moving = wanted.filter { group(of: $0.id)?.coordinator.id != leader.id }
+        if !moving.isEmpty {
+            let speakers = try await members(moving)
+            // A room that leads other rooms hands them its music before it moves. The room that inherits it
+            // may itself be moving, so look again until no moving room leads others.
+            for _ in 0..<moving.count {
+                let leadingOthers = moving.filter { room in
+                    group(of: room.id).map { $0.coordinator.id == room.id && $0.rooms.count > 1 } == true
+                }
+                if leadingOthers.isEmpty { break }
+                try await Self.each(leadingOthers.compactMap { speakers[$0.id] }) { try await $0.requestLeave() }
+                household = try await waitForHousehold { now in leadingOthers.allSatisfy { Self.standsAlone($0.id, in: now) } }
+            }
+            try await Self.each(moving.compactMap { speakers[$0.id] }) { try await $0.requestJoin(leader.id) }
+            household = try await waitForHousehold { finished($0) != nil }
         }
 
-        household = try await groups()
-        guard let result = household.first(where: { $0.coordinator.id == leader.id }), Set(result.rooms.map(\.id)) == rooms else {
+        guard let result = finished(household), result.coordinator.id == leader.id else {
             throw SonosError("Sonos did not finish grouping those rooms. Try again.")
         }
         return result

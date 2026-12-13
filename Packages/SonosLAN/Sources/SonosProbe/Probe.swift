@@ -67,8 +67,9 @@ struct Probe {
         case "group":
             let wanted = try required("--rooms").split(separator: ",").map { try room($0.trimmingCharacters(in: .whitespaces)) }
             guard let first = wanted.first else { throw SonosError("Name at least one room.") }
+            let started = ContinuousClock.now
             let group = try await Speaker.connect(first.location).gather(Set(wanted.map(\.id)))
-            print("Grouped: \(group.rooms.map(\.name).joined(separator: " + ")), led by \(group.name)")
+            print("Grouped: \(group.rooms.map(\.name).joined(separator: " + ")), led by \(group.name), in \((ContinuousClock.now - started).formatted(.units(allowed: [.milliseconds])))")
         case "playlist":
             let raw = try required("--id")
             guard let id = ApplePlaylistID(raw) else { throw SonosError("“\(raw)” is not an Apple Music playlist ID.") }

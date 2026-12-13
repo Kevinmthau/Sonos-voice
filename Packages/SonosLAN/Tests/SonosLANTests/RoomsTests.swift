@@ -84,6 +84,66 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(home.layout, [["Kitchen"], ["Office"]])
     }
 
+    func testGroupingManyRoomsTakesFewRequests() async throws {
+        let home = FixtureHousehold([["A"], ["B"], ["C"], ["D"], ["E"], ["F"]])
+        let group = try await home.speaker("A").gather(ids(home, "A", "B", "C", "D", "E", "F"))
+        XCTAssertEqual(group.rooms.count, 6)
+        // One reading, the rooms' descriptions, who is playing, the joins, and one reading to confirm.
+        XCTAssertEqual(home.requests.filter { $0 == "GetZoneGroupState" }.count, 2)
+        XCTAssertEqual(home.requests.filter { $0 == "describe" }.count, 6)
+        XCTAssertEqual(home.requests.filter { $0 == "SetAVTransportURI" }.count, 5)
+    }
+
+    func testMovingRoomsThatInheritMusicPassItOnToARoomThatStays() async throws {
+        let home = FixtureHousehold([["Office"], ["Kitchen", "Living Room", "Den"]])
+        play(home["Office"])
+        play(home["Kitchen"])
+        let group = try await home.speaker("Office").gather(ids(home, "Office", "Kitchen", "Living Room"), keeping: home["Office"].id)
+        XCTAssertEqual(group.coordinator.name, "Office")
+        XCTAssertEqual(home.layout, [["Den"], ["Office", "Kitchen", "Living Room"]])
+        XCTAssertEqual(home["Den"].state, "PLAYING")
+        XCTAssertEqual(home["Office"].state, "PLAYING")
+    }
+
+    func testLeaderLeavesAfterTheRoomsThatFollowIt() async throws {
+        let home = FixtureHousehold([["Kitchen", "Living Room", "Office"]])
+        play(home["Kitchen"])
+        let group = try await home.speaker("Kitchen").gather(ids(home, "Office"), keeping: home["Kitchen"].id)
+        XCTAssertEqual(group.coordinator.name, "Office")
+        XCTAssertEqual(home["Office"].state, "PLAYING")
+        XCTAssertEqual(home["Office"].queue, ["1", "2"])
+        XCTAssertEqual(home.layout, [["Kitchen"], ["Living Room"], ["Office"]])
+    }
+
+    func testAlreadyGroupedRoomsNeedOneReading() async throws {
+        let home = FixtureHousehold([["A", "B", "C"], ["D"]])
+        let speaker = try await home.speaker("A")
+        let before = home.requests.count
+        let group = try await speaker.gather(ids(home, "A", "B", "C"), keeping: home["A"].id)
+        XCTAssertEqual(group.rooms.count, 3)
+        XCTAssertEqual(Array(home.requests.dropFirst(before)), ["GetZoneGroupState"])
+    }
+
+    func testGroupingWaitsOutAGroupReportedWithoutItsCoordinator() async throws {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        home.incompleteReadings = 2
+        let group = try await home.speaker("Office").gather(ids(home, "Kitchen", "Office"))
+        XCTAssertEqual(group.rooms.count, 2)
+    }
+
+    func testTopologyLeavesOutAGroupWithoutItsCoordinator() throws {
+        let xml = """
+        <ZoneGroupState><ZoneGroups><ZoneGroup ID="g" Coordinator="RINCON_GONE">\
+        <ZoneGroupMember UUID="RINCON_A" ZoneName="Den" Location="http://10.0.0.2:1400/xml/device_description.xml"/>\
+        </ZoneGroup><ZoneGroup ID="h" Coordinator="RINCON_B">\
+        <ZoneGroupMember UUID="RINCON_B" ZoneName="Hall" Location="http://10.0.0.3:1400/xml/device_description.xml"/>\
+        </ZoneGroup></ZoneGroups></ZoneGroupState>
+        """
+        let reading = try Speaker.readGroups(xml)
+        XCTAssertFalse(reading.complete)
+        XCTAssertEqual(reading.groups.map(\.name), ["Hall"])
+    }
+
     func testVolumeAndTransport() async throws {
         let home = FixtureHousehold([["Kitchen", "Office"]])
         let kitchen = try await home.speaker("Kitchen")

@@ -15,6 +15,10 @@ final class FixtureHousehold {
     /// Player IDs of each group. The first one coordinates.
     private var groups: [[String]]
     fileprivate let lock = NSRecursiveLock()
+    /// Every request the players answered, as "action" or "describe".
+    fileprivate(set) var requests: [String] = []
+    /// Readings of the topology that still show each group without its coordinator.
+    var incompleteReadings = 0
 
     /// `layout` lists the groups by room name, coordinator first.
     init(_ layout: [[String]]) {
@@ -53,11 +57,14 @@ final class FixtureHousehold {
     private func player(_ id: String) -> FixturePlayer { players.first { $0.id == id }! }
 
     var topology: String {
+        let incomplete = incompleteReadings > 0
+        if incomplete { incompleteReadings -= 1 }
         let xml = groups.map { group in
             let members = group.map { id in
                 "<ZoneGroupMember UUID=\"\(id)\" ZoneName=\"\(name(id))\" Location=\"\(player(id).location)\"/>"
             }.joined()
-            return "<ZoneGroup ID=\"\(group[0]):1\" Coordinator=\"\(group[0])\">\(members)</ZoneGroup>"
+            let coordinator = incomplete ? "RINCON_PENDING" : group[0]
+            return "<ZoneGroup ID=\"\(group[0]):1\" Coordinator=\"\(coordinator)\">\(members)</ZoneGroup>"
         }.joined()
         return "<ZoneGroupState><ZoneGroups>\(xml)</ZoneGroups></ZoneGroupState>"
     }
@@ -130,6 +137,7 @@ final class FixturePlayer {
         household.lock.lock()
         defer { household.lock.unlock() }
         if request.url!.path == location.path {
+            household.requests.append("describe")
             let services = ["AVTransport", "ContentDirectory", "ZoneGroupTopology", "MusicServices", "RenderingControl", "GroupRenderingControl"]
             let list = services.map { "<service><serviceType>urn:schemas-upnp-org:service:\($0):1</serviceType><controlURL>/\($0)</controlURL></service>" }.joined()
             return (200, "<root><device><deviceType>urn:schemas-upnp-org:device:ZonePlayer:1</deviceType><UDN>uuid:\(id)</UDN><serviceList>\(list)</serviceList></device></root>")
@@ -137,6 +145,7 @@ final class FixturePlayer {
         let header = request.value(forHTTPHeaderField: "SOAPACTION") ?? ""
         let action = String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")
         let input = try Element.parse(Self.body(of: request)).descendants(action).first!
+        household.requests.append(action)
         if faulting.contains(action) { return Self.fault701 }
         var output: [(String, String)] = []
         switch action {

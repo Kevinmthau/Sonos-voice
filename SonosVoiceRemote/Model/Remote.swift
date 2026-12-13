@@ -205,7 +205,7 @@ final class Remote {
     func toggle(_ room: RoomMember) {
         selection.formSymmetricDifference([room.id])
         presetVolumes = nil
-        roomsChanged(after: .milliseconds(700))
+        roomsChanged(after: .milliseconds(400))
     }
 
     func apply(_ preset: Preset) {
