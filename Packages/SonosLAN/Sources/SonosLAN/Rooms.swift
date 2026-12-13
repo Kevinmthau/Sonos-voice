@@ -43,9 +43,11 @@ extension Speaker {
 extension Speaker {
     /// Joins this room to the group led by `coordinator`. It then plays whatever that group plays.
     public func join(coordinator: RoomMember) async throws {
-        let household = try await household().groups
+        let reading = try await household()
+        let household = reading.groups
         guard let target = household.first(where: { $0.coordinator.id == coordinator.id }),
               household.contains(where: { $0.rooms.contains { $0.id == id } }) else {
+            if !reading.complete { throw Self.regrouping }
             throw SonosError("Both rooms must be available in the same household.")
         }
         if target.members.contains(where: { $0.id == id }) { return }
@@ -58,7 +60,9 @@ extension Speaker {
     /// Takes this room out of its group. The room goes quiet. If it led the group, Sonos hands the music
     /// to one of the rooms that stay.
     public func leaveGroup() async throws {
-        guard let current = try await household().groups.first(where: { $0.rooms.contains { $0.id == id } }) else {
+        let reading = try await household()
+        guard let current = reading.groups.first(where: { $0.rooms.contains { $0.id == id } }) else {
+            if !reading.complete { throw Self.regrouping }
             throw SonosError("The room is unavailable.")
         }
         if current.coordinator.id == id && current.rooms.count == 1 { return }
@@ -78,12 +82,15 @@ extension Speaker {
         household.contains { $0.coordinator.id == room && $0.rooms.count == 1 }
     }
 
-    /// Reads the household until `done` holds, and returns that reading.
+    static let regrouping = SonosError("Sonos is still regrouping rooms. Try again in a moment.")
+
+    /// Reads the household until it lists every group in full and `done` holds, and returns that reading.
+    /// A reading that leaves out a group would make the rooms of that group look absent.
     private func waitForHousehold(_ done: ([RoomGroup]) -> Bool) async throws -> [RoomGroup] {
         let deadline = ContinuousClock.now + .seconds(5)
         while true {
-            let household = try await household().groups
-            if done(household) { return household }
+            let reading = try await household()
+            if reading.complete && done(reading.groups) { return reading.groups }
             guard ContinuousClock.now < deadline else { throw SonosError("Sonos has not confirmed the new group. Try again.") }
             try await Task.sleep(for: .milliseconds(150))
         }
@@ -133,7 +140,7 @@ extension Speaker {
         let wanted = household.flatMap(\.rooms).filter { rooms.contains($0.id) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         guard !wanted.isEmpty, wanted.count == rooms.count else {
-            if !reading.complete { throw SonosError("Sonos is still regrouping rooms. Try again in a moment.") }
+            if !reading.complete { throw Self.regrouping }
             throw SonosError("Some of those rooms are not available right now.")
         }
         if let done = finished(household) { return done }

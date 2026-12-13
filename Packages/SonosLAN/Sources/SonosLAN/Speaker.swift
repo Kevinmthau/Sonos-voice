@@ -103,7 +103,7 @@ public struct Speaker: Sendable {
     /// keeping track of the rooms keeps what it knew rather than losing the rooms of that group.
     public func groups() async throws -> [RoomGroup] {
         let reading = try await household()
-        guard reading.complete else { throw SonosError("Sonos is still regrouping rooms. Try again in a moment.") }
+        guard reading.complete else { throw Self.regrouping }
         return reading.groups
     }
 

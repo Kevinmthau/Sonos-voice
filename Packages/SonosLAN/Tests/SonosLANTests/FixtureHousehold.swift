@@ -19,6 +19,17 @@ final class FixtureHousehold {
     fileprivate(set) var requests: [String] = []
     /// Readings of the topology that still show each group without its coordinator.
     var incompleteReadings = 0
+    private var completeReadingsFirst = 0
+    private var onlyGroupsOfSeveral = false
+
+    /// After `complete` full readings, the next `count` show each group of several rooms without its coordinator.
+    func incompleteReadingsAfter(_ complete: Int, count: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        completeReadingsFirst = complete
+        incompleteReadings = count
+        onlyGroupsOfSeveral = true
+    }
 
     /// `layout` lists the groups by room name, coordinator first.
     init(_ layout: [[String]]) {
@@ -57,13 +68,13 @@ final class FixtureHousehold {
     private func player(_ id: String) -> FixturePlayer { players.first { $0.id == id }! }
 
     var topology: String {
-        let incomplete = incompleteReadings > 0
-        if incomplete { incompleteReadings -= 1 }
+        let incomplete = completeReadingsFirst == 0 && incompleteReadings > 0
+        if completeReadingsFirst > 0 { completeReadingsFirst -= 1 } else if incomplete { incompleteReadings -= 1 }
         let xml = groups.map { group in
             let members = group.map { id in
                 "<ZoneGroupMember UUID=\"\(id)\" ZoneName=\"\(name(id))\" Location=\"\(player(id).location)\"/>"
             }.joined()
-            let coordinator = incomplete ? "RINCON_PENDING" : group[0]
+            let coordinator = incomplete && (!onlyGroupsOfSeveral || group.count > 1) ? "RINCON_PENDING" : group[0]
             return "<ZoneGroup ID=\"\(group[0]):1\" Coordinator=\"\(coordinator)\">\(members)</ZoneGroup>"
         }.joined()
         return "<ZoneGroupState><ZoneGroups>\(xml)</ZoneGroups></ZoneGroupState>"

@@ -100,7 +100,8 @@ final class RoomsTests: XCTestCase {
         play(home["Kitchen"])
         let group = try await home.speaker("Office").gather(ids(home, "Office", "Kitchen", "Living Room"), keeping: home["Office"].id)
         XCTAssertEqual(group.coordinator.name, "Office")
-        XCTAssertEqual(home.layout, [["Den"], ["Office", "Kitchen", "Living Room"]])
+        // The rooms join at once, so they can be listed in either order.
+        XCTAssertEqual(home.layout.map { [$0[0]] + $0.dropFirst().sorted() }, [["Den"], ["Office", "Kitchen", "Living Room"]])
         XCTAssertEqual(home["Den"].state, "PLAYING")
         XCTAssertEqual(home["Office"].state, "PLAYING")
     }
@@ -129,6 +130,19 @@ final class RoomsTests: XCTestCase {
         home.incompleteReadings = 2
         let group = try await home.speaker("Office").gather(ids(home, "Kitchen", "Office"))
         XCTAssertEqual(group.rooms.count, 2)
+    }
+
+    func testGroupingWaitsForAReadingThatListsEveryGroup() async throws {
+        let home = FixtureHousehold([["Kitchen", "Living Room", "Office"]])
+        play(home["Kitchen"])
+        let speaker = try await home.speaker("Kitchen")
+        let before = home.requests.count
+        // Every reading after the first, until the room leaves, shows the group without its coordinator.
+        home.incompleteReadingsAfter(1, count: 5)
+        let group = try await speaker.gather(ids(home, "Living Room", "Office"), keeping: home["Kitchen"].id)
+        XCTAssertEqual(group.coordinator.name, "Living Room")
+        XCTAssertEqual(home["Living Room"].state, "PLAYING")
+        XCTAssertGreaterThan(home.requests.dropFirst(before).filter { $0 == "GetZoneGroupState" }.count, 5)
     }
 
     func testTopologyStillIncompleteAfterRetriesIsAMissedReading() async throws {
