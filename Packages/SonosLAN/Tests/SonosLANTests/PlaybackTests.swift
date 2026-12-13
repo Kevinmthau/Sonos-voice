@@ -148,7 +148,7 @@ final class PlaybackTests: XCTestCase {
 
         XCTAssertEqual(result, PlaylistResult(added: 60, skipped: []))
         // The first song plays alone, then Sonos adds the whole playlist, and the first song's second copy goes.
-        XCTAssertEqual(kitchen.log, ["AddMultipleURIsToQueue", "RemoveTrackRangeFromQueue", "SetAVTransportURI", "SetPlayMode", "Seek", "Play",
+        XCTAssertEqual(kitchen.log, ["AddMultipleURIsToQueue", "SetAVTransportURI", "SetPlayMode", "Seek", "Play", "RemoveTrackRangeFromQueue",
                                      "AddURIToQueue", "RemoveTrackRangeFromQueue"])
         XCTAssertEqual(kitchen.batchSizes, [1])
         XCTAssertEqual(kitchen.queue, ids)
@@ -223,6 +223,41 @@ final class PlaybackTests: XCTestCase {
 
         XCTAssertEqual(result.added, 61)
         XCTAssertEqual(kitchen.queue, ["900"] + library)
+    }
+
+    func testAFailedQuickStartLeavesTheQueueAndAddsThePlaylistTheUsualWay() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let ids = (100..<160).map(String.init)
+        home.playlists["p.XyZ789"] = ids
+        let kitchen = home["Kitchen"]
+        kitchen.queue = ["1", "2"]
+        kitchen.faultingOnce = ["Play"]
+
+        let result = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+
+        XCTAssertEqual(result, PlaylistResult(added: 60, skipped: []))
+        XCTAssertEqual(kitchen.queue, ids)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+        // The opening song left without touching the previous queue.
+        XCTAssertEqual(Array(kitchen.log.prefix(5)), ["AddMultipleURIsToQueue", "SetAVTransportURI", "SetPlayMode", "Seek", "RemoveTrackRangeFromQueue"])
+    }
+
+    func testAShortPlaylistGoesStraightToSonos() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let ids = (100..<160).map(String.init)
+        home.playlists["p.XyZ789"] = ids
+        let read = Progress()
+        let listing: @Sendable () async throws -> [ApplePlaylistTrack] = {
+            await read.record(0, 0)
+            return ids.map { ApplePlaylistTrack(identifiers: [$0], title: "Song \($0)") }
+        }
+
+        let result = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", expectedLength: 20, songs: listing)
+
+        XCTAssertEqual(result.added, 60)
+        XCTAssertEqual(home["Kitchen"].batchSizes, [])
+        let reads = await read.steps
+        XCTAssertEqual(reads, [])
     }
 
     func testAShuffledLongPlaylistStartsOnARandomSongAndShufflesOnceAdded() async throws {

@@ -139,6 +139,8 @@ final class FixturePlayer {
     var groupMuted = false
     /// Actions this player answers with a fault, as when its transport is busy.
     var faulting: Set<String> = []
+    /// Actions this player answers with a fault the first time only.
+    var faultingOnce: Set<String> = []
     /// The opening song ends, and the queue stops, while Sonos adds a playlist.
     var stopsWhileAddingPlaylist = false
     /// Sonos adds a playlist but its answer never arrives, as when the request runs out of time.
@@ -169,6 +171,7 @@ final class FixturePlayer {
         let input = try Element.parse(Self.body(of: request)).descendants(action).first!
         household.requests.append(action)
         if faulting.contains(action) { return Self.fault701 }
+        if faultingOnce.remove(action) != nil { return Self.fault701 }
         var output: [(String, String)] = []
         switch action {
         case "GetZoneGroupState": output = [("ZoneGroupState", household.topology)]
@@ -224,7 +227,10 @@ final class FixturePlayer {
             output = [("FirstTrackNumberEnqueued", String(first)), ("NumTracksAdded", String(songs.count)), ("NewQueueLength", String(queue.count)), ("NewUpdateID", "2")]
         case "RemoveTrackRangeFromQueue":
             let start = try input.number("StartingIndex") - 1
-            queue.removeSubrange(start..<(start + (try input.number("NumberOfTracks"))))
+            let count = try input.number("NumberOfTracks")
+            queue.removeSubrange(start..<(start + count))
+            // Sonos keeps playing the same song when songs before it go.
+            if source == queueURI, start + count < track { track -= count }
             log.append(action)
         case "SetAVTransportURI":
             let uri = try input.value("CurrentURI")

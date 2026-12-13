@@ -39,7 +39,8 @@ final class Remote {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private let discover: (URL?) async throws -> [RoomGroup]
-    /// Reads a playlist's songs from Apple Music, for when Sonos will not open the playlist itself.
+    /// Reads a playlist's songs from Apple Music: to start a long playlist quickly, and for when Sonos will
+    /// not open the playlist itself.
     @ObservationIgnored var songs: @Sendable (SavedItem) async throws -> [ApplePlaylistTrack] = { try await PlaylistSongs.tracks(for: $0) }
     /// Finds the station Apple Music makes from a song.
     @ObservationIgnored var songStation: @Sendable (AppleSongReference) async throws -> SavedItem = { try await SongStation.item(for: $0) }
@@ -67,6 +68,7 @@ final class Remote {
         static let presets = "remote.presets", saved = "remote.saved", leader = "remote.leader"
         static let selection = "remote.selection", rooms = "remote.rooms", address = "remote.address"
         static let groupVolume = "group"
+        static let playlistLengths = "remote.playlistLengths"
     }
 
     /// A preset as the earlier version of the app stored it.
@@ -475,9 +477,15 @@ final class Remote {
                 try await coordinator.playAppleStation(id, title: item.title, expectedRooms: target)
             case .playlist:
                 let songs = songs
+                // A playlist known to be short is not read from Apple Music first.
+                let known = (defaults.dictionary(forKey: Key.playlistLengths) as? [String: Int])?[item.id]
                 let result = try await coordinator.playApplePlaylist(item.appleIDs.compactMap(ApplePlaylistID.init), title: item.title, shuffle: shuffle,
-                                                                     expectedRooms: target, songs: { try await songs(item) },
+                                                                     expectedRooms: target, expectedLength: known,
+                                                                     songs: { try await songs(item) },
                                                                      progress: { [weak self] added, total in await self?.report(item, added, total) })
+                var lengths = defaults.dictionary(forKey: Key.playlistLengths) as? [String: Int] ?? [:]
+                lengths[item.id] = result.added + result.skipped.count
+                defaults.set(lengths, forKey: Key.playlistLengths)
                 if !result.skipped.isEmpty, !Task.isCancelled { notice = Self.skippedMessage(result) }
             }
             await refreshPlayback()
