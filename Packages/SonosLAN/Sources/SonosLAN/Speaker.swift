@@ -99,14 +99,23 @@ public struct Speaker: Sendable {
     }
 
     /// The household's groups. While Sonos is regrouping rooms it can briefly report a group without its
-    /// coordinator. Such a reading is taken again, and a group still incomplete after that is left out.
+    /// coordinator. Such a reading is taken again, and if Sonos still reports one, this throws, so a caller
+    /// keeping track of the rooms keeps what it knew rather than losing the rooms of that group.
     public func groups() async throws -> [RoomGroup] {
+        let reading = try await household()
+        guard reading.complete else { throw SonosError("Sonos is still regrouping rooms. Try again in a moment.") }
+        return reading.groups
+    }
+
+    /// The household as `groups()` reads it, except that a group still reported without its coordinator
+    /// is left out instead. `complete` is false when one was.
+    func household() async throws -> (groups: [RoomGroup], complete: Bool) {
         var attempt = 0
         while true {
             let state = try await soap("ZoneGroupTopology", "GetZoneGroupState").value("ZoneGroupState")
             let reading = try Self.readGroups(state)
             attempt += 1
-            if reading.complete || attempt == 4 { return reading.groups }
+            if reading.complete || attempt == 4 { return reading }
             try await Task.sleep(for: .milliseconds(150))
         }
     }

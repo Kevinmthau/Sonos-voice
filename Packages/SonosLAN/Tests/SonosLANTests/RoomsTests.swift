@@ -131,6 +131,19 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(group.rooms.count, 2)
     }
 
+    func testTopologyStillIncompleteAfterRetriesIsAMissedReading() async throws {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let speaker = try await home.speaker("Office")
+        home.incompleteReadings = 10
+        do {
+            _ = try await speaker.groups()
+            XCTFail("Expected an error")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Sonos is still regrouping rooms. Try again in a moment.")
+        }
+        XCTAssertEqual(home.requests.filter { $0 == "GetZoneGroupState" }.count, 4)
+    }
+
     func testTopologyLeavesOutAGroupWithoutItsCoordinator() throws {
         let xml = """
         <ZoneGroupState><ZoneGroups><ZoneGroup ID="g" Coordinator="RINCON_GONE">\
