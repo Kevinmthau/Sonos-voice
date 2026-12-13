@@ -30,7 +30,7 @@ public struct RoomGroup: Codable, Equatable, Sendable, Identifiable {
     public var rooms: [RoomMember] { members.filter { !$0.invisible } }
 }
 
-struct UPnPService {
+struct UPnPService: Sendable {
     let type: String
     let control: URL
 }
@@ -43,7 +43,7 @@ struct SOAPFault: LocalizedError {
     var errorDescription: String? { "\(action) failed (\(code)): \(detail)." }
 }
 
-public struct Speaker {
+public struct Speaker: Sendable {
     public let id: String
     let location: URL
     let services: [String: UPnPService]
@@ -98,13 +98,33 @@ public struct Speaker {
         try await soap("AVTransport", action, [("InstanceID", "0")] + fields)
     }
 
+    /// The household's groups. While Sonos is regrouping rooms it can briefly report a group without its
+    /// coordinator. Such a reading is taken again, and if Sonos still reports one, this throws, so a caller
+    /// keeping track of the rooms keeps what it knew rather than losing the rooms of that group.
     public func groups() async throws -> [RoomGroup] {
-        let state = try await soap("ZoneGroupTopology", "GetZoneGroupState").value("ZoneGroupState")
-        return try Self.parseGroups(state)
+        let reading = try await household()
+        guard reading.complete else { throw Self.regrouping }
+        return reading.groups
     }
 
-    static func parseGroups(_ xml: String) throws -> [RoomGroup] {
-        try Element.parse(xml).descendants("ZoneGroup").compactMap { group in
+    /// The household as `groups()` reads it, except that a group still reported without its coordinator
+    /// is left out instead. `complete` is false when one was.
+    func household() async throws -> (groups: [RoomGroup], complete: Bool) {
+        var attempt = 0
+        while true {
+            let state = try await soap("ZoneGroupTopology", "GetZoneGroupState").value("ZoneGroupState")
+            let reading = try Self.readGroups(state)
+            attempt += 1
+            if reading.complete || attempt == 4 { return reading }
+            try await Task.sleep(for: .milliseconds(150))
+        }
+    }
+
+    static func parseGroups(_ xml: String) throws -> [RoomGroup] { try readGroups(xml).groups }
+
+    static func readGroups(_ xml: String) throws -> (groups: [RoomGroup], complete: Bool) {
+        var complete = true
+        let groups: [RoomGroup] = try Element.parse(xml).descendants("ZoneGroup").compactMap { group in
             guard let id = group.attributes["ID"], let coordinatorID = group.attributes["Coordinator"] else {
                 throw SonosError("Incomplete Sonos group topology.")
             }
@@ -115,10 +135,12 @@ public struct Speaker {
                 return RoomMember(id: id, name: name, location: location, invisible: node.attributes["Invisible"] == "1")
             }
             guard let coordinator = members.first(where: { $0.id == coordinatorID }) else {
-                throw SonosError("The group coordinator is missing.")
+                complete = false
+                return nil
             }
             return RoomGroup(id: id, coordinator: coordinator, members: members)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+        return (groups.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }, complete)
     }
 }
 
