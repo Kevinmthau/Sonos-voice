@@ -383,9 +383,17 @@ extension Speaker {
     @discardableResult
     private func finishQuickStart(_ opening: Opening, first: Int, count: Int, shuffle: Bool, expectedRooms: Set<String>?,
                                   progress: (@Sendable (_ added: Int, _ total: Int) async -> Void)?) async throws -> Bool {
-        // A cancelled start means another one has begun, and tidying would change its queue. A changed group is not ours to tidy.
-        try await confirmPlaybackRooms(expectedRooms)
-        let copy = await removeCopy(of: opening.tracks[0], from: first, count: count)
+        // A cancelled start means another one has begun, and tidying would change its queue. A changed group is
+        // not ours to tidy, but the playlist is in the queue and playing.
+        do {
+            try await confirmPlaybackRooms(expectedRooms)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return false
+        }
+        // Shuffled, the opening song can be anywhere in what Sonos added. In order, it is the first song.
+        let copy = await removeCopy(of: opening.tracks[0], from: first, count: count, expectedAt: shuffle ? nil : first)
         if shuffle { _ = try? await av("SetPlayMode", [("NewPlayMode", "SHUFFLE_NOREPEAT")]) }
         // A short opening song can end before the rest arrives, and Sonos stops at the end of a queue.
         if await openingRanOut(opening) {
@@ -429,7 +437,7 @@ extension Speaker {
                 readings.append(length)
                 if length > opening, readings.suffix(3) == [length, length, length] { return length }
             }
-            if !patient, check == 0, (readings.last ?? 0) <= opening { return nil }
+            if !patient, check == 0, let last = readings.last, last <= opening { return nil }
             try? await Task.sleep(for: Self.timeoutCheckInterval)
         }
         return nil
@@ -444,7 +452,9 @@ extension Speaker {
             return nil
         }
         let previous = try? await transportSource()
-        let previousTrack = try? await av("GetPositionInfo").number("Track")
+        let previousPosition = try? await av("GetPositionInfo")
+        let previousTrack = try? previousPosition?.number("Track")
+        let previousTime = try? previousPosition?.value("RelTime")
         let wasPlaying = await isPlaying()
         var switched = false
         do {
@@ -461,6 +471,9 @@ extension Speaker {
                 let back: Bool
                 if previous.uri == queueURI {
                     back = (try? await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(previousTrack ?? 1))])) != nil
+                    if back, let previousTime, Self.seconds(previousTime) ?? 0 > 0 {
+                        _ = try? await av("Seek", [("Unit", "REL_TIME"), ("Target", previousTime)])
+                    }
                 } else {
                     back = (try? await restore(previous)) != nil
                 }
@@ -502,8 +515,9 @@ extension Speaker {
 
     /// Removes the copy of `song` that Sonos added among the queue entries `first..<first + count`.
     /// Sonos may name the song by another of its IDs, so its title is the fallback, used only when no other
-    /// entry has that title. The song playing now is never removed. Reports where the copy is, and whether it went.
-    private func removeCopy(of song: ServiceResource, from first: Int, count: Int) async -> (position: Int?, removed: Bool) {
+    /// entry has that title and, if given, at `expectedAt`. The song playing now is never removed. Reports where
+    /// the copy is, and whether it went.
+    private func removeCopy(of song: ServiceResource, from first: Int, count: Int, expectedAt: Int?) async -> (position: Int?, removed: Bool) {
         var byTitle: [Int] = []
         var found: Int?
         var complete = true
@@ -530,7 +544,8 @@ extension Speaker {
             offset += page.count
         }
         // Another song can share the title, so a title counts only if the whole range was read and it is unique.
-        guard let position = found ?? (complete && byTitle.count == 1 ? byTitle.first : nil) else { return (nil, false) }
+        let titled = complete && byTitle.count == 1 && (expectedAt == nil || byTitle.first == expectedAt) ? byTitle.first : nil
+        guard let position = found ?? titled else { return (nil, false) }
         guard let playing = try? await av("GetPositionInfo").number("Track"), playing != position else { return (position, false) }
         let removed = (try? await av("RemoveTrackRangeFromQueue", [("UpdateID", "0"), ("StartingIndex", String(position)), ("NumberOfTracks", "1")])) != nil
         return (position, removed)
