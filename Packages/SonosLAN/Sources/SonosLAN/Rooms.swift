@@ -158,7 +158,8 @@ extension Speaker {
                 // The rooms that follow leave first, so the leader hands its music to a room that stays.
                 let followers = leaving.filter { $0.id != kept.coordinator.id }.compactMap { speakers[$0.id] }
                 try await Self.each(followers) { try await $0.requestLeave() }
-                if let coordinator = speakers[kept.coordinator.id] {
+                // The connections include rooms that stay, this one among them, so ask only a leader that leaves.
+                if leaving.contains(where: { $0.id == kept.coordinator.id }), let coordinator = speakers[kept.coordinator.id] {
                     if !followers.isEmpty {
                         household = try await waitForHousehold { now in followers.allSatisfy { Self.standsAlone($0.id, in: now) } }
                     }
@@ -177,7 +178,9 @@ extension Speaker {
             if leading.count > 1 {
                 let speakers = try await members(leading)
                 let playing = await withTaskGroup(of: String?.self) { group in
-                    for speaker in speakers.values { group.addTask { await speaker.isPlaying() ? speaker.id : nil } }
+                    for speaker in leading.compactMap({ speakers[$0.id] }) {
+                        group.addTask { await speaker.isPlaying() ? speaker.id : nil }
+                    }
                     var found = Set<String>()
                     for await id in group { if let id { found.insert(id) } }
                     return found

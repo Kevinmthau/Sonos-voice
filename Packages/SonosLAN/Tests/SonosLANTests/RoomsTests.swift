@@ -38,6 +38,17 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(home.layout, [["Kitchen"], ["Living Room"], ["Office"]])
     }
 
+    func testLeaderThatStaysKeepsTheMusicWhenAskedItself() async throws {
+        let home = FixtureHousehold([["Kitchen", "Living Room", "Office"]])
+        play(home["Kitchen"])
+        let group = try await home.speaker("Kitchen").gather(ids(home, "Kitchen", "Living Room"), keeping: home["Kitchen"].id)
+        XCTAssertEqual(group.coordinator.name, "Kitchen")
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertEqual(home["Kitchen"].queue, ["1", "2"])
+        XCTAssertFalse(home["Kitchen"].log.contains("BecomeCoordinatorOfStandaloneGroup"))
+        XCTAssertEqual(home.layout, [["Kitchen", "Living Room"], ["Office"]])
+    }
+
     func testChoosingOtherRoomsLeavesTheOldGroupPlaying() async throws {
         let home = FixtureHousehold([["Kitchen", "Living Room"], ["Office"]])
         play(home["Kitchen"])
