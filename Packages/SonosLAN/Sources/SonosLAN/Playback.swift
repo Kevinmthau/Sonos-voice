@@ -208,6 +208,8 @@ extension Speaker {
     ///
     /// A speaker goes on adding a playlist after the start that asked for it is cancelled. The next start on the
     /// same speaker waits for that before it adds anything, so the late songs go with the rest of the old queue.
+    /// Only starts this app made on the same coordinator are known: a start after the group's coordinator
+    /// changed, or one from another controller, is not waited for.
     @discardableResult
     public func playApplePlaylist(_ ids: [ApplePlaylistID], title: String, shuffle: Bool = false,
                                   expectedRooms: Set<String>? = nil, expectedLength: Int? = nil,
@@ -293,6 +295,8 @@ extension Speaker {
         var skipped: [String]
         if let alone {
             (tracks, skipped) = (alone.tracks, alone.skipped)
+            // Sonos would not add the playlist in one go, so the songs are added and counted a few at a time.
+            await progress?(0, tracks.count)
         } else {
             if listing == nil { listing = songs.map { read in Task { try await read() } } }
             guard let listing else { throw SonosError("\(rejected) Check that the playlist plays in the Sonos app.") }
@@ -442,11 +446,17 @@ extension Speaker {
         let time = try? position?.value("RelTime")
         let wasPlaying = await isPlaying()
         var switched = false
+        // A changed group fails the start at once, as for a station.
+        try await confirmPlaybackRooms(expectedRooms)
         do {
-            try await confirmPlaybackRooms(expectedRooms)
             _ = try await av("SetAVTransportURI", [("CurrentURI", song.uri), ("CurrentURIMetaData", song.metadata)])
             switched = true
-            try await confirmPlaybackRooms(expectedRooms)
+        } catch {
+            try Task.checkCancellation()
+            return false
+        }
+        try await confirmPlaybackRooms(expectedRooms)
+        do {
             _ = try await av("Play", [("Speed", "1")])
             return true
         } catch {
@@ -470,30 +480,35 @@ extension Speaker {
     /// Reports whether the song ended with no song after it among the new ones, so nothing plays yet.
     private func moveToQueue(_ opening: Opening, first: Int, count: Int, copyAt known: Int?, shuffle: Bool,
                              title: String, expectedRooms: Set<String>?) async throws -> Bool {
+        // Shuffled, the song can be anywhere among the new songs. In order, it is the first of them. Finding it
+        // can take a while, so the song is looked at afterwards.
+        let found: (position: Int, byKey: Bool)?
+        if let known {
+            found = (known, true)
+        } else {
+            found = await place(of: opening.tracks[0], from: first, count: count, expectedAt: shuffle ? nil : first)
+        }
         // The song was just started, so a state that cannot be read is taken as playing.
         let state = (try? await av("GetTransportInfo").value("CurrentTransportState")) ?? "PLAYING"
         let position = try? await av("GetPositionInfo")
         let read = ContinuousClock.now
         let elapsed = Self.seconds(try? position?.value("RelTime")) ?? 0
         let length = Self.seconds(try? position?.value("TrackDuration")) ?? 0
-        let ranOut = state == "STOPPED" && length > 0 && ContinuousClock.now - opening.started >= .seconds(length - 3)
+        // A stop counts as the song's end unless its length shows it had time left: Sonos apps pause rather than
+        // stop. A song in its last seconds is treated as ended too, since it would end while the queue is set up.
+        let ended = length > 0 ? ContinuousClock.now - opening.started >= .seconds(length - 3) : true
         let wasPlaying = state == "PLAYING" || state == "TRANSITIONING"
+        let ranOut = (state == "STOPPED" && ended) || (wasPlaying && length > 0 && elapsed >= length - 2)
         var resume = ranOut || wasPlaying
         var nothingNext = false
-        // Shuffled, the song can be anywhere among the new songs. In order, it is the first of them.
-        let copy: Int?
-        if let known {
-            copy = known
-        } else {
-            copy = await place(of: opening.tracks[0], from: first, count: count, expectedAt: shuffle ? nil : first)
-        }
         let last = first + count - 1
         var track = shuffle ? Int.random(in: first...last) : first
         var resumeAt = false
-        if let copy {
+        if let copy = found?.position {
             if !ranOut {
                 track = copy
-                resumeAt = elapsed > 0
+                // A title alone could name another song, which is then played from its start.
+                resumeAt = elapsed > 0 && found?.byKey == true
             } else if copy < last {
                 track = copy + 1
             } else if shuffle && count > 1 {
@@ -576,7 +591,7 @@ extension Speaker {
     /// Where Sonos put `song` among the queue entries `first..<first + count`. Sonos may name the song by
     /// another of its IDs, so its title is the fallback, used only when no other entry has that title and, if
     /// given, at `expectedAt`.
-    private func place(of song: ServiceResource, from first: Int, count: Int, expectedAt: Int?) async -> Int? {
+    private func place(of song: ServiceResource, from first: Int, count: Int, expectedAt: Int?) async -> (position: Int, byKey: Bool)? {
         // In order, only the expected entry is read.
         let (first, count) = expectedAt.map { ($0, 1) } ?? (first, count)
         var byTitle: [Int] = []
@@ -595,13 +610,14 @@ extension Speaker {
                 guard position < first + count else { break scan }
                 // Sonos may spell the escape in capitals. IDs keep their case.
                 let uri = (item.child("res")?.text ?? "").replacingOccurrences(of: "%3A", with: "%3a")
-                if song.keys.contains(where: { uri.hasPrefix("x-sonos-http:\($0).mp4") }) { return position }
+                if song.keys.contains(where: { uri.hasPrefix("x-sonos-http:\($0).mp4") }) { return (position, true) }
                 if !song.title.isEmpty, item.child("title")?.text == song.title { byTitle.append(position) }
             }
             offset += page.count
         }
         // Another song can share the title, so a title counts only if the whole range was read and it is unique.
-        return complete && byTitle.count == 1 && (expectedAt == nil || byTitle.first == expectedAt) ? byTitle.first : nil
+        guard complete, byTitle.count == 1, let match = byTitle.first, expectedAt == nil || match == expectedAt else { return nil }
+        return (match, false)
     }
 
     /// Seconds to wait before asking again for a song Sonos refused.

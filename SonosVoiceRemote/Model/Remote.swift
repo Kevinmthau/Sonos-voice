@@ -485,14 +485,14 @@ final class Remote {
             case .playlist:
                 let songs = songs
                 // A playlist known to be short is not read from Apple Music first.
-                let known = (defaults.dictionary(forKey: Key.playlistLengths) as? [String: Int])?[item.id]
+                let known = playlistLengths()[item.id]
                 let result = try await coordinator.playApplePlaylist(item.appleIDs.compactMap(ApplePlaylistID.init), title: item.title, shuffle: shuffle,
                                                                      expectedRooms: target, expectedLength: known,
                                                                      songs: { try await songs(item) },
                                                                      opening: { [weak self] total in await self?.reportOpening(item, total) },
                                                                      progress: { [weak self] added, total in await self?.report(item, added, total) })
                 if saved.contains(where: { $0.id == item.id }) {
-                    var lengths = defaults.dictionary(forKey: Key.playlistLengths) as? [String: Int] ?? [:]
+                    var lengths = playlistLengths()
                     lengths[item.id] = result.added + result.skipped.count
                     defaults.set(lengths, forKey: Key.playlistLengths)
                 }
@@ -519,6 +519,11 @@ final class Remote {
         loading = nil
         addingInOneGo = false
         creatingStation = nil
+    }
+
+    /// The number of songs each saved playlist had when last played. A value that is not a number is ignored.
+    private func playlistLengths() -> [String: Int] {
+        (defaults.dictionary(forKey: Key.playlistLengths) ?? [:]).compactMapValues { $0 as? Int }
     }
 
     private func report(_ item: SavedItem, _ added: Int, _ total: Int) {

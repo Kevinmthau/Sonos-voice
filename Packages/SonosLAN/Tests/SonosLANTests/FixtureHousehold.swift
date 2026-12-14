@@ -340,8 +340,16 @@ private final class StubProtocol: URLProtocol {
         guard let player else { return client!.urlProtocol(self, didFailWithError: SonosError("Unregistered fixture")) }
         let delay = player.delay(for: request)
         guard delay > 0 else { return answer(player) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + delay) { self.answer(player) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
+            // A cancelled request is not answered, as URLProtocol requires.
+            Self.lock.lock()
+            let stopped = self.stopped
+            Self.lock.unlock()
+            if !stopped { self.answer(player) }
+        }
     }
+
+    private var stopped = false
 
     private func answer(_ player: FixturePlayer) {
         do {
@@ -351,5 +359,9 @@ private final class StubProtocol: URLProtocol {
             client?.urlProtocolDidFinishLoading(self)
         } catch { client?.urlProtocol(self, didFailWithError: error) }
     }
-    override func stopLoading() {}
+    override func stopLoading() {
+        Self.lock.lock()
+        stopped = true
+        Self.lock.unlock()
+    }
 }
