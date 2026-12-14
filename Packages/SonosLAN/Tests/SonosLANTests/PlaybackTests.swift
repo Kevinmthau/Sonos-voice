@@ -292,6 +292,49 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(kitchen.state, "PLAYING")
     }
 
+    func testLeavesWhatSomeoneElseStartedWhileSonosAddedThePlaylist() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let ids = (100..<160).map(String.init)
+        home.playlists["p.XyZ789"] = ids
+        let kitchen = home["Kitchen"]
+        kitchen.queue = ["1"]
+        kitchen.delays["AddURIToQueue"] = 0.3
+        Task {
+            try await Task.sleep(for: .milliseconds(150))
+            kitchen.update { $0.source = "x-sonosapi-radio:other" }
+        }
+
+        _ = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+
+        XCTAssertEqual(kitchen.source, "x-sonosapi-radio:other")
+        XCTAssertEqual(kitchen.queue, ["1"] + ids)
+    }
+
+    func testANewStartCancelsAWaitingHandOff() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let library = (0..<60).map { "i.Lib\($0)" }
+        home.playlists["p.XyZ789"] = library
+        home.playlists["p.Other1"] = ["7", "8"]
+        let kitchen = home["Kitchen"]
+        kitchen.delays["AddURIToQueue"] = 0.3
+        kitchen.trackDuration = "0:00:03"
+        let entries: @Sendable () async throws -> [ApplePlaylistTrack] = {
+            (0..<60).map { ApplePlaylistTrack(identifiers: ["\(900 + $0)"], title: "Other \($0)") }
+        }
+
+        try await Speaker.$endCheckInterval.withValue(.milliseconds(20)) {
+            let speaker = try await home.speaker("Kitchen")
+            _ = try await speaker.playApplePlaylist([personal], title: "Mine", songs: entries)
+            kitchen.update { $0.delays["AddURIToQueue"] = 0 }
+            _ = try await speaker.playApplePlaylist([ApplePlaylistID("p.Other1")!], title: "Other", expectedLength: 2)
+            try await Task.sleep(for: .milliseconds(200))
+        }
+
+        XCTAssertEqual(kitchen.queue, ["7", "8"])
+        XCTAssertEqual(kitchen.track, 1)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
     func testAPlaylistThatOutlastsItsRequestIsFoundInTheQueue() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         let ids = (100..<160).map(String.init)

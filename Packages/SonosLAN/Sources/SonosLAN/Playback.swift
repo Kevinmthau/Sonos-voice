@@ -222,6 +222,8 @@ extension Speaker {
         guard !ids.isEmpty else { throw SonosError("“\(title)” has no Apple Music playlist ID.") }
         // The songs of a playlist that may be long are read at once, so its first song can play while Sonos adds it.
         // So are those of any playlist that must wait for an add an earlier start left running.
+        // A song from an earlier start that waits to lead into its queue gives way to this one.
+        await QueueAdds.shared.handingOff(nil, on: id)
         let behind = await QueueAdds.shared.isRunning(on: id)
         let minimum = behind ? 1 : Self.quickStartMinimum
         let mayBeLong = behind || expectedLength.map { $0 >= minimum } ?? true
@@ -273,7 +275,7 @@ extension Speaker {
                     // next way is tried.
                     if let landedLate = attempt.landed {
                         landed = landedLate
-                    } else if Self.unfinished(error) {
+                    } else if Self.unfinished(error) || attempt.unknown {
                         try Task.checkCancellation()
                         // The first song goes on playing: the playlist may still arrive behind the earlier queue.
                         handedOff = alone != nil
@@ -311,7 +313,13 @@ extension Speaker {
                 guard let listing else { throw SonosError("\(rejected) Check that the playlist plays in the Sonos app.") }
                 let entries: [ApplePlaylistTrack]
                 do {
-                    entries = try await withTaskCancellationHandler { try await listing.value } onCancel: { listing.cancel() }
+                    do {
+                        entries = try await withTaskCancellationHandler { try await listing.value } onCancel: { listing.cancel() }
+                    } catch let early where !(early is CancellationError) && mayBeLong {
+                        // The songs were read as the start began; read them again now they are needed.
+                        let again = songs.map { read in Task { try await read() } }!
+                        entries = try await withTaskCancellationHandler { try await again.value } onCancel: { again.cancel() }
+                    }
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -379,7 +387,7 @@ extension Speaker {
                     } else if let alone {
                         // Sonos would not take the song playing on its own, so the queue starts once it ends.
                         handedOff = true
-                        handOffAtEnd(alone, first: first, count: batch.count, shuffle: false, absent: true,
+                        await handOffAtEnd(alone, first: first, count: batch.count, shuffle: false, absent: true,
                                      title: title, expectedRooms: expectedRooms)
                     } else {
                         handedOff = true
@@ -433,13 +441,16 @@ extension Speaker {
     private func attempt(_ playlist: ServiceResource) async -> Attempt {
         let before = try? await queueLength()
         do {
-            return Attempt(result: .success(try await addToQueue(playlist)), landed: nil)
+            return Attempt(result: .success(try await addToQueue(playlist)), landed: nil, unknown: false)
         } catch {
-            guard !(error is SOAPFault), let before,
-                  let length = await settledQueueLength(beyond: before, patient: Self.unfinished(error)) else {
-                return Attempt(result: .failure(error), landed: nil)
+            // Without the queue's length before, a failure that is not a refusal cannot show whether it was added.
+            guard !(error is SOAPFault), let before else {
+                return Attempt(result: .failure(error), landed: nil, unknown: !(error is SOAPFault))
             }
-            return Attempt(result: .failure(error), landed: Added(first: before + 1, count: length - before))
+            guard let length = await settledQueueLength(beyond: before, patient: Self.unfinished(error)) else {
+                return Attempt(result: .failure(error), landed: nil, unknown: false)
+            }
+            return Attempt(result: .failure(error), landed: Added(first: before + 1, count: length - before), unknown: false)
         }
     }
 
@@ -533,6 +544,8 @@ extension Speaker {
                              title: String, expectedRooms: Set<String>?, waited: Bool = false, absent: Bool = false) async throws -> Bool {
         // Shuffled, the song can be anywhere among the new songs. In order, it is near the first of them. Finding
         // it can take a while, so the song is looked at afterwards.
+        // Another start or controller may have taken over while Sonos added the playlist.
+        guard await plays(opening.tracks[0]) != false else { return false }
         let found: (position: Int, byKey: Bool)?
         if let known {
             found = (known, true)
@@ -554,7 +567,7 @@ extension Speaker {
         let ranOut = (state == "STOPPED" && ended) || (wasPlaying && length > 0 && elapsed >= length - 2)
         if found == nil, !waited, !ranOut, wasPlaying {
             // Without its place in the queue, the song is not cut off: playback moves on once it ends.
-            handOffAtEnd(opening, first: first, count: count, shuffle: shuffle, absent: false, title: title, expectedRooms: expectedRooms)
+            await handOffAtEnd(opening, first: first, count: count, shuffle: shuffle, absent: false, title: title, expectedRooms: expectedRooms)
             return false
         }
         var resume = ranOut || wasPlaying
@@ -602,18 +615,29 @@ extension Speaker {
         return nothingNext
     }
 
+    /// Whether the transport is on `song` alone. Nil if it cannot be read. Sonos may spell the escape in capitals
+    /// and add its own flags, so the song's keys are compared.
+    private func plays(_ song: ServiceResource) async -> Bool? {
+        guard let uri = (try? await transportSource())?.uri.replacingOccurrences(of: "%3A", with: "%3a") else { return nil }
+        return song.keys.contains { uri.hasPrefix("x-sonos-http:\($0).mp4") } || uri == song.uri
+    }
+
     /// Leaves the song playing on its own until it ends, then moves playback to the queue as `moveToQueue` does.
     /// The start that asked for it has returned by then, so this goes on by itself, and gives up as soon as the
     /// speaker plays anything else, since another start or controller has taken over.
     private func handOffAtEnd(_ opening: Opening, first: Int, count: Int, shuffle: Bool, absent: Bool,
-                              title: String, expectedRooms: Set<String>?) {
+                              title: String, expectedRooms: Set<String>?) async {
         let speaker = self
-        let song = opening.tracks[0].uri
-        Task {
+        let task = Task {
+            // A queue that changes meanwhile was changed by someone else, and its positions no longer hold. While
+            // songs are still being added one batch at a time, the queue grows by design and is not watched.
+            let length = absent ? nil : try? await speaker.queueLength()
             for _ in 0..<Self.endChecks {
                 try? await Task.sleep(for: Self.endCheckInterval)
-                guard let source = try? await speaker.transportSource() else { continue }
-                guard source.uri == song else { return }
+                guard !Task.isCancelled else { return }
+                guard let playing = await speaker.plays(opening.tracks[0]) else { continue }
+                guard playing else { return }
+                if let length, let now = try? await speaker.queueLength(), now != length { return }
                 if (try? await speaker.av("GetTransportInfo").value("CurrentTransportState")) == "STOPPED" {
                     _ = try? await speaker.moveToQueue(opening, first: first, count: count, copyAt: nil, shuffle: shuffle,
                                                        title: title, expectedRooms: expectedRooms, waited: true, absent: absent)
@@ -621,6 +645,7 @@ extension Speaker {
                 }
             }
         }
+        await QueueAdds.shared.handingOff(task, on: speaker.id)
     }
 
     /// How often, and for how long, a song playing on its own is watched for its end.
@@ -808,6 +833,8 @@ private struct Added: Sendable {
 private struct Attempt: @unchecked Sendable {
     let result: Result<Added, Error>
     let landed: Added?
+    /// Whether the playlist may have been added without the queue showing it.
+    let unknown: Bool
 }
 
 /// The latest request to add a playlist at each speaker, which may still be running after its start was cancelled.
@@ -815,6 +842,13 @@ private struct Attempt: @unchecked Sendable {
 private actor QueueAdds {
     static let shared = QueueAdds()
     private var requests: [String: (id: UUID, task: Task<Attempt, Never>)] = [:]
+    private var handOffs: [String: Task<Void, Never>] = [:]
+
+    /// Notes the hand-off waiting for a song's end at `speaker`, cancelling any earlier one.
+    func handingOff(_ task: Task<Void, Never>?, on speaker: String) {
+        handOffs[speaker]?.cancel()
+        handOffs[speaker] = task
+    }
 
     func isRunning(on speaker: String) -> Bool { requests[speaker] != nil }
 
