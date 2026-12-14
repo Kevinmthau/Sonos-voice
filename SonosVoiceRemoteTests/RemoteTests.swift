@@ -249,7 +249,7 @@ final class RemoteTests: XCTestCase {
         let kitchen = home["Kitchen"]
         remote.songs = { [weak remote] _ in
             // The rooms change once the speaker has been asked for the playlist.
-            for _ in 0..<400 where kitchen.requested.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            for _ in 0..<400 where !kitchen.wasAsked { try await Task.sleep(for: .milliseconds(5)) }
             guard let remote else { throw CancellationError() }
             await MainActor.run {
                 remote.toggle(office)

@@ -160,6 +160,13 @@ final class FixturePlayer {
     /// Seconds an action takes to answer. Its change happens when it answers.
     var delays: [String: Double] = [:]
 
+    /// Whether this player was asked to add or play anything, read safely while requests run.
+    var wasAsked: Bool {
+        household.lock.lock()
+        defer { household.lock.unlock() }
+        return !requested.isEmpty
+    }
+
     func setDelay(_ seconds: Double, for action: String) {
         household.lock.lock()
         defer { household.lock.unlock() }
@@ -340,16 +347,23 @@ private final class StubProtocol: URLProtocol {
         guard let player else { return client!.urlProtocol(self, didFailWithError: SonosError("Unregistered fixture")) }
         let delay = player.delay(for: request)
         guard delay > 0 else { return answer(player) }
+        // URLProtocol answers on the thread that started loading, and not once stopped.
+        delayed = player
+        let thread = Thread.current
         DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
-            // A cancelled request is not answered, as URLProtocol requires.
-            Self.lock.lock()
-            let stopped = self.stopped
-            Self.lock.unlock()
-            if !stopped { self.answer(player) }
+            self.perform(#selector(self.answerDelayed), on: thread, with: nil, waitUntilDone: false)
         }
     }
 
     private var stopped = false
+    private var delayed: FixturePlayer?
+
+    @objc private func answerDelayed() {
+        Self.lock.lock()
+        let stopped = self.stopped
+        Self.lock.unlock()
+        if !stopped, let delayed { answer(delayed) }
+    }
 
     private func answer(_ player: FixturePlayer) {
         do {

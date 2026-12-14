@@ -278,6 +278,8 @@ extension Speaker {
                         landed = landedLate
                     } else if Self.unfinished(error) {
                         try Task.checkCancellation()
+                        // The first song goes on playing: the playlist may still arrive behind the earlier queue.
+                        handedOff = alone != nil
                         throw SonosError(alone == nil
                             ? "Sonos did not answer while adding “\(title)”. It may still appear in the queue."
                             : "“\(title)” started, but Sonos did not confirm that the rest of the playlist was added. It may still appear in the queue.")
@@ -288,9 +290,10 @@ extension Speaker {
                 }
                 if let alone {
                     handedOff = true
+                    // The playlist is in the queue: the songs are no longer being added in one go.
+                    await progress?(landed.count, landed.count)
                     _ = try await moveToQueue(alone, first: landed.first, count: landed.count, copyAt: nil, shuffle: shuffle,
                                               title: title, expectedRooms: expectedRooms)
-                    await progress?(landed.count, landed.count)
                 } else {
                     try await startQueue(first: landed.first, count: landed.count, shuffle: shuffle, title: title, expectedRooms: expectedRooms)
                 }
@@ -382,7 +385,8 @@ extension Speaker {
                     started = true
                 } else if playNext {
                     playNext = false
-                    if (try? await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(receipt.number("FirstTrackNumberEnqueued")))])) != nil {
+                    if (try? await confirmPlaybackRooms(expectedRooms)) != nil,
+                       (try? await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(receipt.number("FirstTrackNumberEnqueued")))])) != nil {
                         _ = try? await av("Play", [("Speed", "1")])
                     }
                 }
@@ -399,8 +403,11 @@ extension Speaker {
             return PlaylistResult(added: added, skipped: skipped)
         } catch {
             // A start that fails while its first song plays on its own puts back what played before. Not after a
-            // group change, as for a station, nor when another start has taken over.
-            if let alone, !handedOff, !Task.isCancelled, !Self.isGroupChange(error) { await putBack(alone.before) }
+            // group change, as for a station, nor when another start has taken over. The group is checked again,
+            // since it may have changed while the playlist was added.
+            if let alone, !handedOff, !Task.isCancelled, (try? await confirmPlaybackRooms(expectedRooms)) != nil {
+                await putBack(alone.before)
+            }
             throw error
         }
     }
@@ -515,12 +522,14 @@ extension Speaker {
     /// came to its end, the next one plays. If someone paused or stopped it, it stays paused or stopped.
     /// Reports whether the song ended with no song after it among the new ones, so nothing plays yet.
     private func moveToQueue(_ opening: Opening, first: Int, count: Int, copyAt known: Int?, shuffle: Bool,
-                             title: String, expectedRooms: Set<String>?) async throws -> Bool {
-        // Shuffled, the song can be anywhere among the new songs. In order, it is the first of them. Finding it
-        // can take a while, so the song is looked at afterwards.
+                             title: String, expectedRooms: Set<String>?, waited: Bool = false) async throws -> Bool {
+        // Shuffled, the song can be anywhere among the new songs. In order, it is near the first of them. Finding
+        // it can take a while, so the song is looked at afterwards.
         let found: (position: Int, byKey: Bool)?
         if let known {
             found = (known, true)
+        } else if waited {
+            found = nil
         } else {
             found = await place(of: opening.tracks[0], from: first, count: count, expectedAt: shuffle ? nil : first)
         }
@@ -535,6 +544,12 @@ extension Speaker {
         let ended = length > 0 ? ContinuousClock.now - opening.started >= .seconds(length - 3) : true
         let wasPlaying = state == "PLAYING" || state == "TRANSITIONING"
         let ranOut = (state == "STOPPED" && ended) || (wasPlaying && length > 0 && elapsed >= length - 2)
+        if found == nil, !waited, !ranOut, wasPlaying, length > elapsed {
+            // Without its place in the queue, the song is not cut off: playback moves on once it ends.
+            try await Task.sleep(for: .seconds(length - elapsed))
+            return try await moveToQueue(opening, first: first, count: count, copyAt: nil, shuffle: shuffle,
+                                         title: title, expectedRooms: expectedRooms, waited: true)
+        }
         var resume = ranOut || wasPlaying
         var nothingNext = false
         let last = first + count - 1
@@ -626,11 +641,12 @@ extension Speaker {
     }
 
     /// Where Sonos put `song` among the queue entries `first..<first + count`. Sonos may name the song by
-    /// another of its IDs, so its title is the fallback, used only when no other entry has that title and, if
-    /// given, at `expectedAt`.
+    /// another of its IDs, so its title is the fallback, used only when no other entry read has that title and,
+    /// if given, at `expectedAt`.
     private func place(of song: ServiceResource, from first: Int, count: Int, expectedAt: Int?) async -> (position: Int, byKey: Bool)? {
-        // In order, only the expected entry is read.
-        let (first, count) = expectedAt.map { ($0, 1) } ?? (first, count)
+        // In order, only the first few entries are read: Sonos may list a song the app could not identify, or
+        // leave out one it cannot play, so the song can be a little after where it is expected.
+        let (first, count) = expectedAt.map { ($0, min(count, Self.inOrderWindow)) } ?? (first, count)
         var byTitle: [Int] = []
         var complete = true
         var offset = 0
@@ -656,6 +672,9 @@ extension Speaker {
         guard complete, byTitle.count == 1, let match = byTitle.first, expectedAt == nil || match == expectedAt else { return nil }
         return (match, false)
     }
+
+    /// How many entries are read for a playlist's first song when it is played in order.
+    static let inOrderWindow = 10
 
     /// Seconds to wait before asking again for a song Sonos refused.
     @TaskLocal static var songRetryDelay = 2.0
