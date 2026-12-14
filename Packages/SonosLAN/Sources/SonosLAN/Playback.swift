@@ -157,9 +157,6 @@ extension Speaker {
 
     private static let groupChanged = "The Sonos group changed. Check the rooms and try again."
 
-    private static func isGroupChange(_ error: Error) -> Bool {
-        (error as? SonosError)?.errorDescription == groupChanged
-    }
 
     /// Replaces what the group plays with an Apple Music station. Ask the group's coordinator.
     ///
@@ -355,7 +352,8 @@ extension Speaker {
                         continue
                     }
                     retried = false
-                    skipped.append(tracks[index].title)
+                    // The song playing on its own did play, so it is not reported as left out.
+                    if alone == nil || index > 0 { skipped.append(tracks[index].title) }
                     index += 1
                     refusedInARow += 1
                     // This many refusals in a row point to the account or the service, not to the songs.
@@ -378,6 +376,11 @@ extension Speaker {
                         handedOff = true
                         playNext = try await moveToQueue(alone, first: first, count: batch.count, copyAt: first, shuffle: false,
                                                          title: title, expectedRooms: expectedRooms)
+                    } else if let alone {
+                        // Sonos would not take the song playing on its own, so the queue starts once it ends.
+                        handedOff = true
+                        handOffAtEnd(alone, first: first, count: batch.count, shuffle: false, absent: true,
+                                     title: title, expectedRooms: expectedRooms)
                     } else {
                         handedOff = true
                         try await startQueue(first: first, count: batch.count, shuffle: false, title: title, expectedRooms: expectedRooms)
@@ -460,8 +463,8 @@ extension Speaker {
     }
 
     /// The queue's length once three readings agree, after a request to add a playlist went unanswered.
-    /// Nil if the queue does not grow past `before`: in time when `patient`, and at the first attempt otherwise,
-    /// since a request that failed quickly is over.
+    /// Nil if the queue does not grow past `before`: in time when `patient`, and within a few checks otherwise,
+    /// since a request that failed quickly should be over.
     private func settledQueueLength(beyond before: Int, patient: Bool) async -> Int? {
         var readings: [Int] = []
         for check in 0..<Self.timeoutChecks {
@@ -470,7 +473,7 @@ extension Speaker {
                 readings.append(length)
                 if length > before, readings.suffix(3) == [length, length, length] || !patient { return length }
             }
-            if !patient, check == 0 { return nil }
+            if !patient, check == Self.quickFailureChecks - 1 { return nil }
             try? await Task.sleep(for: Self.timeoutCheckInterval)
         }
         return nil
@@ -478,6 +481,7 @@ extension Speaker {
 
     /// How often, and how far apart, the queue is checked after adding a playlist went unanswered.
     @TaskLocal static var timeoutChecks = 20
+    static let quickFailureChecks = 3
     @TaskLocal static var timeoutCheckInterval = Duration.seconds(3)
 
     /// Plays `song` on its own, outside the queue, which is left as it is. When Sonos refuses it, what played
@@ -485,7 +489,7 @@ extension Speaker {
     private func playAlone(_ song: ServiceResource, expectedRooms: Set<String>?) async throws -> Before? {
         let position = try? await av("GetPositionInfo")
         let before = Before(source: try? await transportSource(), track: try? position?.number("Track"),
-                            time: try? position?.value("RelTime"), wasPlaying: await isPlaying())
+                            time: try? position?.value("RelTime"), wasPlaying: await isPlayingOrChanging())
         // A changed group fails the start at once, as for a station.
         try await confirmPlaybackRooms(expectedRooms)
         do {
@@ -507,6 +511,10 @@ extension Speaker {
         }
     }
 
+    private func isPlayingOrChanging() async -> Bool {
+        ["PLAYING", "TRANSITIONING"].contains(try? await av("GetTransportInfo").value("CurrentTransportState"))
+    }
+
     /// Sets the transport back to what played before, at the same place, and plays it if it was playing.
     private func putBack(_ before: Before) async {
         guard let source = before.source, !source.uri.isEmpty, (try? await restore(source)) != nil else { return }
@@ -522,7 +530,7 @@ extension Speaker {
     /// came to its end, the next one plays. If someone paused or stopped it, it stays paused or stopped.
     /// Reports whether the song ended with no song after it among the new ones, so nothing plays yet.
     private func moveToQueue(_ opening: Opening, first: Int, count: Int, copyAt known: Int?, shuffle: Bool,
-                             title: String, expectedRooms: Set<String>?, waited: Bool = false) async throws -> Bool {
+                             title: String, expectedRooms: Set<String>?, waited: Bool = false, absent: Bool = false) async throws -> Bool {
         // Shuffled, the song can be anywhere among the new songs. In order, it is near the first of them. Finding
         // it can take a while, so the song is looked at afterwards.
         let found: (position: Int, byKey: Bool)?
@@ -544,17 +552,17 @@ extension Speaker {
         let ended = length > 0 ? ContinuousClock.now - opening.started >= .seconds(length - 3) : true
         let wasPlaying = state == "PLAYING" || state == "TRANSITIONING"
         let ranOut = (state == "STOPPED" && ended) || (wasPlaying && length > 0 && elapsed >= length - 2)
-        if found == nil, !waited, !ranOut, wasPlaying, length > elapsed {
+        if found == nil, !waited, !ranOut, wasPlaying {
             // Without its place in the queue, the song is not cut off: playback moves on once it ends.
-            try await Task.sleep(for: .seconds(length - elapsed))
-            return try await moveToQueue(opening, first: first, count: count, copyAt: nil, shuffle: shuffle,
-                                         title: title, expectedRooms: expectedRooms, waited: true)
+            handOffAtEnd(opening, first: first, count: count, shuffle: shuffle, absent: false, title: title, expectedRooms: expectedRooms)
+            return false
         }
         var resume = ranOut || wasPlaying
         var nothingNext = false
         let last = first + count - 1
-        // Not found, the song is taken to be the first of them in order, so after its end the next one plays.
-        var track = shuffle ? Int.random(in: first...last) : ranOut && first < last ? first + 1 : first
+        // Not found, the song is taken to be the first of them in order, so after its end the next one plays,
+        // unless it is not among them at all.
+        var track = shuffle ? Int.random(in: first...last) : ranOut && !absent && first < last ? first + 1 : first
         var resumeAt = false
         if let copy = found?.position {
             if !ranOut {
@@ -593,6 +601,31 @@ extension Speaker {
         }
         return nothingNext
     }
+
+    /// Leaves the song playing on its own until it ends, then moves playback to the queue as `moveToQueue` does.
+    /// The start that asked for it has returned by then, so this goes on by itself, and gives up as soon as the
+    /// speaker plays anything else, since another start or controller has taken over.
+    private func handOffAtEnd(_ opening: Opening, first: Int, count: Int, shuffle: Bool, absent: Bool,
+                              title: String, expectedRooms: Set<String>?) {
+        let speaker = self
+        let song = opening.tracks[0].uri
+        Task {
+            for _ in 0..<Self.endChecks {
+                try? await Task.sleep(for: Self.endCheckInterval)
+                guard let source = try? await speaker.transportSource() else { continue }
+                guard source.uri == song else { return }
+                if (try? await speaker.av("GetTransportInfo").value("CurrentTransportState")) == "STOPPED" {
+                    _ = try? await speaker.moveToQueue(opening, first: first, count: count, copyAt: nil, shuffle: shuffle,
+                                                       title: title, expectedRooms: expectedRooms, waited: true, absent: absent)
+                    return
+                }
+            }
+        }
+    }
+
+    /// How often, and for how long, a song playing on its own is watched for its end.
+    @TaskLocal static var endCheckInterval = Duration.seconds(2)
+    static let endChecks = 3600
 
     /// Seconds in an H:MM:SS time. Nil if it is not one.
     static func seconds(_ time: String?) -> Int? {
@@ -747,7 +780,7 @@ private final class FirstAnswer<T: Sendable>: @unchecked Sendable {
 }
 
 /// A long playlist's first song, playing on its own while Sonos adds the playlist.
-private struct Opening {
+private struct Opening: @unchecked Sendable {
     /// The playlist's songs in the order they play, the opening song first.
     let tracks: [ServiceResource]
     /// Songs Apple Music could not identify.

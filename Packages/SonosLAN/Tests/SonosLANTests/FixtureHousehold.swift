@@ -160,6 +160,14 @@ final class FixturePlayer {
     /// Seconds an action takes to answer. Its change happens when it answers.
     var delays: [String: Double] = [:]
 
+    /// Reads or changes this player safely while requests run.
+    @discardableResult
+    func update<T>(_ body: (FixturePlayer) -> T) -> T {
+        household.lock.lock()
+        defer { household.lock.unlock() }
+        return body(self)
+    }
+
     /// Whether this player was asked to add or play anything, read safely while requests run.
     var wasAsked: Bool {
         household.lock.lock()

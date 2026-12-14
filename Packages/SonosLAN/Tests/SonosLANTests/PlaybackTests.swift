@@ -265,6 +265,33 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(kitchen.state, "PLAYING")
     }
 
+    func testASongNotFoundInTheQueuePlaysToItsEndFirst() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let library = (0..<60).map { "i.Lib\($0)" }
+        home.playlists["p.XyZ789"] = library
+        let kitchen = home["Kitchen"]
+        kitchen.queue = ["1"]
+        kitchen.delays["AddURIToQueue"] = 0.3
+        kitchen.trackDuration = "0:00:03"
+        // The app knows only catalog IDs, and Sonos lists the songs under other titles.
+        let entries: @Sendable () async throws -> [ApplePlaylistTrack] = {
+            (0..<60).map { ApplePlaylistTrack(identifiers: ["\(900 + $0)"], title: "Other \($0)") }
+        }
+
+        try await Speaker.$endCheckInterval.withValue(.milliseconds(20)) {
+            _ = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: entries)
+            // The song plays on, outside the queue, until it ends.
+            XCTAssertEqual(kitchen.update { $0.source.contains("song%3a900") }, true)
+            kitchen.update { $0.state = "STOPPED" }
+            try await Task.sleep(for: .milliseconds(300))
+        }
+
+        XCTAssertEqual(kitchen.queue, library)
+        XCTAssertEqual(kitchen.source, kitchen.queueURI)
+        XCTAssertEqual(kitchen.track, 2)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
     func testAPlaylistThatOutlastsItsRequestIsFoundInTheQueue() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         let ids = (100..<160).map(String.init)
@@ -314,7 +341,9 @@ final class PlaybackTests: XCTestCase {
         kitchen.delays["AddURIToQueue"] = 0.3
         kitchen.failsPlaylistAdd = true
 
-        let result = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+        let result = try await Speaker.$timeoutCheckInterval.withValue(.milliseconds(1)) {
+            try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+        }
 
         XCTAssertEqual(result, PlaylistResult(added: 60, skipped: []))
         XCTAssertEqual(kitchen.queue, ids)
