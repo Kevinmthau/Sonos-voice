@@ -239,6 +239,32 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(kitchen.state, "PLAYING")
     }
 
+    func testAFailedStartPutsBackWhatPlayedBeforeItsFirstSong() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let ids = (100..<160).map(String.init)
+        home.refusedSongs = Set(ids)
+        let kitchen = home["Kitchen"]
+        kitchen.queue = ["1", "2", "3"]
+        kitchen.source = kitchen.queueURI
+        kitchen.track = 2
+        kitchen.state = "PLAYING"
+        kitchen.delays["AddURIToQueue"] = 0.3
+
+        do {
+            _ = try await Speaker.$songRetryDelay.withValue(0) {
+                try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+            }
+            XCTFail("Expected an error")
+        } catch {}
+
+        // The first song played on its own, then the queue came back where it was.
+        XCTAssertEqual(kitchen.requested.first?.uri.contains("song%3a100.mp4"), true)
+        XCTAssertEqual(kitchen.source, kitchen.queueURI)
+        XCTAssertEqual(kitchen.queue, ["1", "2", "3"])
+        XCTAssertEqual(kitchen.track, 2)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
     func testAPlaylistThatOutlastsItsRequestIsFoundInTheQueue() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         let ids = (100..<160).map(String.init)

@@ -511,9 +511,11 @@ final class Remote {
         task.cancel()
         playTask = nil
         loadingOn = nil
-        // While a long playlist's first song plays, the speaker goes on adding the rest regardless.
-        if loading != nil, !addingInOneGo, let item = saved.first(where: { $0.id == starting }) {
-            notice = "The rest of “\(item.title)” was not added, because the room it was playing in left the group."
+        if loading != nil, let item = saved.first(where: { $0.id == starting }) {
+            // While a long playlist's first song plays, the speaker goes on adding the rest regardless.
+            notice = addingInOneGo
+                ? "“\(item.title)” is still being added to the queue, but its first song will not lead into it, because the room it was playing in left the group."
+                : "The rest of “\(item.title)” was not added, because the room it was playing in left the group."
         }
         starting = nil
         loading = nil
