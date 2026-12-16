@@ -37,7 +37,15 @@ final class Remote {
     /// Whether the chosen rooms are still being grouped.
     var roomsBusy: Bool { needsRegroup || regroupWork != nil }
     var selectedRooms: [RoomMember] { rooms.filter { selection.contains($0.id) } }
-    var activePreset: Preset.ID? { presets.first { Set($0.rooms) == selection }?.id }
+    /// The preset the checked rooms belong to: the one chosen last while its rooms are still the checked ones, since
+    /// presets can have the same rooms, or else the first with exactly these rooms. A room that is off does not count
+    /// against the chosen one.
+    var activePreset: Preset.ID? {
+        if let chosen = presets.first(where: { $0.id == chosenPreset }), !selection.isEmpty, availableRooms(in: chosen) == selection { return chosen.id }
+        return presets.first { Set($0.rooms) == selection }?.id
+    }
+    /// The preset last tapped or saved. The rooms may have changed since.
+    private var chosenPreset: Preset.ID?
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let session: URLSession
@@ -72,7 +80,7 @@ final class Remote {
 
     private enum Key {
         static let presets = "remote.presets", saved = "remote.saved", leader = "remote.leader"
-        static let selection = "remote.selection", rooms = "remote.rooms", address = "remote.address"
+        static let chosenPreset = "remote.chosenPreset", selection = "remote.selection", rooms = "remote.rooms", address = "remote.address"
         static let groupVolume = "group"
         /// How many songs each playlist had when the earlier version of the app last played it.
         static let earlierLengths = "remote.playlistLengths"
@@ -98,8 +106,11 @@ final class Remote {
         presets = stored([Preset].self, Key.presets)
             ?? stored([EarlierPreset].self, "localSonos.presets")?.map { Preset(id: $0.id, name: $0.name, rooms: $0.members.sorted()) } ?? []
         saved = stored([SavedItem].self, Key.saved) ?? []
-        selection = Set(defaults.stringArray(forKey: Key.selection) ?? [])
-        leaderID = defaults.string(forKey: Key.leader) ?? defaults.string(forKey: "localSonos.lastCoordinator")
+        chosenPreset = defaults.string(forKey: Key.chosenPreset).flatMap(UUID.init)
+        let selected = defaults.stringArray(forKey: Key.selection)
+        selection = Set(selected ?? [])
+        // Without a leader, no rooms were checked. Only an app that has not stored a choice yet goes by the earlier version's.
+        leaderID = defaults.string(forKey: Key.leader) ?? (selected == nil ? defaults.string(forKey: "localSonos.lastCoordinator") : nil)
         speakerAddress = defaults.string(forKey: Key.address) ?? defaults.string(forKey: "localSonos.seed") ?? ""
         rooms = stored([RoomMember].self, Key.rooms) ?? []
     }
@@ -109,6 +120,7 @@ final class Remote {
         store(presets, Key.presets)
         store(saved, Key.saved)
         store(rooms, Key.rooms)
+        defaults.set(chosenPreset?.uuidString, forKey: Key.chosenPreset)
         defaults.set(selection.sorted(), forKey: Key.selection)
         defaults.set(leaderID, forKey: Key.leader)
     }
@@ -238,13 +250,24 @@ final class Remote {
         roomsChanged(after: .milliseconds(400))
     }
 
+    /// Unchecks every room. As when the last room is unchecked, their music stops.
+    func clearRooms() {
+        guard !selection.isEmpty else { return }
+        selection = []
+        presetVolumes = nil
+        roomsChanged(after: .zero)
+    }
+
+    private func availableRooms(in preset: Preset) -> Set<String> { Set(preset.rooms).intersection(rooms.map(\.id)) }
+
     func apply(_ preset: Preset) {
-        let wanted = Set(preset.rooms).intersection(rooms.map(\.id))
+        let wanted = availableRooms(in: preset)
         guard !wanted.isEmpty else {
             notice = "None of the rooms in “\(preset.name)” are available right now."
             return
         }
         selection = wanted
+        chosenPreset = preset.id
         presetVolumes = preset.volumes
         roomsChanged(after: .zero)
     }
@@ -326,7 +349,9 @@ final class Remote {
     func savePreset(named name: String, keepingVolumes: Bool) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !selection.isEmpty else { return }
-        presets.append(Preset(name: name, rooms: selection.sorted(), volumes: keepingVolumes ? volumes.filter { selection.contains($0.key) } : nil))
+        let preset = Preset(name: name, rooms: selection.sorted(), volumes: keepingVolumes ? volumes.filter { selection.contains($0.key) } : nil)
+        presets.append(preset)
+        chosenPreset = preset.id
         save()
     }
 

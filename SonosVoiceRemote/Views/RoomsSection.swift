@@ -57,6 +57,12 @@ struct RoomsSection: View {
             HStack(spacing: 6) {
                 Text("Rooms")
                 if remote.roomsBusy { ProgressView().controlSize(.mini) }
+                Spacer()
+                if !remote.rooms.isEmpty, !remote.selection.isEmpty {
+                    Button("Clear") { withAnimation { remote.clearRooms() } }
+                        .font(.subheadline).textCase(nil)
+                        .accessibilityLabel("Clear Rooms")
+                }
             }
         } footer: {
             if !remote.rooms.isEmpty, remote.selection.isEmpty { Text("Choose the rooms to play in.") }

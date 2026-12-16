@@ -129,6 +129,94 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(remote.roomNames(in: remote.presets[0]), "Kitchen, Office")
     }
 
+    func testPresetsOfTheSameRoomsCanBeToldApart() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.toggle(room("Office", remote))
+        await remote.settle()
+        for (name, level) in [("Quiet", 10), ("Loud", 40)] {
+            for player in home.players { remote.setVolume(level, for: player.id) }
+            await remote.settle()
+            remote.savePreset(named: name, keepingVolumes: true)
+            XCTAssertEqual(remote.activePreset, remote.presets.last?.id)
+        }
+
+        for preset in [remote.presets[0], remote.presets[1], remote.presets[0]] {
+            remote.apply(preset)
+            XCTAssertEqual(remote.activePreset, preset.id)
+            await remote.settle()
+            await remote.refresh()
+            XCTAssertEqual(remote.activePreset, preset.id)
+            XCTAssertEqual(home["Office"].volume, preset.volumes?[home["Office"].id])
+        }
+
+        remote.apply(remote.presets[1])
+        await remote.settle()
+        XCTAssertEqual(self.remote(home).activePreset, remote.presets[1].id)
+        remote.toggle(room("Office", remote))
+        XCTAssertNil(remote.activePreset)
+        await remote.settle()
+        remote.delete(remote.presets[1])
+        remote.toggle(room("Office", remote))
+        XCTAssertEqual(remote.activePreset, remote.presets[0].id)
+        await remote.settle()
+    }
+
+    func testPresetWithARoomThatIsOffIsStillTheChosenOne() async throws {
+        let home = FixtureHousehold([["Kitchen"], ["Living Room"], ["Office"]])
+        let outside = Preset(name: "Outside", rooms: [home["Kitchen"].id, "RINCON_OFF"])
+        let work = Preset(name: "Work", rooms: [home["Office"].id, "RINCON_OFF"])
+        defaults.set(try JSONEncoder().encode([outside, work]), forKey: "remote.presets")
+        let remote = remote(home)
+        await remote.refresh()
+
+        for preset in [outside, work, outside] {
+            remote.apply(preset)
+            await remote.settle()
+            await remote.refresh()
+            XCTAssertEqual(remote.activePreset, preset.id)
+            XCTAssertNil(remote.notice)
+        }
+    }
+
+    func testClearUnchecksEveryRoomAndStopsTheMusic() async {
+        // The earlier version of the app remembers a room, which must not come back once the rooms are cleared.
+        let home = FixtureHousehold([["Kitchen"], ["Living Room"], ["Office"]])
+        defaults.set(home["Kitchen"].id, forKey: "localSonos.lastCoordinator")
+        home.playlists["pl.jazz"] = ["1", "2"]
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Living Room", remote))
+        await remote.settle()
+        remote.play(playlist)
+        await remote.finishStarting()
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Kitchen", "Living Room"])
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        remote.savePreset(named: "Downstairs", keepingVolumes: false)
+
+        remote.clearRooms()
+        XCTAssertTrue(remote.selection.isEmpty)
+        XCTAssertNil(remote.activePreset)
+        await remote.settle()
+        await remote.refresh()
+
+        XCTAssertTrue(remote.selection.isEmpty)
+        XCTAssertNil(remote.nowPlaying)
+        XCTAssertNil(remote.notice)
+        XCTAssertEqual(home["Kitchen"].state, "PAUSED_PLAYBACK")
+
+        let reopened = self.remote(home)
+        await reopened.refresh()
+        XCTAssertTrue(reopened.selection.isEmpty)
+
+        reopened.apply(reopened.presets[0])
+        await reopened.settle()
+        XCTAssertEqual(reopened.selectedRooms.map(\.name), ["Kitchen", "Living Room"])
+        XCTAssertEqual(reopened.activePreset, reopened.presets[0].id)
+    }
+
     func testFollowsGroupingDoneInAnotherApp() async throws {
         let home = FixtureHousehold([["Kitchen"], ["Living Room"], ["Office"]])
         let remote = remote(home)
