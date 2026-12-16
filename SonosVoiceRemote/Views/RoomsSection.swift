@@ -91,7 +91,12 @@ struct RoomsSection: View {
             HStack(spacing: 8) {
                 ForEach(remote.presets) { preset in
                     let active = remote.activePreset == preset.id
-                    Button { remote.apply(preset) } label: {
+                    Button {
+                        let hadNone = remote.selection.isEmpty
+                        remote.apply(preset)
+                        // The list opened to choose rooms from, and the preset has chosen them.
+                        if hadNone, !remote.selection.isEmpty { showingAll = false }
+                    } label: {
                         Text(preset.name)
                             .font(.subheadline.weight(.medium))
                             .padding(.horizontal, 14).padding(.vertical, 8)
