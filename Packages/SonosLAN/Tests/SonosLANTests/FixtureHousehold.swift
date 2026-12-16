@@ -104,6 +104,9 @@ final class FixtureHousehold {
         leaving.source = ""
     }
 
+    /// Puts a room in another's group, as another controller would.
+    func join(_ room: String, to coordinator: String) { try! attach(self[room].id, to: self[coordinator].id) }
+
     fileprivate func attach(_ id: String, to coordinator: String) throws {
         guard let target = groups.firstIndex(where: { $0[0] == coordinator }) else { throw SonosError("Unknown fixture coordinator") }
         if groups[target].contains(id) { return }
@@ -177,11 +180,16 @@ final class FixturePlayer {
     /// Once `after` songs have been added one at a time, this many requests to add another get no answer. The song
     /// is added all the same when `lands`.
     var losesSongReplies: (after: Int, count: Int, lands: Bool)?
+    /// The error those requests end with.
+    var lostReplyError = URLError.Code.networkConnectionLost
+    /// How many requests for each action never reach the speaker.
+    var losesRequests: [String: Int] = [:]
     /// This many requests to play get no answer. The music starts all the same when `lands`.
     var losesPlayReplies: (count: Int, lands: Bool)?
     /// How many songs have been added one at a time.
     private(set) var songsAdded = 0
-    /// Runs after each action, while no other request is handled, to act as another controller would.
+    /// Runs after each action, while no other request is handled, to act as another controller would. A song that got no
+    /// answer and was not added is named `LostSong`.
     var afterAction: ((FixturePlayer, String) -> Void)?
     /// Seconds an action takes to answer. Its change happens when it answers.
     var delays: [String: Double] = [:]
@@ -269,6 +277,10 @@ final class FixturePlayer {
         guard let body else { throw SonosError("Missing SOAP request body") }
         let input = try Element.parse(body).descendants(action).first!
         household.requests.append(action)
+        if let count = losesRequests[action], count > 0 {
+            losesRequests[action] = count - 1
+            throw URLError(.networkConnectionLost)
+        }
         if faulting.contains(action) { return Self.fault(701) }
         if faultingOnce.remove(action) != nil { return Self.fault(701) }
         var output: [(String, String)] = []
@@ -320,12 +332,18 @@ final class FixturePlayer {
             if !household.refusedSongs.isDisjoint(with: songs) { return Self.fault(800) }
             let lost = losesSongReplies.flatMap { songsAdded >= $0.after && $0.count > 0 ? $0 : nil }
             if lost != nil { losesSongReplies!.count -= 1 }
-            if lost?.lands == false { throw URLError(.networkConnectionLost) }
+            if lost?.lands == false {
+                afterAction?(self, "LostSong")
+                throw URLError(lostReplyError)
+            }
             for uri in uris { requested.append((uri, "")) }
             let first = append(songs)
             songsAdded += songs.count
             log.append(action)
-            if lost != nil { throw URLError(.networkConnectionLost) }
+            if lost != nil {
+                afterAction?(self, action)
+                throw URLError(lostReplyError)
+            }
             output = [("FirstTrackNumberEnqueued", String(first)), ("NumTracksAdded", String(songs.count)), ("NewQueueLength", String(queue.count)), ("NewUpdateID", String(revision))]
         case "ReorderTracks":
             guard shuffledFrom == nil else { throw SonosError("Unexpected move with shuffle on") }

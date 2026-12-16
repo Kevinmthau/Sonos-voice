@@ -14,7 +14,7 @@ struct Probe {
       playlist --room NAME --id ID [--reverse | --shuffle] [--songs-from ROOM]
                                               Replace the room's queue with an Apple Music playlist (p. or pl. ID). This Mac
                                               cannot read a playlist's songs, so to try how the app starts a long one, name a
-                                              room whose queue holds it.
+                                              room whose group has it in the queue.
       station --room NAME --id ID             Play an Apple Music station (ra. ID).
       station-trial --room NAME --id ID       Mute the room's group, play an Apple Music station, report what Sonos
                                               plays, then pause and put back the source and mute setting. The room must not be playing.
@@ -80,8 +80,10 @@ struct Probe {
             let raw = try required("--id")
             guard let id = ApplePlaylistID(raw) else { throw SonosError("“\(raw)” is not an Apple Music playlist ID.") }
             let order: PlaylistOrder = arguments.contains("--reverse") ? .reversed : arguments.contains("--shuffle") ? .shuffled : .original
-            let songs = try option("--songs-from").map(room).map { source in
-                { @Sendable in try await queuedSongs(on: Speaker.connect(source.location)) }
+            var songs: (@Sendable () async throws -> [ApplePlaylistTrack])?
+            if let name = option("--songs-from") {
+                let source = try await coordinator(of: name)
+                songs = { try await queuedSongs(on: source) }
             }
             let started = ContinuousClock.now
             let result = try await coordinator(of: required("--room")).playApplePlaylist([id], title: raw, order: order, songs: songs) { ready, total in

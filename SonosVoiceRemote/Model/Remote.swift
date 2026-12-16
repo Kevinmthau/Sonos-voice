@@ -23,6 +23,8 @@ final class Remote {
     /// The saved item being started, and how many of its songs are in their place once it plays.
     private(set) var starting: SavedItem.ID?
     private(set) var loading: String?
+    /// Whether some of them still have to be put in their place.
+    @ObservationIgnored private var isRestMissing = false
     /// The song a station is being made from, while it is.
     private(set) var creatingStation: String?
     /// The station last made from a song and played, so it can be saved.
@@ -72,6 +74,8 @@ final class Remote {
         static let presets = "remote.presets", saved = "remote.saved", leader = "remote.leader"
         static let selection = "remote.selection", rooms = "remote.rooms", address = "remote.address"
         static let groupVolume = "group"
+        /// How many songs each playlist had when the earlier version of the app last played it.
+        static let earlierLengths = "remote.playlistLengths"
     }
 
     /// A preset as the earlier version of the app stored it.
@@ -505,8 +509,9 @@ final class Remote {
                 guard let id = AppleStationID(item.id) else { throw SonosError("“\(item.title)” is not a station Sonos can play.") }
                 try await coordinator.playAppleStation(id, title: item.title, expectedRooms: target)
             case .playlist:
+                let length = await lists.length(of: item) ?? defaults.dictionary(forKey: Key.earlierLengths)?[item.id] as? Int
                 let result = try await coordinator.playApplePlaylist(item.appleIDs.compactMap(ApplePlaylistID.init), title: item.title, order: order,
-                                                                     expectedRooms: target, expectedLength: await lists.length(of: item),
+                                                                     expectedRooms: target, expectedLength: length,
                                                                      songs: { [lists, songs] in try await lists.songs(of: item, read: songs) },
                                                                      progress: { [weak self] ready, total in await self?.report(item, ready, total) })
                 await lists.note(result.added + result.skipped.count, of: item)
@@ -533,7 +538,7 @@ final class Remote {
         task.cancel()
         playTask = nil
         loadingOn = nil
-        if !quietly, loading != nil, let item = saved.first(where: { $0.id == starting }) { sayTheRestWasNotAdded(item) }
+        if !quietly, let item = saved.first(where: { $0.id == starting }) { sayTheRestWasNotAdded(item) }
         starting = nil
         loading = nil
         creatingStation = nil
@@ -542,7 +547,7 @@ final class Remote {
 
     private func sayTheRestWasNotAdded(_ item: SavedItem) {
         // With no room left the music has stopped, and the listener knows why.
-        guard !selection.isEmpty else { return }
+        guard loading != nil, isRestMissing, !selection.isEmpty else { return }
         notice = "The rest of “\(item.title)” was not added, because the room it was playing in left the group."
     }
 
@@ -550,7 +555,8 @@ final class Remote {
     private func report(_ item: SavedItem, _ ready: Int, _ total: Int) {
         guard !Task.isCancelled, starting == item.id else { return }
         if loading == nil { Task { await refreshPlayback() } }
-        loading = ready < total ? "Playing · \(ready.formatted()) of \(total.formatted()) ready" : nil
+        isRestMissing = ready < total
+        loading = isRestMissing ? "Playing · \(ready.formatted()) of \(total.formatted()) ready" : "Playing"
     }
 
     static func skippedMessage(_ result: PlaylistResult) -> String {
