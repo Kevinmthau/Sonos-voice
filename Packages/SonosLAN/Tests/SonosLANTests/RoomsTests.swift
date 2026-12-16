@@ -84,13 +84,17 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(home["Office"].state, "PLAYING")
     }
 
-    func testPrefersAPausedRoomAsLeaderOverOneWithNothingToPlay() async throws {
-        let home = FixtureHousehold([["Kitchen"], ["Office"]])
-        play(home["Office"])
-        home["Office"].state = "PAUSED_PLAYBACK"
-        let group = try await home.speaker("Kitchen").gather(ids(home, "Kitchen", "Office"))
+    func testPrefersTheRoomThatLedLastUnlessAnotherPlays() async throws {
+        let home = FixtureHousehold([["Den"], ["Kitchen"], ["Office"]])
+        for player in home.players { play(player) }
+        home["Den"].state = "PAUSED_PLAYBACK"
+        home["Kitchen"].state = "STOPPED"
+        home["Office"].state = "TRANSITIONING"
+        var group = try await home.speaker("Den").gather(ids(home, "Den", "Kitchen"), last: home["Kitchen"].id)
+        XCTAssertEqual(group.coordinator.name, "Kitchen")
+        try await home.speaker("Den").leaveGroup()
+        group = try await home.speaker("Den").gather(ids(home, "Den", "Kitchen", "Office"), last: home["Kitchen"].id)
         XCTAssertEqual(group.coordinator.name, "Office")
-        XCTAssertEqual(home["Office"].queue, ["1", "2"])
     }
 
     func testSilencedRoomsStopAndTheLeaderKeepsItsQueue() async throws {
@@ -152,6 +156,15 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(home["Kitchen"].queue, ["1", "2"])
     }
 
+    func testAPauseThatGotLostIsSentAgain() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        play(home["Kitchen"])
+        home["Kitchen"].losesRequests["Pause"] = 1
+        try await home.speaker("Kitchen").silence(ids(home, "Kitchen"))
+        XCTAssertEqual(home["Kitchen"].state, "PAUSED_PLAYBACK")
+        XCTAssertEqual(home["Kitchen"].log, ["Pause"])
+    }
+
     func testASongThatIsOnlyStartingIsPausedOnceSonosAllowsIt() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         play(home["Kitchen"])
@@ -181,6 +194,14 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(playing.rooms, ["Den", "Kitchen"])
         XCTAssertEqual(playing.leader, "Den")
 
+        // Nor is it known to be quiet when its leader no longer answers.
+        home["Den"].faulting = ["Pause", "Stop", "GetTransportInfo"]
+        home["Den"].faulting.remove("Pause")
+        playing = try await stillPlaying(home, askedOf: "Kitchen", "Den", "Kitchen")
+        XCTAssertEqual(playing.rooms, ["Den", "Kitchen"])
+        home["Den"].state = "PLAYING"
+        home["Den"].faulting = ["Pause", "Stop"]
+
         home["Kitchen"].faulting = []
         playing = try await stillPlaying(home, askedOf: "Den", "Den", "Kitchen")
         XCTAssertEqual(playing.rooms, [])
@@ -201,6 +222,16 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(actions, ["Pause", "Pause", "BecomeCoordinatorOfStandaloneGroup"])
     }
 
+    func testARoomThatCannotLeaveAQuietGroupIsQuiet() async throws {
+        let home = FixtureHousehold([["Kitchen", "Office"]])
+        home["Office"].faulting = ["BecomeCoordinatorOfStandaloneGroup"]
+        var playing = try await stillPlaying(home, askedOf: "Kitchen", "Office")
+        XCTAssertEqual(playing.rooms, [])
+        play(home["Kitchen"])
+        playing = try await stillPlaying(home, askedOf: "Kitchen", "Office")
+        XCTAssertEqual(playing.rooms, ["Office"])
+    }
+
     func testSilencingStopsTheRoomsItCanSeeWhenSonosLeavesOneOut() async throws {
         let home = FixtureHousehold([["Den"], ["Kitchen", "Living Room"]])
         play(home["Den"])
@@ -213,16 +244,6 @@ final class RoomsTests: XCTestCase {
             XCTAssertEqual(error.rooms, ids(home, "Kitchen"))
         }
         XCTAssertEqual(home["Den"].state, "PAUSED_PLAYBACK")
-    }
-
-    func testPrefersASongThatIsStartingOverAPausedRoom() async throws {
-        let home = FixtureHousehold([["Den"], ["Kitchen"], ["Office"]])
-        for player in home.players { play(player) }
-        home["Den"].state = "PAUSED_PLAYBACK"
-        home["Kitchen"].state = "TRANSITIONING"
-        home["Office"].state = "STOPPED"
-        let group = try await home.speaker("Den").gather(ids(home, "Den", "Kitchen", "Office"))
-        XCTAssertEqual(group.coordinator.name, "Kitchen")
     }
 
     func testRefusesARoomThatIsNotAvailable() async throws {

@@ -58,6 +58,8 @@ final class Remote {
     @ObservationIgnored var songStation: @Sendable (AppleSongReference) async throws -> SavedItem = { try await SongStation.item(for: $0) }
     /// The coordinator of the chosen rooms' group.
     @ObservationIgnored private var leaderID: String?
+    /// The coordinator of the rooms last cleared, which still has their queue.
+    @ObservationIgnored private var lastLeaderID: String?
     @ObservationIgnored private var speakers: [String: Speaker] = [:]
     @ObservationIgnored private var failures = 0
     @ObservationIgnored private var refreshing = false
@@ -66,10 +68,9 @@ final class Remote {
     private var needsRegroup = false
     private var regroupWork: Task<Bool, Never>?
     @ObservationIgnored private var regroupDelay: Task<Void, Never>?
-    /// The rooms that were cleared and may still be playing. Nil when none were cleared.
-    @ObservationIgnored private var cleared: Set<String>?
-    /// The rooms that were last chosen on the speakers, whose music stops when no room is checked. Until the speakers
-    /// follow, `selection` is ahead of them.
+    /// The rooms that were cleared and may still be playing.
+    @ObservationIgnored private var cleared: Set<String> = []
+    /// The rooms last chosen on the speakers. Until the speakers follow a new choice, `selection` is ahead of them.
     @ObservationIgnored private var controlled: Set<String>
     @ObservationIgnored private var presetVolumes: [String: Int]?
     @ObservationIgnored private var playTask: Task<Void, Never>?
@@ -85,7 +86,7 @@ final class Remote {
     @ObservationIgnored private let live: Bool
 
     private enum Key {
-        static let presets = "remote.presets", saved = "remote.saved", leader = "remote.leader"
+        static let presets = "remote.presets", saved = "remote.saved", leader = "remote.leader", lastLeader = "remote.lastLeader"
         static let chosenPreset = "remote.chosenPreset", selection = "remote.selection", rooms = "remote.rooms", address = "remote.address"
         static let groupVolume = "group"
         /// How many songs each playlist had when the earlier version of the app last played it.
@@ -118,6 +119,7 @@ final class Remote {
         controlled = Set(selected ?? [])
         // Only an app that has not stored a choice yet goes by the earlier version's. A stored choice can lack a leader.
         leaderID = defaults.string(forKey: Key.leader) ?? (selected == nil ? defaults.string(forKey: "localSonos.lastCoordinator") : nil)
+        lastLeaderID = defaults.string(forKey: Key.lastLeader)
         speakerAddress = defaults.string(forKey: Key.address) ?? defaults.string(forKey: "localSonos.seed") ?? ""
         rooms = stored([RoomMember].self, Key.rooms) ?? []
     }
@@ -130,6 +132,7 @@ final class Remote {
         defaults.set(chosenPreset?.uuidString, forKey: Key.chosenPreset)
         defaults.set(selection.sorted(), forKey: Key.selection)
         defaults.set(leaderID, forKey: Key.leader)
+        defaults.set(lastLeaderID, forKey: Key.lastLeader)
     }
 
     // MARK: Finding the speakers
@@ -263,7 +266,7 @@ final class Remote {
     /// Unchecks every room. As when the last room is unchecked, their music stops.
     func clearRooms() {
         guard !selection.isEmpty else { return }
-        cleared = selection.union(cleared ?? [])
+        cleared.formUnion(selection.union(controlled))
         selection = []
         presetVolumes = nil
         roomsChanged(after: .zero)
@@ -331,10 +334,14 @@ final class Remote {
             // A playlist still being added would go on filling the queue of a room that has left the group.
             if let loadingOn, loadingOn != leaderID { stopLoading() }
         }
-        // Unchecking the last room stops the music there. So does clearing the rooms, even if others were chosen since.
+        // Cleared rooms stop, even if others were chosen since, and so does the last room unchecked. Rooms that could not be
+        // grouped have no leader, and each plays its own music, so one that is unchecked has to be stopped there.
+        var stopping = cleared
+        cleared = []
+        if target.isEmpty { stopping.formUnion(controlled) } else if leaderID == nil { stopping.formUnion(controlled.subtracting(target)) }
         var stopped = true
-        if target.isEmpty || cleared != nil {
-            stopped = await stopMusic()
+        if target.isEmpty || !stopping.isEmpty {
+            stopped = await stopMusic(in: stopping)
             // After a failure, a newer choice tries again.
             if target.isEmpty || (!stopped && needsRegroup) { return stopped }
         }
@@ -343,7 +350,7 @@ final class Remote {
             guard let entry = rooms.first(where: { target.contains($0.id) }) else {
                 throw SonosError("Those rooms are not available right now.")
             }
-            leaderID = try await speaker(for: entry).gather(target, keeping: leaderID).coordinator.id
+            leaderID = try await speaker(for: entry).gather(target, keeping: leaderID, last: lastLeaderID).coordinator.id
             controlled = target
             if !needsRegroup, let levels = presetVolumes {
                 presetVolumes = nil
@@ -358,42 +365,42 @@ final class Remote {
         }
     }
 
-    /// Stops the music in the rooms that were cleared or unchecked, and reports whether it did. Otherwise the listener is
-    /// told, and the rooms that may still be playing are checked again unless others were chosen, so that their music can
-    /// be controlled.
-    private func stopMusic() async -> Bool {
-        let stopping = controlled.union(cleared ?? [])
-        cleared = nil
-        var failure: Error?
+    /// Stops the music in rooms that were cleared or unchecked, and reports whether it did. Otherwise the listener is told,
+    /// and the rooms that may still be playing are checked again unless others were chosen, so that their music can be
+    /// controlled.
+    private func stopMusic(in stopping: Set<String>) async -> Bool {
+        // First of all the songs still being added, since adding them can start the music again.
+        var unfinished: SavedItem?
+        if let loadingOn, stopping.contains(loadingOn) {
+            if loading != nil, isRestMissing { unfinished = saved.first { $0.id == starting } }
+            stopLoading(quietly: true)
+        }
         do {
             if let entry = leader ?? rooms.first(where: { stopping.contains($0.id) }) {
                 try await speaker(for: entry).silence(stopping)
             }
-        } catch { failure = error }
-
-        if let failure {
+        } catch {
             speakers = [:]
             if needsRegroup {
-                cleared = stopping.union(cleared ?? [])
+                cleared.formUnion(stopping)
                 return false
             }
-            notice = "Sonos did not confirm that the music stopped. \(failure.localizedDescription)"
+            notice = "Sonos did not confirm that the music stopped. \(error.localizedDescription)"
+                + (unfinished.map { " The rest of “\($0.title)” was not added." } ?? "")
             if selection.isEmpty {
-                let playing = failure as? StillPlaying
-                selection = (playing?.rooms ?? stopping).intersection(rooms.map(\.id))
-                if let playing { leaderID = playing.leader }
-                // Its songs go on being added where they still play.
-                if loadingOn == leaderID { return false }
+                let playing = (error as? StillPlaying)?.rooms ?? stopping
+                selection = playing.intersection(rooms.map(\.id))
+                // Sonos may not say who leads the rooms. Those the app had grouped are taken to be together still.
+                if let found = (error as? StillPlaying)?.leader { leaderID = found } else if !playing.isSubset(of: controlled) { leaderID = nil }
             }
-        } else {
-            leaderID = nil
-            controlled = []
-            nowPlaying = nil
-            groupVolume = nil
+            return false
         }
-        // The listener knows why the rest of a playlist is not added.
-        if loadingOn != nil { stopLoading(quietly: true) }
-        return failure == nil
+        lastLeaderID = leaderID ?? lastLeaderID
+        leaderID = nil
+        controlled = []
+        nowPlaying = nil
+        groupVolume = nil
+        return true
     }
 
     // MARK: Presets

@@ -484,7 +484,7 @@ extension Speaker {
     /// A speaker that was paused before still says so after a `failure` to start the music. No listener paused that
     /// music, so this is `STOPPED` then. The song is still at its beginning, unless it has played after all and the
     /// listener has paused it.
-    private func transportState(after failure: Error? = nil) async -> String? {
+    func transportState(after failure: Error? = nil) async -> String? {
         let state = try? await av("GetTransportInfo").value("CurrentTransportState")
         guard state == "PAUSED_PLAYBACK", failure != nil else { return state }
         // Without the position it cannot be told whose pause this is, and the next look decides.

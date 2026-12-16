@@ -52,30 +52,31 @@ extension Speaker {
         _ = try await soap("GroupRenderingControl", "SetGroupMute", [("InstanceID", "0"), ("DesiredMute", muted ? "1" : "0")])
     }
 
-    /// What the group this speaker coordinates is doing, such as "PLAYING". Nil when the speaker does not say.
-    private func transportState() async -> String? {
-        try? await av("GetTransportInfo").value("CurrentTransportState")
-    }
-
     /// Whether the group this speaker coordinates is playing.
     func isPlaying() async -> Bool { await transportState() == "PLAYING" }
 
-    /// Quiets the group this speaker coordinates, and throws only when its music may still be playing. Sonos can refuse to
-    /// pause a group that is not playing, and its answer can get lost. A song that is only starting is given a moment, and
-    /// music that Sonos will not pause is stopped. A TV is not music, and neither works on it.
-    private func pauseMusic() async throws {
+    private static func makesSound(_ state: String) -> Bool { state == "PLAYING" || state == "TRANSITIONING" }
+
+    /// Pauses the group this speaker coordinates, and reports whether it is quiet now. The sound of a TV cannot be paused.
+    /// Throws when music may still be playing.
+    ///
+    /// Sonos can refuse to pause a group that is not playing, and its answer can get lost. Music it will not pause is
+    /// stopped. A song that is only starting is given a moment.
+    private func quiet() async throws -> Bool {
+        let source = try? await av("GetMediaInfo").value("CurrentURI")
+        let isTV = source?.hasPrefix("x-sonos-htastream:") == true
         let deadline = ContinuousClock.now + .seconds(3)
         while true {
             do {
-                return try await control(.pause)
+                try await control(.pause)
+                return !isTV
             } catch {
                 guard let state = await transportState() else { throw error }
-                guard state == "PLAYING" || state == "TRANSITIONING" else { return }
-                if let source = try? await av("GetMediaInfo").value("CurrentURI"), source.hasPrefix("x-sonos-htastream:") { return }
-                guard state == "TRANSITIONING", ContinuousClock.now < deadline else {
-                    if (try? await av("Stop")) != nil { return }
-                    throw error
-                }
+                if !Self.makesSound(state) { return true }
+                if isTV { return false }
+                let isRefused = error is SOAPFault
+                if isRefused, state == "PLAYING", (try? await av("Stop")) != nil { return true }
+                guard !isRefused || state == "TRANSITIONING", ContinuousClock.now < deadline else { throw error }
             }
             try await Task.sleep(for: .milliseconds(300))
         }
@@ -168,10 +169,11 @@ extension Speaker {
     /// `previous` is a room of the group the listener was controlling. When that group shares a room with
     /// `rooms`, it keeps its music: the rooms no longer wanted leave it and go quiet, and the new rooms join.
     /// Otherwise the wanted rooms are separated from any other rooms they were grouped with, and those other
-    /// rooms keep playing.
+    /// rooms keep playing. `last` led the rooms that were silenced last and still has their queue, so it leads unless
+    /// another of the rooms is playing.
     ///
     /// Rooms that move are asked at the same time, and the household is read again only to confirm a change.
-    public func gather(_ rooms: Set<String>, keeping previous: String? = nil) async throws -> RoomGroup {
+    public func gather(_ rooms: Set<String>, keeping previous: String? = nil, last: String? = nil) async throws -> RoomGroup {
         let reading = try await household()
         var household = reading.groups
         func group(of room: String) -> RoomGroup? { household.first { $0.members.contains { $0.id == room } } }
@@ -212,25 +214,23 @@ extension Speaker {
             if let coordinator = group(of: staying.id)?.coordinator, rooms.contains(coordinator.id) { leader = coordinator }
         }
         if leader == nil {
-            // A room that already leads only wanted rooms can stay as it is. Prefer one that is playing, then one that is
-            // paused, since its queue would be lost if it joined another room.
+            // A room that already leads only wanted rooms can stay as it is. Prefer one that is playing, then the one that
+            // led last, which still has its queue.
             let leading = wanted.filter { room in
                 group(of: room.id).map { $0.coordinator.id == room.id && $0.members.allSatisfy(isWanted) } == true
             }
             leader = leading.first
             if leading.count > 1 {
                 let speakers = try await members(leading)
-                let states = await withTaskGroup(of: (String, String?).self) { group in
+                let playing = await withTaskGroup(of: String?.self) { group in
                     for speaker in leading.compactMap({ speakers[$0.id] }) {
-                        group.addTask { (speaker.id, await speaker.transportState()) }
+                        group.addTask { await speaker.transportState().map(Self.makesSound) == true ? speaker.id : nil }
                     }
-                    var found: [String: String] = [:]
-                    for await (id, state) in group { found[id] = state }
+                    var found = Set<String>()
+                    for await id in group { if let id { found.insert(id) } }
                     return found
                 }
-                // A song that is only starting, or the next one, is playing too.
-                leader = ["PLAYING", "TRANSITIONING", "PAUSED_PLAYBACK"].lazy
-                    .compactMap { state in leading.first { states[$0.id] == state } }.first ?? leader
+                leader = leading.first { playing.contains($0.id) } ?? leading.first { $0.id == last } ?? leader
             }
         }
         if leader == nil {
@@ -285,29 +285,27 @@ extension Speaker {
         }
         let groups = household.filter { $0.rooms.contains { rooms.contains($0.id) } }
         // Coming apart takes a while, so all the music stops first.
-        let refusals = await withTaskGroup(of: (String, Error?).self) { tasks in
+        let results = await withTaskGroup(of: (String, Result<Bool, Error>).self) { tasks in
             for group in groups where group.rooms.allSatisfy({ rooms.contains($0.id) }) {
                 tasks.addTask {
                     do {
-                        try await members([group.coordinator])[group.coordinator.id]?.pauseMusic()
-                        return (group.id, nil)
-                    } catch { return (group.id, error) }
+                        return (group.id, .success(try await members([group.coordinator])[group.coordinator.id]?.quiet() == true))
+                    } catch { return (group.id, .failure(error)) }
                 }
             }
-            var found: [String: Error] = [:]
-            for await (id, error) in tasks { found[id] = error }
-            return found
+            return await tasks.reduce(into: [:]) { $0[$1.0] = $1.1 }
         }
         for group in groups {
             let leader = group.coordinator.id
             let others = Set(group.rooms.map(\.id)).subtracting(rooms)
+            var isQuiet = false
             do {
-                if let refusal = refusals[group.id] { throw refusal }
+                isQuiet = try results[group.id]?.get() == true
                 _ = try await gather(others.isEmpty ? [leader] : others, keeping: leader)
             } catch {
-                // It does no harm if rooms that are quiet stay together after all. With a TV they are not.
-                if refusals[group.id] == nil, others.isEmpty,
-                   await (try? members([group.coordinator]))?[leader]?.isPlaying() == false { continue }
+                // It does no harm if rooms that are quiet stay together after all.
+                if !isQuiet, let state = try? await members([group.coordinator])[leader]?.transportState() { isQuiet = !Self.makesSound(state) }
+                if isQuiet { continue }
                 failures.append(StillPlaying(rooms: rooms.intersection(group.rooms.map(\.id)), leader: leader, reason: error))
             }
         }
