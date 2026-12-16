@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SonosLAN
+import UIKit
 
 /// The state behind the one screen: the rooms and which of them are chosen, the presets, the saved music,
 /// and what the chosen rooms are playing.
@@ -19,7 +20,7 @@ final class Remote {
     private(set) var nowPlaying: NowPlaying?
     private(set) var presets: [Preset]
     private(set) var saved: [SavedItem]
-    /// The saved item being started, and how far a song-by-song load has got.
+    /// The saved item being started, and how many of its songs are in their place once it plays.
     private(set) var starting: SavedItem.ID?
     private(set) var loading: String?
     /// The song a station is being made from, while it is.
@@ -39,17 +40,16 @@ final class Remote {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private let discover: (URL?) async throws -> [RoomGroup]
-    /// Reads a playlist's songs from Apple Music: to start a long playlist quickly, and for when Sonos will
-    /// not open the playlist itself.
-    @ObservationIgnored var songs: @Sendable (SavedItem) async throws -> [ApplePlaylistTrack] = { try await PlaylistSongs.tracks(for: $0) }
+    /// Reads a playlist's songs from Apple Music: for a long playlist, which the app adds song by song, and for when
+    /// Sonos will not open the playlist itself.
+    @ObservationIgnored var songs: SongLists.Reader = { try await PlaylistSongs.tracks(for: $0) }
+    @ObservationIgnored private let lists: SongLists
     /// Finds the station Apple Music makes from a song.
     @ObservationIgnored var songStation: @Sendable (AppleSongReference) async throws -> SavedItem = { try await SongStation.item(for: $0) }
     /// The coordinator of the chosen rooms' group.
     @ObservationIgnored private var leaderID: String?
     @ObservationIgnored private var speakers: [String: Speaker] = [:]
     @ObservationIgnored private var failures = 0
-    /// Whether the speaker is adding a playlist in one request, behind its first song.
-    @ObservationIgnored private var addingInOneGo = false
     @ObservationIgnored private var refreshing = false
     @ObservationIgnored private var polling: Task<Void, Never>?
     @ObservationIgnored private var needsRegroup = false
@@ -59,6 +59,8 @@ final class Remote {
     @ObservationIgnored private var playTask: Task<Void, Never>?
     /// The coordinator a playlist is being added to, while it is.
     @ObservationIgnored private var loadingOn: String?
+    /// The time iOS has granted to go on adding songs after the app has left the screen.
+    @ObservationIgnored private var backgroundTime = UIBackgroundTaskIdentifier.invalid
     /// Counts regroups, so a speaker reading taken before one can be told apart from one taken after.
     @ObservationIgnored private var regroups = 0
     @ObservationIgnored private var volumeQueue: [String: Int] = [:]
@@ -70,7 +72,6 @@ final class Remote {
         static let presets = "remote.presets", saved = "remote.saved", leader = "remote.leader"
         static let selection = "remote.selection", rooms = "remote.rooms", address = "remote.address"
         static let groupVolume = "group"
-        static let playlistLengths = "remote.playlistLengths"
     }
 
     /// A preset as the earlier version of the app stored it.
@@ -80,10 +81,11 @@ final class Remote {
         let members: Set<String>
     }
 
-    init(defaults: UserDefaults = .standard, session: URLSession = LocalHTTP.session, live: Bool = true,
+    init(defaults: UserDefaults = .standard, session: URLSession = LocalHTTP.session, lists: SongLists = SongLists(), live: Bool = true,
          discover: ((URL?) async throws -> [RoomGroup])? = nil) {
         self.defaults = defaults
         self.session = session
+        self.lists = lists
         self.live = live
         self.discover = discover ?? { try await Discovery.groups(seed: $0, session: session) }
         func stored<T: Decodable>(_ type: T.Type, _ key: String) -> T? {
@@ -105,18 +107,15 @@ final class Remote {
         store(rooms, Key.rooms)
         defaults.set(selection.sorted(), forKey: Key.selection)
         defaults.set(leaderID, forKey: Key.leader)
-        // Lengths are kept only for playlists that are still saved.
-        if let lengths = defaults.dictionary(forKey: Key.playlistLengths) {
-            let kept = Set(saved.map(\.id))
-            defaults.set(lengths.filter { kept.contains($0.key) }, forKey: Key.playlistLengths)
-        }
     }
 
     // MARK: Finding the speakers
 
     /// Keeps the screen current while the app is in front.
     func activate() {
+        endBackgroundTime()
         guard live, polling == nil else { return }
+        readSongs()
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
@@ -128,6 +127,15 @@ final class Remote {
     func deactivate() {
         polling?.cancel()
         polling = nil
+        // Songs may still be on their way to the speaker. iOS lets the app go on for half a minute or so.
+        guard live, starting != nil, backgroundTime == .invalid else { return }
+        backgroundTime = UIApplication.shared.beginBackgroundTask(withName: "Adding songs") { [weak self] in self?.endBackgroundTime() }
+    }
+
+    private func endBackgroundTime() {
+        guard backgroundTime != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTime)
+        backgroundTime = .invalid
     }
 
     func retry() async {
@@ -178,6 +186,9 @@ final class Remote {
             selection.formIntersection(rooms.map(\.id))
         }
         save()
+        // Regrouped in another app, the room a playlist is being added to plays something else now. A start that has
+        // not got to its music checks the group itself.
+        if loading != nil, let loadingOn, loadingOn != leaderID { stopLoading(quietly: true) }
     }
 
     private func speaker(for room: RoomMember) async throws -> Speaker {
@@ -343,8 +354,16 @@ final class Remote {
             saved.removeAll { !Set($0.appleIDs).isDisjoint(with: item.appleIDs) }
         } else {
             saved.append(item)
+            if item.kind == .playlist { readSongs() }
         }
         save()
+    }
+
+    /// Reads the songs of the saved playlists ahead of time, so that a long one starts at once.
+    private func readSongs() {
+        guard live else { return }
+        let playlists = saved.filter { $0.kind == .playlist }
+        Task(priority: .utility) { [lists, songs] in await lists.refresh(playlists, read: songs) }
     }
 
     /// Whether the station made from this catalog song is saved.
@@ -388,8 +407,8 @@ final class Remote {
 
     // MARK: Playing
 
-    /// Plays a saved item in the chosen rooms. A playlist replaces their queue.
-    func play(_ item: SavedItem, shuffle: Bool = false) {
+    /// Plays a saved item in the chosen rooms. A playlist replaces their queue, and plays in `order`.
+    func play(_ item: SavedItem, order: PlaylistOrder = .original) {
         guard !selection.isEmpty else {
             notice = "Choose a room to play in first."
             return
@@ -401,10 +420,11 @@ final class Remote {
         loading = nil
         creatingStation = nil
         playTask = Task { [weak self] in
-            await self?.start(item, shuffle: shuffle, target: target)
+            await self?.start(item, order: order, target: target)
             guard let self, self.starting == item.id, !Task.isCancelled else { return }
             self.starting = nil
             self.loading = nil
+            self.endBackgroundTime()
         }
     }
 
@@ -451,25 +471,27 @@ final class Remote {
                 self.notice = error.localizedDescription
                 self.starting = nil
                 self.creatingStation = nil
+                self.endBackgroundTime()
                 return
             }
             guard let self, !Task.isCancelled, self.starting == pending else { return }
             self.starting = item.id
-            let started = await self.start(item, shuffle: false, target: target)
+            let started = await self.start(item, target: target)
             guard self.starting == item.id, !Task.isCancelled else { return }
             if started { self.createdStation = item }
             self.starting = nil
             self.loading = nil
             self.creatingStation = nil
+            self.endBackgroundTime()
         }
     }
 
-    /// Returns once the item last asked for has started or failed.
+    /// Returns once the item last asked for has started, with all of its songs, or failed.
     func finishStarting() async { await playTask?.value }
 
     /// Reports whether the item started.
     @discardableResult
-    private func start(_ item: SavedItem, shuffle: Bool, target: Set<String>) async -> Bool {
+    private func start(_ item: SavedItem, order: PlaylistOrder = .original, target: Set<String>) async -> Bool {
         guard !Task.isCancelled, selection == target else { return false }
         if leaderID == nil && !roomsBusy { needsRegroup = true }
         guard await settle(), !Task.isCancelled, selection == target, let leader else { return false }
@@ -483,62 +505,52 @@ final class Remote {
                 guard let id = AppleStationID(item.id) else { throw SonosError("“\(item.title)” is not a station Sonos can play.") }
                 try await coordinator.playAppleStation(id, title: item.title, expectedRooms: target)
             case .playlist:
-                let songs = songs
-                // A playlist known to be short is not read from Apple Music first.
-                let known = playlistLengths()[item.id]
-                let result = try await coordinator.playApplePlaylist(item.appleIDs.compactMap(ApplePlaylistID.init), title: item.title, shuffle: shuffle,
-                                                                     expectedRooms: target, expectedLength: known,
-                                                                     songs: { try await songs(item) },
-                                                                     opening: { [weak self] total in await self?.reportOpening(item, total) },
-                                                                     progress: { [weak self] added, total in await self?.report(item, added, total) })
-                if saved.contains(where: { $0.id == item.id }) {
-                    var lengths = playlistLengths()
-                    lengths[item.id] = result.added + result.skipped.count
-                    defaults.set(lengths, forKey: Key.playlistLengths)
-                }
-                if !result.skipped.isEmpty, !Task.isCancelled { notice = Self.skippedMessage(result) }
+                let result = try await coordinator.playApplePlaylist(item.appleIDs.compactMap(ApplePlaylistID.init), title: item.title, order: order,
+                                                                     expectedRooms: target, expectedLength: await lists.length(of: item),
+                                                                     songs: { [lists, songs] in try await lists.songs(of: item, read: songs) },
+                                                                     progress: { [weak self] ready, total in await self?.report(item, ready, total) })
+                await lists.note(result.added + result.skipped.count, of: item)
+                // Over the years a long playlist loses a few songs to Apple Music. One or two in a hundred are no news,
+                // and would come long after the music started.
+                let isNews = result.added <= Speaker.wholePlaylistLimit || result.skipped.count * 50 > result.added
+                if !result.skipped.isEmpty, isNews, !Task.isCancelled { notice = Self.skippedMessage(result) }
             }
             await refreshPlayback()
             return true
+        } catch is CancellationError {
+            // Someone has put other music in the queue, unless the listener has just unchecked the room that leads the
+            // group: its queue empties as it leaves, which can show before the new group does.
+            if !Task.isCancelled, roomsBusy, !selection.contains(leader.id) { sayTheRestWasNotAdded(item) }
+            return false
         } catch {
             if !Task.isCancelled { notice = error.localizedDescription }
             return false
         }
     }
 
-    private func stopLoading() {
+    private func stopLoading(quietly: Bool = false) {
         guard let task = playTask else { return }
         task.cancel()
         playTask = nil
         loadingOn = nil
-        if loading != nil, let item = saved.first(where: { $0.id == starting }) {
-            // While a long playlist's first song plays, the speaker goes on adding the rest regardless.
-            notice = addingInOneGo
-                ? "“\(item.title)” is still being added to the queue, but its first song will not lead into it, because the room it was playing in left the group."
-                : "The rest of “\(item.title)” was not added, because the room it was playing in left the group."
-        }
+        if !quietly, loading != nil, let item = saved.first(where: { $0.id == starting }) { sayTheRestWasNotAdded(item) }
         starting = nil
         loading = nil
-        addingInOneGo = false
         creatingStation = nil
+        endBackgroundTime()
     }
 
-    /// The number of songs each saved playlist had when last played. A value that is not a number is ignored.
-    private func playlistLengths() -> [String: Int] {
-        (defaults.dictionary(forKey: Key.playlistLengths) ?? [:]).compactMapValues { $0 as? Int }
+    private func sayTheRestWasNotAdded(_ item: SavedItem) {
+        // With no room left the music has stopped, and the listener knows why.
+        guard !selection.isEmpty else { return }
+        notice = "The rest of “\(item.title)” was not added, because the room it was playing in left the group."
     }
 
-    private func report(_ item: SavedItem, _ added: Int, _ total: Int) {
+    /// A long playlist plays from its first song on, while the others are still being put in their place.
+    private func report(_ item: SavedItem, _ ready: Int, _ total: Int) {
         guard !Task.isCancelled, starting == item.id else { return }
-        addingInOneGo = false
-        loading = added < total ? "Adding songs: \(added) of \(total)" : nil
-    }
-
-    /// A long playlist plays its first song while Sonos adds the rest in one go, which gives no count.
-    private func reportOpening(_ item: SavedItem, _ total: Int) {
-        guard !Task.isCancelled, starting == item.id else { return }
-        addingInOneGo = true
-        loading = "Playing · adding \(total - 1) more songs"
+        if loading == nil { Task { await refreshPlayback() } }
+        loading = ready < total ? "Playing · \(ready.formatted()) of \(total.formatted()) ready" : nil
     }
 
     static func skippedMessage(_ result: PlaylistResult) -> String {

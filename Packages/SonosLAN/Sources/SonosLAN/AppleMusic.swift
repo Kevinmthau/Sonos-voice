@@ -38,18 +38,20 @@ public enum AppleSongReference: Hashable, Sendable {
     /// A song in the cloud library of the Apple Account linked to Sonos, such as `i.V7BazdZFVoN4MR`.
     case library(String)
 
-    /// Reads a track address such as `x-sonosprog-http:song%3a1440950520.mp4?sid=204&flags=8232&sn=18`.
+    /// Reads a track address such as `x-sonosprog-http:song%3a1440950520.mp4?sid=204&flags=8232&sn=18`, or
+    /// `x-sonosapi-hls-static:song%3a1440950520?sid=204&flags=8232&sn=1`, as Sonos lists most songs added by themselves.
     /// Nil unless the address is from `serviceID`, when given, and names one Apple Music song.
     public init?(trackURI uri: String, serviceID: String? = nil) {
         guard let colon = uri.firstIndex(of: ":") else { return nil }
         let scheme = uri[..<colon]
-        guard ["x-sonos-http", "x-sonosprog-http"].contains(scheme) else { return nil }
+        let streamed = scheme == "x-sonosapi-hls-static"
+        guard streamed || ["x-sonos-http", "x-sonosprog-http"].contains(scheme) else { return nil }
         let query = URLComponents(string: uri)?.queryItems
         guard let sid = query?.first(where: { $0.name == "sid" })?.value, serviceID == nil || sid == serviceID else { return nil }
         let rest = uri[uri.index(after: colon)...]
         let key = (rest.split(separator: "?").first ?? "").replacingOccurrences(of: "%3A", with: "%3a")
-        guard key.hasSuffix(".mp4") else { return nil }
-        let name = key.dropLast(".mp4".count)
+        guard streamed || key.hasSuffix(".mp4") else { return nil }
+        let name = streamed ? key[...] : key.dropLast(".mp4".count)
         let song = "song%3a", library = "librarytrack%3a"
         if name.hasPrefix(song) {
             let id = name.dropFirst(song.count)
@@ -105,6 +107,13 @@ struct ServiceResource: Equatable {
     var title = ""
     /// For a song, the Sonos item keys it could be listed under in a queue.
     var keys: Set<String> = []
+
+    /// Whether a queue entry's address names this song. Sonos chooses the scheme a song is listed under, which may not
+    /// be the one it was added with, and may spell the escape in capitals. IDs keep their case.
+    func isListed(as address: String) -> Bool {
+        let address = address.replacingOccurrences(of: "%3A", with: "%3a")
+        return keys.contains { address.contains(":\($0).") || address.contains(":\($0)?") }
+    }
 }
 
 /// The Apple Music account Sonos addresses content with: its `sn` serial and its `desc` token.
@@ -153,11 +162,23 @@ struct AppleContext {
             .flatMap { URLComponents(string: $0.uri)?.queryItems?.first { $0.name == "flags" }?.value }
     }
 
-    func playlist(_ playlist: ApplePlaylistID, title: String) throws -> ServiceResource {
-        // A Sonos favorite of the same playlist carries the exact reference this household uses.
+    /// The Sonos favorite of a playlist, which carries the exact reference this household uses.
+    private func favorite(of playlist: ApplePlaylistID) -> DirectoryItem? {
         let exact = favorites.filter { $0.serviceID == serviceID && $0.applePlaylistID == playlist.value }
-        if exact.count == 1, let metadata = exact[0].resourceMetadata {
-            return ServiceResource(uri: exact[0].uri, metadata: metadata, title: title)
+        return exact.count == 1 ? exact[0] : nil
+    }
+
+    /// When no account could be chosen, the one a Sonos favorite of the playlist names. Sonos plays the playlist with
+    /// that account, so it can be asked for the playlist's songs with it too.
+    func choosingAccount(for playlist: [ApplePlaylistID]) -> AppleContext {
+        let named = AppleAccount.saved(in: playlist.compactMap(favorite), serviceID: serviceID)
+        guard accountProblem != nil, named.count == 1 else { return self }
+        return AppleContext(serviceID: serviceID, account: named.first, favorites: favorites)
+    }
+
+    func playlist(_ playlist: ApplePlaylistID, title: String) throws -> ServiceResource {
+        if let favorite = favorite(of: playlist), let metadata = favorite.resourceMetadata {
+            return ServiceResource(uri: favorite.uri, metadata: metadata, title: title)
         }
         try requireAccount()
         let metadata = """

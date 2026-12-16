@@ -74,8 +74,13 @@ public struct Speaker: Sendable {
         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:\(action) xmlns:u="\(service.type)">\(fields)</u:\(action)></s:Body></s:Envelope>
         """
         var request = URLRequest(url: service.control)
-        // The coordinator resolves cloud tracks while the request that adds them is open.
-        if action == "AddMultipleURIsToQueue" || action == "AddURIToQueue" { request.timeoutInterval = 60 }
+        // The coordinator turns to Apple Music while these requests are open: for every song of a playlist it adds, or
+        // for the one song it adds or plays.
+        switch action {
+        case "AddURIToQueue": request.timeoutInterval = 60
+        case "AddMultipleURIsToQueue", "Play": request.timeoutInterval = 15
+        default: break
+        }
         request.httpMethod = "POST"
         request.httpBody = Data(envelope.utf8)
         request.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
