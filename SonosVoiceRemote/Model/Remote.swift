@@ -253,6 +253,8 @@ final class Remote {
     // MARK: Rooms
 
     func toggle(_ room: RoomMember) {
+        // Rooms checked one by one from none are a new choice.
+        if selection.isEmpty { chosenPreset = nil }
         selection.formSymmetricDifference([room.id])
         presetVolumes = nil
         roomsChanged(after: .milliseconds(400))
@@ -263,7 +265,6 @@ final class Remote {
         guard !selection.isEmpty else { return }
         cleared = selection.union(cleared ?? [])
         selection = []
-        chosenPreset = nil
         presetVolumes = nil
         roomsChanged(after: .zero)
     }
@@ -324,13 +325,16 @@ final class Remote {
         let target = selection
         regroups += 1
         defer {
+            // A reading taken in the meantime may show a half-made group too.
+            regroups += 1
             save()
             // A playlist still being added would go on filling the queue of a room that has left the group.
             if let loadingOn, loadingOn != leaderID { stopLoading() }
         }
         // Unchecking the last room stops the music there. So does clearing the rooms, even if others were chosen since.
+        var stopped = true
         if target.isEmpty || cleared != nil {
-            let stopped = await stopMusic()
+            stopped = await stopMusic()
             // After a failure, a newer choice tries again.
             if target.isEmpty || (!stopped && needsRegroup) { return stopped }
         }
@@ -348,38 +352,48 @@ final class Remote {
             return true
         } catch {
             speakers = [:]
-            // A newer choice is about to replace this one, so its failure no longer matters.
-            if !needsRegroup { notice = error.localizedDescription }
+            // A newer choice is about to replace this one, so its failure no longer matters. That music goes on matters more.
+            if !needsRegroup, stopped { notice = error.localizedDescription }
             return false
         }
     }
 
     /// Stops the music in the rooms that were cleared or unchecked, and reports whether it did. Otherwise the listener is
-    /// told, and the rooms stay checked unless others were chosen, so that their music can still be controlled.
+    /// told, and the rooms that may still be playing are checked again unless others were chosen, so that their music can
+    /// be controlled.
     private func stopMusic() async -> Bool {
         let stopping = controlled.union(cleared ?? [])
         cleared = nil
+        var failure: Error?
         do {
             if let entry = leader ?? rooms.first(where: { stopping.contains($0.id) }) {
                 try await speaker(for: entry).silence(stopping)
             }
-        } catch {
+        } catch { failure = error }
+
+        if let failure {
             speakers = [:]
             if needsRegroup {
                 cleared = stopping.union(cleared ?? [])
-            } else {
-                notice = "Sonos did not confirm that the music stopped. \(error.localizedDescription)"
-                if selection.isEmpty { selection = stopping.intersection(rooms.map(\.id)) }
+                return false
             }
-            return false
+            notice = "Sonos did not confirm that the music stopped. \(failure.localizedDescription)"
+            if selection.isEmpty {
+                let playing = failure as? StillPlaying
+                selection = (playing?.rooms ?? stopping).intersection(rooms.map(\.id))
+                if let playing { leaderID = playing.leader }
+                // Its songs go on being added where they still play.
+                if loadingOn == leaderID { return false }
+            }
+        } else {
+            leaderID = nil
+            controlled = []
+            nowPlaying = nil
+            groupVolume = nil
         }
         // The listener knows why the rest of a playlist is not added.
         if loadingOn != nil { stopLoading(quietly: true) }
-        leaderID = nil
-        controlled = []
-        nowPlaying = nil
-        groupVolume = nil
-        return true
+        return failure == nil
     }
 
     // MARK: Presets

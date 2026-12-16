@@ -443,6 +443,7 @@ final class FixturePlayer {
                 throw URLError(.networkConnectionLost)
             }
         case "Pause": state = "PAUSED_PLAYBACK"; log.append(action)
+        case "Stop": state = "STOPPED"; log.append(action)
         case "Next": track += 1; log.append(action)
         case "Previous": track -= 1; log.append(action)
         case "GetVolume": output = [("CurrentVolume", String(volume))]
