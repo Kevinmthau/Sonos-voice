@@ -1,8 +1,9 @@
 import Foundation
 
-/// The music in these rooms could not be stopped, or Sonos did not say that it was.
-public struct StillPlaying: LocalizedError {
-    public let rooms: Set<String>
+/// Not all music was stopped, or Sonos did not say that it was.
+public struct NotSilenced: LocalizedError {
+    /// The rooms known to be playing still. Empty when Sonos only did not answer.
+    public let playing: Set<String>
     /// The room that leads them, when they are in one group.
     public let leader: String?
     let reason: Error
@@ -60,12 +61,12 @@ extension Speaker {
     /// Pauses the group this speaker coordinates, and reports whether it is quiet now. The sound of a TV cannot be paused.
     /// Throws when music may still be playing.
     ///
-    /// Sonos can refuse to pause a group that is not playing, and its answer can get lost. Music it will not pause is
-    /// stopped. A song that is only starting is given a moment.
+    /// Sonos can refuse to pause a group that is not playing, and its answer can get lost. A song that is only starting is
+    /// given about three seconds. Music that Sonos still will not pause is stopped.
     private func quiet() async throws -> Bool {
         let source = try? await av("GetMediaInfo").value("CurrentURI")
         let isTV = source?.hasPrefix("x-sonos-htastream:") == true
-        let deadline = ContinuousClock.now + .seconds(3)
+        var refusals = 0, losses = 0
         while true {
             do {
                 try await control(.pause)
@@ -74,9 +75,12 @@ extension Speaker {
                 guard let state = await transportState() else { throw error }
                 if !Self.makesSound(state) { return true }
                 if isTV { return false }
-                let isRefused = error is SOAPFault
-                if isRefused, state == "PLAYING", (try? await av("Stop")) != nil { return true }
-                guard !isRefused || state == "TRANSITIONING", ContinuousClock.now < deadline else { throw error }
+                if error is SOAPFault { refusals += 1 } else { losses += 1 }
+                if refusals == 10 || (refusals > 0 && state == "PLAYING") {
+                    if (try? await av("Stop")) != nil { return true }
+                    throw error
+                }
+                if losses == 2 { throw error }
             }
             try await Task.sleep(for: .milliseconds(300))
         }
@@ -269,18 +273,18 @@ extension Speaker {
     /// household can be asked.
     ///
     /// A group of only these rooms is paused, and the room that led it keeps its queue. Rooms grouped with any others
-    /// leave them, and those others keep playing. Rooms that are off are passed over. All of `rooms` are tried, and then
-    /// `StillPlaying` is thrown for those whose music may go on.
+    /// leave them, and those others keep playing. Rooms that are off are passed over. Every group is tried before
+    /// `NotSilenced` is thrown for those whose music may go on.
     public func silence(_ rooms: Set<String>) async throws {
         let reading = try await household()
         var household = reading.groups
-        var failures: [StillPlaying] = []
+        var failures: [NotSilenced] = []
         let listed = Set(household.flatMap(\.rooms).map(\.id))
         if !reading.complete, !rooms.isSubset(of: listed) {
             do {
                 household = try await waitForHousehold { _ in true }
             } catch {
-                failures.append(StillPlaying(rooms: rooms.subtracting(listed), leader: nil, reason: error))
+                failures.append(NotSilenced(playing: [], leader: nil, reason: error))
             }
         }
         let groups = household.filter { $0.rooms.contains { rooms.contains($0.id) } }
@@ -304,14 +308,16 @@ extension Speaker {
                 _ = try await gather(others.isEmpty ? [leader] : others, keeping: leader)
             } catch {
                 // It does no harm if rooms that are quiet stay together after all.
-                if !isQuiet, let state = try? await members([group.coordinator])[leader]?.transportState() { isQuiet = !Self.makesSound(state) }
                 if isQuiet { continue }
-                failures.append(StillPlaying(rooms: rooms.intersection(group.rooms.map(\.id)), leader: leader, reason: error))
+                let state = try? await members([group.coordinator])[leader]?.transportState()
+                if let state, !Self.makesSound(state) { continue }
+                failures.append(NotSilenced(playing: state == nil ? [] : rooms.intersection(group.rooms.map(\.id)), leader: leader, reason: error))
             }
         }
         if let first = failures.first {
-            throw StillPlaying(rooms: failures.reduce(into: []) { $0.formUnion($1.rooms) }, leader: failures.count == 1 ? first.leader : nil,
-                               reason: first.reason)
+            let playing = failures.filter { !$0.playing.isEmpty }
+            throw NotSilenced(playing: playing.reduce(into: []) { $0.formUnion($1.playing) }, leader: playing.count == 1 ? playing[0].leader : nil,
+                              reason: first.reason)
         }
     }
 }

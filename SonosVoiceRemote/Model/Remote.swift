@@ -338,13 +338,13 @@ final class Remote {
         // grouped have no leader, and each plays its own music, so one that is unchecked has to be stopped there.
         var stopping = cleared
         cleared = []
-        if target.isEmpty { stopping.formUnion(controlled) } else if leaderID == nil { stopping.formUnion(controlled.subtracting(target)) }
-        var stopped = true
-        if target.isEmpty || !stopping.isEmpty {
-            stopped = await stopMusic(in: stopping)
-            // After a failure, a newer choice tries again.
-            if target.isEmpty || (!stopped && needsRegroup) { return stopped }
+        if target.isEmpty {
+            stopping.formUnion(controlled)
+        } else if leaderID == nil, !target.isDisjoint(with: controlled) {
+            stopping.formUnion(controlled.subtracting(target))
         }
+        let stopped = stopping.isEmpty ? true : await stopMusic(in: stopping)
+        guard !target.isEmpty else { return stopped }
         controlled.formUnion(target)
         do {
             guard let entry = rooms.first(where: { target.contains($0.id) }) else {
@@ -365,9 +365,8 @@ final class Remote {
         }
     }
 
-    /// Stops the music in rooms that were cleared or unchecked, and reports whether it did. Otherwise the listener is told,
-    /// and the rooms that may still be playing are checked again unless others were chosen, so that their music can be
-    /// controlled.
+    /// Stops the music in rooms that were cleared or unchecked, and reports whether it did. If not, the listener is told.
+    /// Rooms known to be playing still are then checked again, unless others were chosen, so that they can be controlled.
     private func stopMusic(in stopping: Set<String>) async -> Bool {
         // First of all the songs still being added, since adding them can start the music again.
         var unfinished: SavedItem?
@@ -375,32 +374,43 @@ final class Remote {
             if loading != nil, isRestMissing { unfinished = saved.first { $0.id == starting } }
             stopLoading(quietly: true)
         }
-        do {
-            if let entry = leader ?? rooms.first(where: { stopping.contains($0.id) }) {
-                try await speaker(for: entry).silence(stopping)
-            }
-        } catch {
+        var failure: Error?
+        do { try await silence(stopping) } catch {
+            failure = error
             speakers = [:]
-            if needsRegroup {
-                cleared.formUnion(stopping)
-                return false
-            }
             notice = "Sonos did not confirm that the music stopped. \(error.localizedDescription)"
                 + (unfinished.map { " The rest of “\($0.title)” was not added." } ?? "")
-            if selection.isEmpty {
-                let playing = (error as? StillPlaying)?.rooms ?? stopping
-                selection = playing.intersection(rooms.map(\.id))
-                // Sonos may not say who leads the rooms. Those the app had grouped are taken to be together still.
-                if let found = (error as? StillPlaying)?.leader { leaderID = found } else if !playing.isSubset(of: controlled) { leaderID = nil }
-            }
-            return false
+            // The rooms chosen since may go on with that music.
+            if !selection.isEmpty { return false }
         }
+        let remaining = failure as? NotSilenced
+        if selection.isEmpty { selection = (remaining?.playing ?? []).intersection(rooms.map(\.id)) }
+        controlled = remaining?.playing ?? []
         lastLeaderID = leaderID ?? lastLeaderID
-        leaderID = nil
-        controlled = []
-        nowPlaying = nil
-        groupVolume = nil
-        return true
+        leaderID = remaining?.leader
+        if leaderID == nil {
+            nowPlaying = nil
+            groupVolume = nil
+        }
+        return failure == nil
+    }
+
+    /// Any speaker can silence rooms, so if one does not answer another is asked. If three do not, it is the network.
+    private func silence(_ stopping: Set<String>) async throws {
+        guard rooms.contains(where: { stopping.contains($0.id) }) else { return }
+        let others = rooms.filter { $0.id != leaderID }
+        let asked = [leader].compactMap { $0 } + others.filter { stopping.contains($0.id) } + others.filter { !stopping.contains($0.id) }
+        var failure: Error?
+        for room in asked.prefix(3) {
+            do {
+                return try await speaker(for: room).silence(stopping)
+            } catch let error as NotSilenced {
+                throw error
+            } catch {
+                failure = error
+            }
+        }
+        if let failure { throw failure }
     }
 
     // MARK: Presets
