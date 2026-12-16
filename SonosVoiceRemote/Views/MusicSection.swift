@@ -1,37 +1,31 @@
 import SwiftUI
 
-/// The saved playlists and stations. Tapping one plays it in the chosen rooms.
+/// The saved playlists and stations. Tapping one plays it in the chosen rooms. A playlist's menu plays it in another order.
 struct MusicSection: View {
     @Environment(Remote.self) private var remote
+    @Environment(\.editMode) private var editMode
     @Binding var addingMusic: Bool
 
     var body: some View {
         Section {
             ForEach(remote.saved) { item in
-                Button { remote.play(item) } label: {
-                    HStack(spacing: 12) {
-                        ArtworkTile(kind: item.kind, address: item.artwork, size: 48)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.title).lineLimit(1)
-                            Text(remote.starting == item.id ? remote.loading ?? "Starting…" : item.subtitle)
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 8) {
+                    Button { remote.play(item) } label: { row(item) }.buttonStyle(.plain)
+                    if item.kind == .playlist, editMode?.wrappedValue.isEditing != true {
+                        Menu { playButtons(item) } label: {
+                            Image(systemName: "ellipsis").foregroundStyle(Color.secondary).frame(width: 32, height: 48).contentShape(Rectangle())
                         }
-                        Spacer()
-                        if remote.starting == item.id { ProgressView() }
+                        .accessibilityLabel("Play Order")
                     }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
                 .swipeActions(edge: .leading) {
                     if item.kind == .playlist {
-                        Button("Shuffle", systemImage: "shuffle") { remote.play(item, shuffle: true) }.tint(.indigo)
+                        Button("Shuffle", systemImage: "shuffle") { remote.play(item, order: .shuffled) }.tint(.indigo)
+                        Button("Reverse", systemImage: "arrow.up") { remote.play(item, order: .reversed) }.tint(.teal)
                     }
                 }
                 .contextMenu {
-                    Button("Play", systemImage: "play") { remote.play(item) }
-                    if item.kind == .playlist {
-                        Button("Shuffle", systemImage: "shuffle") { remote.play(item, shuffle: true) }
-                    }
+                    playButtons(item)
                     Button("Remove", systemImage: "trash", role: .destructive) { remote.toggleSaved(item) }
                 }
             }
@@ -50,6 +44,30 @@ struct MusicSection: View {
             if remote.saved.isEmpty {
                 Text("Save playlists and stations here, then tap one to play it in the rooms you chose.")
             }
+        }
+    }
+
+    private func row(_ item: SavedItem) -> some View {
+        let starting = remote.starting == item.id
+        return HStack(spacing: 12) {
+            ArtworkTile(kind: item.kind, address: item.artwork, size: 48)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title).lineLimit(1)
+                Text(starting ? remote.loading ?? "Starting…" : item.subtitle)
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            // A long playlist is still being added for minutes after its music has started.
+            if starting, remote.loading == nil { ProgressView() }
+        }
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder private func playButtons(_ item: SavedItem) -> some View {
+        Button("Play", systemImage: "play") { remote.play(item) }
+        if item.kind == .playlist {
+            Button("Play in Reverse", systemImage: "arrow.up") { remote.play(item, order: .reversed) }
+            Button("Shuffle", systemImage: "shuffle") { remote.play(item, order: .shuffled) }
         }
     }
 }

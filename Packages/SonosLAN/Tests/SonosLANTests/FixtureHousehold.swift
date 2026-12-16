@@ -12,6 +12,8 @@ final class FixtureHousehold {
     var playlists: [String: [String]] = [:]
     /// Song IDs Sonos refuses to add.
     var refusedSongs: Set<String> = []
+    /// Song IDs Sonos adds but cannot play. It passes over them, unless no other song follows in the queue.
+    var unplayableSongs: Set<String> = []
     /// Station IDs Apple Music lacks. Sonos accepts their address and refuses to play them, as real speakers do.
     var missingStations: Set<String> = []
     /// Player IDs of each group. The first one coordinates.
@@ -121,12 +123,37 @@ final class FixturePlayer {
     var groupVolume = 20
     var state = "STOPPED"
     var source = ""
-    /// Song IDs in the queue.
-    var queue: [String] = []
-    /// Titles the queue lists songs under, when not "Song" and the ID.
-    var queueTitles: [String: String] = [:]
+    /// Song IDs in the queue, in the order they were added in.
+    var queue: [String] = [] { didSet { if queue != oldValue { revision += 1 } } }
+    /// Goes up with every change to the queue or the order it is listed in, as its update ID does.
+    private(set) var revision = 1
+    /// The number of the current song, in the order Sonos lists the queue in.
     var track = 0
-    var playMode = "NORMAL"
+    var playMode = "NORMAL" {
+        didSet {
+            let shuffles = playMode.hasPrefix("SHUFFLE")
+            guard shuffles != oldValue.hasPrefix("SHUFFLE") else { return }
+            let current = current
+            shuffledFrom = shuffles ? current ?? 0 : nil
+            select(current)
+            if !queue.isEmpty { revision += 1 }
+        }
+    }
+    /// With shuffle on, the place in `queue` of the song that was current when it came on.
+    private var shuffledFrom: Int?
+    /// The places in `queue` of its songs, in the order Sonos lists and numbers them in. With shuffle on that is not
+    /// the order they were added in: the song that was current when it came on leads, and others are mixed behind it.
+    private var listing: [Int] {
+        guard let shuffledFrom, queue.indices.contains(shuffledFrom) else { return Array(queue.indices) }
+        return [shuffledFrom] + queue.indices.reversed().filter { $0 != shuffledFrom }
+    }
+    /// The place in `queue` of the current song.
+    private var current: Int? { listing.indices.contains(track - 1) ? listing[track - 1] : nil }
+    private func select(_ place: Int?) {
+        if let place, let number = listing.firstIndex(of: place) { track = number + 1 }
+    }
+    /// The songs that play after the current one.
+    var upNext: [String] { listing.dropFirst(track).map { queue[$0] } }
     /// Every action that changed something, in order.
     var log: [String] = []
     /// The address and metadata of everything this player was asked to add or play.
@@ -141,24 +168,25 @@ final class FixturePlayer {
     var faulting: Set<String> = []
     /// Actions this player answers with a fault the first time only.
     var faultingOnce: Set<String> = []
-    /// The opening song ends, and the queue stops, while Sonos adds a playlist.
-    var stopsWhileAddingPlaylist = false
     /// Sonos adds a playlist but its answer never arrives, as when the request runs out of time.
     var losesPlaylistReply = false
     /// Sonos fails to add a playlist, and answers with no SOAP fault.
     var failsPlaylistAdd = false
-    /// The length the current track reports, as H:MM:SS.
-    var trackDuration: String?
-    /// How far into the current track it is, as H:MM:SS.
-    var relTime: String?
-    /// The last time a seek went to, as H:MM:SS.
-    var seekedTime: String?
     /// Sonos's request to add a playlist runs out of time without adding it.
     var timesOutPlaylistAdd = false
-    /// The current song ends, and the transport stops, as the first batch of songs is added.
-    var stopsOnFirstSongBatch = false
+    /// Once `after` songs have been added one at a time, this many requests to add another get no answer. The song
+    /// is added all the same when `lands`.
+    var losesSongReplies: (after: Int, count: Int, lands: Bool)?
+    /// This many requests to play get no answer. The music starts all the same when `lands`.
+    var losesPlayReplies: (count: Int, lands: Bool)?
+    /// How many songs have been added one at a time.
+    private(set) var songsAdded = 0
+    /// Runs after each action, while no other request is handled, to act as another controller would.
+    var afterAction: ((FixturePlayer, String) -> Void)?
     /// Seconds an action takes to answer. Its change happens when it answers.
     var delays: [String: Double] = [:]
+    /// When the request being handled is done. A speaker handles one at a time, so the others wait for it.
+    private var busyUntil = 0.0
 
     /// Reads or changes this player safely while requests run.
     @discardableResult
@@ -181,11 +209,17 @@ final class FixturePlayer {
         delays[action] = seconds
     }
 
-    func delay(for request: URLRequest) -> Double {
+    /// Seconds until this player answers `request`: its own time, after every request that came before it.
+    func wait(for request: URLRequest) -> Double {
         household.lock.lock()
         defer { household.lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
         let header = request.value(forHTTPHeaderField: "SOAPACTION") ?? ""
-        return delays[String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")] ?? 0
+        let own = delays[String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")] ?? 0
+        guard own > 0 || busyUntil > now else { return 0 }
+        // The extra millisecond keeps requests that waited for the same one in order.
+        busyUntil = max(busyUntil, now) + own + 0.001
+        return busyUntil - now
     }
 
     init(id: String, name: String) {
@@ -196,24 +230,47 @@ final class FixturePlayer {
     var location: URL { URL(string: "http://\(host):1400/xml/device_description.xml")! }
     var queueURI: String { "x-rincon-queue:\(id)#0" }
 
-    private static let fault701 = (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>701</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
-    private static let fault800 = (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>800</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+    private static func fault(_ code: Int) -> (Int, String) {
+        (500, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><s:Fault><detail><UPnPError><errorCode>\(code)</errorCode></UPnPError></detail></s:Fault></s:Body></s:Envelope>")
+    }
 
-    func reply(to request: URLRequest) throws -> (Int, String) {
+    /// The address Sonos lists a song under, which for a catalog song is not the one it was added with.
+    private func address(of song: String) -> String {
+        song.hasPrefix("i.") ? "x-sonos-http:librarytrack%3a\(song).mp4?sid=\(household.serviceID)&flags=8232"
+            : "x-sonosapi-hls-static:song%3a\(song)?sid=\(household.serviceID)&flags=8232"
+    }
+
+    /// Adds songs to the queue, and returns the number Sonos answers for the first of them. With shuffle on they are
+    /// listed among the others, and the number says nothing.
+    private func append(_ songs: [String]) -> Int {
+        let current = current, first = queue.count + 1
+        queue += songs
+        select(current)
+        return shuffledFrom == nil ? first : 2
+    }
+
+    /// A change that names a queue revision is refused unless the queue is still at it. Zero names none.
+    private func isStale(_ input: Element) throws -> Bool {
+        let named = try input.number("UpdateID")
+        return named != 0 && named != revision
+    }
+
+    func reply(to request: URLRequest, body: Data?) throws -> (Int, String) {
         household.lock.lock()
         defer { household.lock.unlock() }
         if request.url!.path == location.path {
             household.requests.append("describe")
-            let services = ["AVTransport", "ContentDirectory", "ZoneGroupTopology", "MusicServices", "RenderingControl", "GroupRenderingControl"]
+            let services = ["AVTransport", "ContentDirectory", "ZoneGroupTopology", "MusicServices", "RenderingControl", "GroupRenderingControl", "Queue"]
             let list = services.map { "<service><serviceType>urn:schemas-upnp-org:service:\($0):1</serviceType><controlURL>/\($0)</controlURL></service>" }.joined()
             return (200, "<root><device><deviceType>urn:schemas-upnp-org:device:ZonePlayer:1</deviceType><UDN>uuid:\(id)</UDN><serviceList>\(list)</serviceList></device></root>")
         }
         let header = request.value(forHTTPHeaderField: "SOAPACTION") ?? ""
         let action = String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")
-        let input = try Element.parse(Self.body(of: request)).descendants(action).first!
+        guard let body else { throw SonosError("Missing SOAP request body") }
+        let input = try Element.parse(body).descendants(action).first!
         household.requests.append(action)
-        if faulting.contains(action) { return Self.fault701 }
-        if faultingOnce.remove(action) != nil { return Self.fault701 }
+        if faulting.contains(action) { return Self.fault(701) }
+        if faultingOnce.remove(action) != nil { return Self.fault(701) }
         var output: [(String, String)] = []
         switch action {
         case "GetZoneGroupState": output = [("ZoneGroupState", household.topology)]
@@ -221,13 +278,12 @@ final class FixturePlayer {
             output = [("AvailableServiceDescriptorList", "<Services><Service Id=\"\(household.serviceID)\" Name=\"Apple Music\"/><Service Id=\"9\" Name=\"Spotify\"/></Services>")]
         case "Browse" where try input.value("ObjectID") == "Q:0":
             let start = try input.number("StartingIndex")
-            let page = queue.indices.contains(start) ? Array(queue[start..<min(queue.count, start + (try input.number("RequestedCount")))]) : []
+            let page = listing.dropFirst(start).prefix(try input.number("RequestedCount")).map { queue[$0] }
             let items = page.enumerated().map { index, song in
-                let key = song.hasPrefix("i.") ? "librarytrack%3a\(song)" : "song%3a\(song)"
-                return "<item id=\"Q:0/\(start + index + 1)\"><res>x-sonos-http:\(key).mp4?sid=\(household.serviceID)&amp;flags=8232</res><dc:title>\(Element.escaped(queueTitles[song] ?? "Song \(song)"))</dc:title></item>"
+                "<item id=\"Q:0/\(start + index + 1)\"><res>\(Element.escaped(address(of: song)))</res><dc:title>Song \(song)</dc:title></item>"
             }.joined()
             output = [("Result", "<DIDL-Lite xmlns:dc=\"urn:dc\">\(items)</DIDL-Lite>"), ("NumberReturned", String(page.count)),
-                      ("TotalMatches", String(queue.count)), ("UpdateID", "1")]
+                      ("TotalMatches", String(queue.count)), ("UpdateID", String(revision))]
         case "Browse":
             guard try input.value("ObjectID") == "FV:2" else { throw SonosError("Unexpected directory") }
             let items = household.favorites.enumerated().map { index, favorite in
@@ -238,22 +294,17 @@ final class FixturePlayer {
         case "GetTransportInfo": output = [("CurrentTransportState", state)]
         case "GetMediaInfo": output = [("CurrentURI", source), ("CurrentURIMetaData", requested.last { $0.uri == source }?.metadata ?? "")]
         case "GetPositionInfo":
-            let song = queue.indices.contains(track - 1) && source == queueURI ? queue[track - 1] : nil
+            let song = source == queueURI ? current.map { queue[$0] } : nil
             let metadata = streamMetadata ?? song.map { "<DIDL-Lite xmlns:dc=\"urn:dc\" xmlns:upnp=\"urn:upnp\"><item><dc:title>Song \($0)</dc:title><dc:creator>Artist \($0)</dc:creator><upnp:albumArtURI>/getaa?u=\($0)</upnp:albumArtURI></item></DIDL-Lite>" } ?? ""
-            let trackURI = streamTrack ?? song.map { "x-sonos-http:song%3a\($0).mp4?sid=\(household.serviceID)" } ?? ""
-            output = [("Track", String(track)), ("TrackURI", trackURI), ("TrackMetaData", metadata)]
-            if let trackDuration { output.append(("TrackDuration", trackDuration)) }
-            if let relTime { output.append(("RelTime", relTime)) }
+            output = [("Track", String(track)), ("TrackURI", streamTrack ?? song.map(address(of:)) ?? ""), ("TrackMetaData", metadata)]
         case "AddURIToQueue":
             let uri = try input.value("EnqueuedURI")
             requested.append((uri, try input.value("EnqueuedURIMetaData")))
             guard uri.hasPrefix("x-rincon-cpcontainer:"), let id = uri.components(separatedBy: "%3a").last?.components(separatedBy: "?").first,
-                  let songs = household.playlists[id] else { return Self.fault800 }
+                  let songs = household.playlists[id] else { return Self.fault(800) }
             if failsPlaylistAdd { return (500, "") }
             if timesOutPlaylistAdd { throw URLError(.timedOut) }
-            if stopsWhileAddingPlaylist { state = "STOPPED"; track = 1 }
-            let first = queue.count + 1
-            queue += songs
+            let first = append(songs)
             log.append(action)
             if losesPlaylistReply { throw URLError(.timedOut) }
             output = [("FirstTrackNumberEnqueued", String(first)), ("NumTracksAdded", String(songs.count)), ("NewQueueLength", String(queue.count))]
@@ -263,21 +314,45 @@ final class FixturePlayer {
             guard (1...16).contains(uris.count), try input.number("NumberOfURIs") == uris.count, metadata.count == uris.count else {
                 throw SonosError("Invalid song batch")
             }
+            guard try !isStale(input) else { return Self.fault(1028) }
             batchSizes.append(uris.count)
-            if stopsOnFirstSongBatch { stopsOnFirstSongBatch = false; state = "STOPPED" }
             let songs = uris.map { $0.components(separatedBy: "%3a")[1].components(separatedBy: ".mp4")[0] }
-            if !household.refusedSongs.isDisjoint(with: songs) { return Self.fault800 }
+            if !household.refusedSongs.isDisjoint(with: songs) { return Self.fault(800) }
+            let lost = losesSongReplies.flatMap { songsAdded >= $0.after && $0.count > 0 ? $0 : nil }
+            if lost != nil { losesSongReplies!.count -= 1 }
+            if lost?.lands == false { throw URLError(.networkConnectionLost) }
             for uri in uris { requested.append((uri, "")) }
-            let first = queue.count + 1
-            queue += songs
+            let first = append(songs)
+            songsAdded += songs.count
             log.append(action)
-            output = [("FirstTrackNumberEnqueued", String(first)), ("NumTracksAdded", String(songs.count)), ("NewQueueLength", String(queue.count)), ("NewUpdateID", "2")]
-        case "RemoveTrackRangeFromQueue":
+            if lost != nil { throw URLError(.networkConnectionLost) }
+            output = [("FirstTrackNumberEnqueued", String(first)), ("NumTracksAdded", String(songs.count)), ("NewQueueLength", String(queue.count)), ("NewUpdateID", String(revision))]
+        case "ReorderTracks":
+            guard shuffledFrom == nil else { throw SonosError("Unexpected move with shuffle on") }
+            guard try !isStale(input) else { return Self.fault(1028) }
             let start = try input.number("StartingIndex") - 1
             let count = try input.number("NumberOfTracks")
-            queue.removeSubrange(start..<(start + count))
+            let before = try input.number("InsertBefore") - 1
+            var order = Array(queue.indices)
+            let moving = Array(order[start..<(start + count)])
+            order.removeSubrange(start..<(start + count))
+            order.insert(contentsOf: moving, at: before > start ? before - count : before)
+            // Sonos keeps playing the same song wherever it goes.
+            if let playing = order.firstIndex(of: track - 1) { track = playing + 1 }
+            queue = order.map { queue[$0] }
+            log.append(action)
+            output = [("NewUpdateID", String(revision))]
+        case "RemoveTrackRangeFromQueue":
+            guard try !isStale(input) else { return Self.fault(1028) }
+            let start = try input.number("StartingIndex") - 1
+            let count = try input.number("NumberOfTracks")
+            let gone = Set(listing[start..<(start + count)])
+            let kept = queue.indices.filter { !gone.contains($0) }
             // Sonos keeps playing the same song when songs before it go.
-            if source == queueURI, start + count < track { track -= count }
+            let playing = source == queueURI ? current.flatMap { kept.firstIndex(of: $0) } : nil
+            shuffledFrom = shuffledFrom.map { kept.firstIndex(of: $0) ?? 0 }
+            queue = kept.map { queue[$0] }
+            select(playing)
             log.append(action)
         case "SetAVTransportURI":
             let uri = try input.value("CurrentURI")
@@ -292,18 +367,26 @@ final class FixturePlayer {
         case "BecomeCoordinatorOfStandaloneGroup":
             household.detach(id)
             log.append(action)
-        case "SetPlayMode": playMode = try input.value("NewPlayMode"); log.append(action)
+        case "SetPlayMode":
+            // A station has no play mode. Sonos accepts one all the same, and the queue keeps its own.
+            if source == queueURI { playMode = try input.value("NewPlayMode") }
+            log.append(action)
         case "Seek":
-            switch try input.value("Unit") {
-            case "TRACK_NR": track = try input.number("Target")
-            case "REL_TIME": seekedTime = try input.value("Target")
-            default: throw SonosError("Unexpected seek")
-            }
+            guard try input.value("Unit") == "TRACK_NR" else { throw SonosError("Unexpected seek") }
+            track = try input.number("Target")
             log.append(action)
         case "Play":
-            if household.missingStations.contains(where: { source.contains("radio%3a\($0)?") }) { return Self.fault701 }
+            let lost = losesPlayReplies.flatMap { $0.count > 0 ? $0 : nil }
+            if lost != nil { losesPlayReplies!.count -= 1 }
+            if lost?.lands == false { throw URLError(.networkConnectionLost) }
+            if household.missingStations.contains(where: { source.contains("radio%3a\($0)?") }) { return Self.fault(701) }
             state = "PLAYING"
+            if source == queueURI {
+                while let current, household.unplayableSongs.contains(queue[current]), track < queue.count { track += 1 }
+                if let current, household.unplayableSongs.contains(queue[current]) { state = "STOPPED" }
+            }
             log.append(action)
+            if lost != nil { throw URLError(.networkConnectionLost) }
         case "Pause": state = "PAUSED_PLAYBACK"; log.append(action)
         case "Next": track += 1; log.append(action)
         case "Previous": track -= 1; log.append(action)
@@ -316,13 +399,14 @@ final class FixturePlayer {
         case "SetGroupMute": groupMuted = try input.value("DesiredMute") == "1"; log.append(action)
         default: throw SonosError("Unexpected action \(action)")
         }
+        afterAction?(self, action)
         let fields = output.map { "<\($0.0)>\(Element.escaped($0.1))</\($0.0)>" }.joined()
         return (200, "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\"><s:Body><\(action)Response>\(fields)</\(action)Response></s:Body></s:Envelope>")
     }
 
-    private static func body(of request: URLRequest) throws -> Data {
+    fileprivate static func body(of request: URLRequest) -> Data? {
         if let data = request.httpBody { return data }
-        guard let stream = request.httpBodyStream else { throw SonosError("Missing SOAP request body") }
+        guard let stream = request.httpBodyStream else { return nil }
         stream.open()
         defer { stream.close() }
         var data = Data()
@@ -352,34 +436,40 @@ private final class StubProtocol: URLProtocol {
         Self.lock.lock()
         let player = Self.players[request.url!.host!]
         Self.lock.unlock()
-        guard let player else { return client!.urlProtocol(self, didFailWithError: SonosError("Unregistered fixture")) }
-        let delay = player.delay(for: request)
-        guard delay > 0 else { return answer(player) }
-        // URLProtocol answers on the thread that started loading, and not once stopped.
-        delayed = player
+        // A request can outlast the test that made it. The household is kept for as long as one is open.
+        guard let player, let household = player.household else {
+            return client!.urlProtocol(self, didFailWithError: SonosError("Unregistered fixture"))
+        }
+        let request = request, body = FixturePlayer.body(of: request)
+        let wait = player.wait(for: request)
+        guard wait > 0 else { return answer(Result { try player.reply(to: request, body: body) }) }
         let thread = Thread.current
-        DispatchQueue.global().asyncAfter(deadline: .now() + delay) {
-            self.perform(#selector(self.answerDelayed), on: thread, with: nil, waitUntilDone: false)
+        DispatchQueue.global().asyncAfter(deadline: .now() + wait) {
+            // A speaker finishes what it was asked even when the one who asked has stopped waiting.
+            self.late = withExtendedLifetime(household) { Result { try player.reply(to: request, body: body) } }
+            // URLProtocol answers on the thread that started loading, and not once stopped.
+            self.perform(#selector(self.answerLate), on: thread, with: nil, waitUntilDone: false)
         }
     }
 
     private var stopped = false
-    private var delayed: FixturePlayer?
+    private var late: Result<(Int, String), Error>?
 
-    @objc private func answerDelayed() {
+    @objc private func answerLate() {
         Self.lock.lock()
         let stopped = self.stopped
         Self.lock.unlock()
-        if !stopped, let delayed { answer(delayed) }
+        if !stopped, let late { answer(late) }
     }
 
-    private func answer(_ player: FixturePlayer) {
-        do {
-            let (code, body) = try player.reply(to: request)
+    private func answer(_ reply: Result<(Int, String), Error>) {
+        switch reply {
+        case .success(let (code, body)):
             client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil)!, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(body.utf8))
             client?.urlProtocolDidFinishLoading(self)
-        } catch { client?.urlProtocol(self, didFailWithError: error) }
+        case .failure(let error): client?.urlProtocol(self, didFailWithError: error)
+        }
     }
     override func stopLoading() {
         Self.lock.lock()

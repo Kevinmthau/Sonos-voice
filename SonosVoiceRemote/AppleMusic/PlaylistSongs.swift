@@ -5,8 +5,8 @@ import SonosLAN
 
 /// Reads from Apple Music what Sonos needs to address a playlist: the IDs it is known by, and its songs.
 ///
-/// Sonos opens most playlists from an ID alone. It refuses some personal playlists, and the app then reads
-/// the songs here and adds them to the speaker one at a time.
+/// Sonos opens most playlists from an ID alone. The songs of a long playlist, and of one Sonos refuses, are read here,
+/// and the app adds them to the speaker one at a time.
 enum PlaylistSongs {
     /// Every ID a playlist is known by. A playlist in a personal library can have a library ID (`p.`),
     /// and a shared ID (`pl.`) that also resolves for other Apple Accounts.

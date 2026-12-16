@@ -10,7 +10,7 @@ The app talks to the speakers directly over Wi-Fi. The speakers stream the music
 2. Under **Rooms**, check the rooms to play in. Checked rooms play together. Checking a room adds it to what is playing, and unchecking a room stops the music there.
 3. Tap **Save as Preset** to keep the checked rooms under a name, with or without their volumes. Tap a preset to choose its rooms again. Touch and hold a preset to rename or delete it.
 4. Under **Music**, tap **Add from Apple Music** and allow access. Tap your playlists, recently played items or search results to save them.
-5. Tap a saved playlist or station to play it in the checked rooms. Swipe a playlist right, or touch and hold it, to shuffle it. Swipe left to remove an item, and tap **Edit** to reorder the list.
+5. Tap a saved playlist or station to play it in the checked rooms. Tap **⋯** next to a playlist to play it in reverse or shuffled; swiping it right offers the same. Swipe left to remove an item, and tap **Edit** to reorder the list.
 
 A playlist replaces the queue of the checked rooms. A station leaves the queue as it was.
 
@@ -24,7 +24,13 @@ If the app finds no speakers, enter the IP address of one speaker when asked. Th
 
 ## How playback works
 
-The app asks Sonos to open a playlist by its Apple Music ID. Sonos refuses some personal playlists. The app then reads the playlist's songs from Apple Music and adds them to the speaker itself. Playback starts after the first few songs, so keep the app open until the rest are added. Songs that have left Apple Music are left out, and the app names them.
+The app asks Sonos to open a playlist of up to 200 songs by its Apple Music ID. Sonos adds it in one request and can shuffle it. It cannot play in reverse, so the app starts the last song and moves the others into reverse order behind it.
+
+A speaker answers nothing while it adds a playlist: 10 to 16 ms a song, measured on real speakers, so half a minute for two thousand songs in which it cannot play, pause or change its volume. The app therefore adds a longer playlist itself, one song at a time in the order chosen. The music starts with the first song, the speaker stays responsive, and each song takes a quarter to half a second. The playlist's row shows how many songs are ready. A minute of adding gives several hours of music. Once the app leaves the screen or the iPhone locks, iOS lets it go on for about half a minute. Adding continues when the app returns, unless iOS has closed the app or someone has put other music in the queue by then.
+
+The app adds the songs itself too when Sonos refuses a playlist, as it does some personal ones. It leaves a long playlist to Sonos after all when Apple Music cannot identify more than a tenth of its songs, such as ones you uploaded, since Sonos may still find them. Songs that have left Apple Music are left out. The app names them, unless they are only one or two in a hundred of a long playlist.
+
+To start a long playlist at once, the app reads its songs from Apple Music when the app opens and when the playlist is saved, and keeps the list on the iPhone. If a new list takes more than three seconds to come, the playlist starts from the one kept, which may lack the songs added last.
 
 Apple Music browsing and search use MusicKit. Enable the MusicKit App Service on the App ID `com.kevinthau.SonosVoiceRemote`. [Apple developer token setup](https://developer.apple.com/documentation/musickit/using-automatic-token-generation-for-apple-music-api)
 
@@ -34,7 +40,7 @@ Apple Music browsing and search use MusicKit. Enable the MusicKit App Service on
 | --- | --- |
 | `Packages/SonosLAN` | Finds speakers, groups rooms, sets volume, and plays Apple Music playlists and stations over the speakers' local UPnP interface |
 | `SonosVoiceRemote/Model` | `Remote`, the state behind the screen: rooms, presets, saved music and what is playing |
-| `SonosVoiceRemote/AppleMusic` | Browsing and search with MusicKit, and reading a playlist's songs |
+| `SonosVoiceRemote/AppleMusic` | Browsing and search with MusicKit, and reading and keeping the songs of saved playlists |
 | `SonosVoiceRemote/Views` | The screen and the Add Music sheet |
 
 Xcode builds every file in `SonosVoiceRemote` and `SonosVoiceRemoteTests` automatically, so new files need no project changes.
@@ -52,7 +58,7 @@ Both suites run against simulated speakers. To see the screen with sample rooms 
 
 ```sh
 swift run --package-path Packages/SonosLAN sonos-probe rooms
-swift run --package-path Packages/SonosLAN sonos-probe playlist --room Office --id pl.0cb63941a27a478c9bfd0c0615e0ddbe
+swift run --package-path Packages/SonosLAN sonos-probe playlist --room Office --id pl.0cb63941a27a478c9bfd0c0615e0ddbe --reverse
 swift run --package-path Packages/SonosLAN sonos-probe station-trial --room Gallery --id ra.268443131
 ```
 

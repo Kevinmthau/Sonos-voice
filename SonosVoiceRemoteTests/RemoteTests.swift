@@ -5,18 +5,30 @@ import XCTest
 @MainActor
 final class RemoteTests: XCTestCase {
     private var defaults: UserDefaults!
+    private var songFile: URL!
 
-    override func setUp() {
-        defaults = UserDefaults(suiteName: "RemoteTests." + UUID().uuidString)
+    override func setUp() { startAfresh() }
+
+    /// Gives the remotes made from here on nothing to remember.
+    private func startAfresh() {
+        let name = "RemoteTests." + UUID().uuidString
+        defaults = UserDefaults(suiteName: name)
+        songFile = .temporaryDirectory.appending(path: name + ".json")
     }
 
-    /// A remote that finds the simulated household the way the app finds real speakers.
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: songFile)
+    }
+
+    /// A remote that finds the simulated household the way the app finds real speakers. It cannot read Apple Music.
     private func remote(_ home: FixtureHousehold) -> Remote {
         let session = home.session()
         let seed = home.players[0].location
-        return Remote(defaults: defaults, session: session) { _ in
+        let remote = Remote(defaults: defaults, session: session, lists: SongLists(file: songFile, patience: .milliseconds(50))) { _ in
             try await Speaker.connect(seed, session: session).groups()
         }
+        remote.songs = { _ in throw SonosError("Apple Music is not available.") }
+        return remote
     }
 
     private func room(_ name: String, _ remote: Remote) -> RoomMember { remote.rooms.first { $0.name == name }! }
@@ -246,10 +258,7 @@ final class RemoteTests: XCTestCase {
         await remote.refresh()
         remote.toggle(room("Kitchen", remote))
         let office = room("Office", remote)
-        let kitchen = home["Kitchen"]
         remote.songs = { [weak remote] _ in
-            // The rooms change once the speaker has been asked for the playlist.
-            for _ in 0..<400 where !kitchen.wasAsked { try await Task.sleep(for: .milliseconds(5)) }
             guard let remote else { throw CancellationError() }
             await MainActor.run {
                 remote.toggle(office)
@@ -261,9 +270,7 @@ final class RemoteTests: XCTestCase {
         await remote.finishStarting()
         await remote.settle()
 
-        XCTAssertFalse(home["Kitchen"].requested.isEmpty)
-        XCTAssertTrue(home["Kitchen"].batchSizes.isEmpty)
-        XCTAssertTrue(home.players.allSatisfy { $0.log.isEmpty && $0.queue.isEmpty })
+        XCTAssertTrue(home.players.allSatisfy { $0.requested.isEmpty && $0.log.isEmpty && $0.queue.isEmpty })
         XCTAssertNil(remote.starting)
         XCTAssertNil(remote.notice)
     }
@@ -339,6 +346,269 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(remote.notice, "Sonos could not open “Jazz” (error 800). The app then tried to add its songs one at a time, which also failed: Apple Music no longer has this playlist.")
         XCTAssertNil(remote.starting)
         XCTAssertEqual(home["Kitchen"].state, "STOPPED")
+    }
+
+    // MARK: Long playlists
+
+    /// More songs than Sonos is asked to add in one request.
+    private let long = (1000..<(1010 + Speaker.wholePlaylistLimit)).map(String.init)
+
+    private nonisolated static func tracks(_ ids: [String]) -> [ApplePlaylistTrack] {
+        ids.map { ApplePlaylistTrack(identifiers: [$0], title: "Song \($0)") }
+    }
+
+    /// A remote playing in the kitchen that has `songs` to play Jazz from.
+    private func remoteInTheKitchen(_ home: FixtureHousehold, songs: [String]) async -> Remote {
+        let remote = remote(home)
+        remote.songs = { _ in Self.tracks(songs) }
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        return remote
+    }
+
+    /// Waits for `condition`, for five seconds at most.
+    private func wait(for condition: () -> Bool, line: UInt = #line) async {
+        for _ in 0..<1000 where !condition() { try? await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(condition(), line: line)
+    }
+
+    func testALongPlaylistPlaysWhileItsOtherSongsAreAdded() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        kitchen.delays["AddMultipleURIsToQueue"] = 0.005
+        let remote = await remoteInTheKitchen(home, songs: long)
+
+        remote.play(playlist, order: .reversed)
+        XCTAssertNil(remote.loading)
+        await wait { remote.nowPlaying?.title == "Song \(long.last!)" }
+        XCTAssertEqual(remote.starting, playlist.id)
+        XCTAssertTrue(remote.loading?.hasPrefix("Playing · ") == true && remote.loading?.hasSuffix(" of 210 ready") == true, remote.loading ?? "nil")
+        await remote.finishStarting()
+
+        XCTAssertEqual(kitchen.queue, long.reversed())
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.loading)
+        XCTAssertNil(remote.notice)
+    }
+
+    func testAShortPlaylistPlaysInTheOrderChosen() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["pl.jazz"] = ["1", "2", "3"]
+        let remote = await remoteInTheKitchen(home, songs: ["1", "2", "3"])
+        remote.play(playlist, order: .reversed)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].queue, ["3", "2", "1"])
+        XCTAssertEqual(remote.nowPlaying?.title, "Song 3")
+        remote.play(playlist, order: .shuffled)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].playMode, "SHUFFLE_NOREPEAT")
+        remote.play(playlist)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].queue, ["1", "2", "3"])
+        XCTAssertEqual(home["Kitchen"].playMode, "NORMAL")
+        XCTAssertNil(remote.notice)
+    }
+
+    func testAFewSongsMissingFromALongPlaylistAreNoNews() async {
+        for (missing, isNews) in [(3, false), (9, true)] {
+            startAfresh()
+            let home = FixtureHousehold([["Kitchen"]])
+            let remote = await remoteInTheKitchen(home, songs: long)
+            let songs = Self.tracks(long)
+            remote.songs = { _ in songs + (0..<missing).map { ApplePlaylistTrack(identifiers: [], title: "Gone \($0)") } }
+            remote.play(playlist)
+            await remote.finishStarting()
+            XCTAssertEqual(home["Kitchen"].queue, long)
+            XCTAssertEqual(remote.notice != nil, isNews, remote.notice ?? "nil")
+        }
+    }
+
+    func testUncheckingRoomsWhileSongsAreAddedStopsAdding() async {
+        let left = "The rest of “Jazz” was not added, because the room it was playing in left the group."
+        // The room's queue empties as it leaves. When the speakers are slow to report the group, that shows first.
+        for (layout, reading, message) in [([["Kitchen"]], 0, nil), ([["Kitchen", "Office"]], 0, left), ([["Kitchen", "Office"]], 0.1, left)]
+            as [([[String]], Double, String?)] {
+            startAfresh()
+            let home = FixtureHousehold(layout)
+            let kitchen = home["Kitchen"]
+            kitchen.delays["AddMultipleURIsToQueue"] = 0.01
+            let remote = remote(home)
+            remote.songs = { [long] _ in Self.tracks(long) }
+            await remote.refresh()
+            for room in remote.rooms { remote.toggle(room) }
+            await remote.settle()
+            remote.toggleSaved(playlist)
+            remote.play(playlist)
+            await wait { remote.loading != nil }
+
+            // The leader goes. Without another room, its music just stops.
+            for player in home.players { player.setDelay(reading, for: "GetZoneGroupState") }
+            remote.toggle(room("Kitchen", remote))
+            await remote.settle()
+            await wait { remote.starting == nil }
+
+            let added = kitchen.update { $0.songsAdded }
+            XCTAssertLessThan(added, long.count)
+            XCTAssertEqual(remote.notice, message)
+            XCTAssertNil(remote.loading)
+        }
+    }
+
+    func testSaysTheGroupChangedWhenAnotherAppRegroupsTheLeaderBeforeTheMusic() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let remote = remote(home)
+        await remote.refresh()
+        let kitchen = room("Kitchen", remote), office = room("Office", remote)
+        let session = home.session()
+        remote.toggle(kitchen)
+        remote.songs = { [weak remote, long] _ in
+            try await Speaker.connect(kitchen.location, session: session).join(coordinator: office)
+            await remote?.refresh()
+            return Self.tracks(long)
+        }
+        remote.play(playlist)
+        await remote.finishStarting()
+        XCTAssertEqual(remote.notice, "The Sonos group changed. Check the rooms and try again.")
+        XCTAssertNil(remote.starting)
+        XCTAssertTrue(home.players.allSatisfy { $0.requested.isEmpty })
+    }
+
+    func testStopsAddingSongsWhenAnotherAppRegroupsTheLeader() async throws {
+        for joins in [false, true] {
+            startAfresh()
+            let home = FixtureHousehold([["Kitchen", "Office"], ["Patio"]])
+            let kitchen = home["Kitchen"]
+            kitchen.delays["AddMultipleURIsToQueue"] = 0.01
+            let remote = remote(home)
+            remote.songs = { [long] _ in Self.tracks(long) }
+            await remote.refresh()
+            let patio = room("Patio", remote)
+            remote.toggle(room("Kitchen", remote))
+            remote.toggle(room("Office", remote))
+            await remote.settle()
+            remote.toggleSaved(playlist)
+            remote.play(playlist)
+            await wait { remote.loading != nil }
+
+            let speaker = try await home.speaker("Kitchen")
+            if joins { try await speaker.join(coordinator: patio) } else { try await speaker.leaveGroup() }
+            await remote.refresh()
+            await wait { remote.starting == nil }
+
+            let added = kitchen.update { $0.songsAdded }
+            XCTAssertLessThan(added, long.count, "joins: \(joins)")
+            // The listener did that elsewhere, and needs no telling.
+            XCTAssertNil(remote.notice, "joins: \(joins)")
+        }
+    }
+
+    // MARK: Song lists
+
+    /// Counts how often a playlist's songs are read, and answers with what it is set to.
+    private final class Library: @unchecked Sendable {
+        private let lock = NSLock()
+        private var reads: [String] = []
+        private var answer: [ApplePlaylistTrack] = []
+        private var delay = Duration.zero
+        var read: [String] { lock.withLock { reads } }
+        func set(_ ids: [String], delay: Duration = .zero) { lock.withLock { answer = RemoteTests.tracks(ids); self.delay = delay } }
+        @Sendable func songs(_ item: SavedItem) async throws -> [ApplePlaylistTrack] {
+            let (songs, delay) = lock.withLock { reads.append(item.id); return (answer, self.delay) }
+            try await Task.sleep(for: delay)
+            return songs
+        }
+    }
+
+    private func titles(_ lists: SongLists, _ library: Library) async throws -> [String] {
+        try await lists.songs(of: playlist, read: library.songs).map(\.title)
+    }
+
+    func testAShortPlaylistStartsWithoutWaitingForItsSongs() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["pl.jazz"] = ["1", "2", "3"]
+        let library = Library()
+        library.set(["1", "2", "3"])
+        let remote = await remoteInTheKitchen(home, songs: [])
+        remote.songs = library.songs
+        remote.play(playlist)
+        await remote.finishStarting()
+        XCTAssertEqual(library.read.count, 1)
+
+        // Its length is known now, so Sonos is asked at once.
+        library.set(["1", "2", "3"], delay: .seconds(30))
+        remote.play(playlist, order: .reversed)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].queue, ["3", "2", "1"])
+        XCTAssertEqual(library.read.count, 1)
+        XCTAssertNil(remote.notice)
+    }
+
+    func testTheLengthSonosFindsIsKeptWhenSongsCannotBeRead() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["pl.jazz"] = ["1", "2", "3"]
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.play(playlist)
+        await remote.finishStarting()
+        let lists = SongLists(file: songFile)
+        let length = await lists.length(of: playlist)
+        XCTAssertEqual(length, 3)
+        // It is no list to play from.
+        let library = Library()
+        library.set(["1", "2"])
+        let songs = try? await titles(lists, library)
+        XCTAssertEqual(songs, ["Song 1", "Song 2"])
+    }
+
+    func testSongListsAreReadAheadAndKept() async throws {
+        let library = Library()
+        library.set(long)
+        let expected = Self.tracks(long).map(\.title)
+        let lists = SongLists(file: songFile, patience: .milliseconds(50))
+        await lists.refresh([playlist], read: library.songs)
+        let first = try await titles(lists, library)
+        XCTAssertEqual(first, expected)
+        // Read once: a list this new is not read again, not even after the app has been closed.
+        let later = SongLists(file: songFile, patience: .milliseconds(50))
+        await later.refresh([playlist], read: library.songs)
+        let second = try await titles(later, library)
+        XCTAssertEqual(second, expected)
+        XCTAssertEqual(library.read, [playlist.id])
+
+        // A playlist no longer saved is forgotten.
+        await later.refresh([], read: library.songs)
+        _ = try await titles(later, library)
+        XCTAssertEqual(library.read, [playlist.id, playlist.id])
+    }
+
+    func testAnOldSongListIsPlayedOnlyWhenTheNewOneIsSlowToCome() async throws {
+        let library = Library()
+        library.set(long)
+        func keepAnOldList() async throws {
+            await SongLists(file: songFile).refresh([playlist], read: library.songs)
+            // Dates are stored as seconds. An hour earlier will do.
+            let text = try String(contentsOf: songFile, encoding: .utf8)
+            let old = try XCTUnwrap(text.firstMatch(of: /"read":(\d+)/))
+            try text.replacingOccurrences(of: "\"read\":\(old.1)", with: "\"read\":\(Int(old.1)! - 3600)").write(to: songFile, atomically: true, encoding: .utf8)
+        }
+        try await keepAnOldList()
+        library.set(long + ["9999"])
+        let prompt = try await titles(SongLists(file: songFile, patience: .seconds(5)), library)
+        XCTAssertEqual(prompt.last, "Song 9999")
+
+        try? FileManager.default.removeItem(at: songFile)
+        library.set(long)
+        try await keepAnOldList()
+        library.set(long + ["9999"], delay: .milliseconds(300))
+        let lists = SongLists(file: songFile, patience: .milliseconds(20))
+        let slow = try await titles(lists, library)
+        XCTAssertEqual(slow.last, "Song \(long.last!)")
+        // The new list is there for the next start.
+        try await Task.sleep(for: .milliseconds(500))
+        let next = try await titles(lists, library)
+        XCTAssertEqual(next.last, "Song 9999")
     }
 
     // MARK: Stations made from songs
