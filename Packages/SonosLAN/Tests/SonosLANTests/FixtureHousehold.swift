@@ -177,6 +177,8 @@ final class FixturePlayer {
     /// Once `after` songs have been added one at a time, this many requests to add another get no answer. The song
     /// is added all the same when `lands`.
     var losesSongReplies: (after: Int, count: Int, lands: Bool)?
+    /// This many requests to play get no answer. The music starts all the same when `lands`.
+    var losesPlayReplies: (count: Int, lands: Bool)?
     /// How many songs have been added one at a time.
     private(set) var songsAdded = 0
     /// Runs after each action, while no other request is handled, to act as another controller would.
@@ -374,6 +376,9 @@ final class FixturePlayer {
             track = try input.number("Target")
             log.append(action)
         case "Play":
+            let lost = losesPlayReplies.flatMap { $0.count > 0 ? $0 : nil }
+            if lost != nil { losesPlayReplies!.count -= 1 }
+            if lost?.lands == false { throw URLError(.networkConnectionLost) }
             if household.missingStations.contains(where: { source.contains("radio%3a\($0)?") }) { return Self.fault(701) }
             state = "PLAYING"
             if source == queueURI {
@@ -381,6 +386,7 @@ final class FixturePlayer {
                 if let current, household.unplayableSongs.contains(queue[current]) { state = "STOPPED" }
             }
             log.append(action)
+            if lost != nil { throw URLError(.networkConnectionLost) }
         case "Pause": state = "PAUSED_PLAYBACK"; log.append(action)
         case "Next": track += 1; log.append(action)
         case "Previous": track -= 1; log.append(action)

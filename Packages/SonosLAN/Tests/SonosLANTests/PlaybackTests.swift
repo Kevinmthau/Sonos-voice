@@ -167,7 +167,45 @@ final class PlaybackTests: XCTestCase {
         }
     }
 
+    func testReverseGoesOnWhenSonosCannotPlayTheLastSong() async throws {
+        // The last song is alone at the end of the queue when it is asked for, so there is none to go on to yet.
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["pl.abc123"] = ["10", "11", "12", "13"]
+        home.unplayableSongs = ["13"]
+        let kitchen = home["Kitchen"]
+        let result = try await Speaker.$playCheckInterval.withValue(.milliseconds(1)) {
+            try await home.speaker("Kitchen").playApplePlaylist([catalog], title: "Jazz", order: .reversed)
+        }
+        XCTAssertEqual(result.added, 4)
+        XCTAssertEqual(kitchen.queue, ["13", "12", "11", "10"])
+        XCTAssertEqual(kitchen.state, "PLAYING")
+        XCTAssertEqual(kitchen.upNext, ["11", "10"])
+    }
+
     func testLeavesAQueueSomeoneElseMadeWhileItWasTurnedAround() async throws {
+        // Before the first song has moved, or after a few have.
+        let theirs = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"]
+        for (action, count, queue) in [("Play", 1, Array(theirs.prefix(4))), ("ReorderTracks", 3, theirs)] {
+            let home = FixtureHousehold([["Kitchen"]])
+            home.playlists["pl.abc123"] = (10..<20).map(String.init)
+            let kitchen = home["Kitchen"]
+            var seen = 0
+            kitchen.afterAction = { player, done in
+                guard done == action else { return }
+                seen += 1
+                if seen == count { player.queue = queue }
+            }
+            do {
+                try await home.speaker("Kitchen").playApplePlaylist([catalog], title: "Jazz", order: .reversed)
+                XCTFail("Moved songs in a queue it did not make")
+            } catch {
+                XCTAssertTrue(error is CancellationError, error.localizedDescription)
+            }
+            XCTAssertEqual(kitchen.queue, queue)
+        }
+    }
+
+    func testSaysWhenAChangedQueueIsNotTurnedAround() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         home.playlists["pl.abc123"] = (10..<20).map(String.init)
         let kitchen = home["Kitchen"]
@@ -175,15 +213,14 @@ final class PlaybackTests: XCTestCase {
         kitchen.afterAction = { player, action in
             guard action == "ReorderTracks" else { return }
             moves += 1
-            if moves == 3 { player.queue = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"] }
+            if moves == 3 { player.queue.removeFirst() }
         }
         do {
             try await home.speaker("Kitchen").playApplePlaylist([catalog], title: "Jazz", order: .reversed)
-            XCTFail("Moved songs in a queue it did not make")
+            XCTFail("Expected an error")
         } catch {
             XCTAssertEqual(error.localizedDescription, "“Jazz” is playing from its last song, but Sonos did not put all the others in reverse order. Try playing it again.")
         }
-        XCTAssertEqual(kitchen.queue, ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"])
     }
 
     func testAddsSongsOneAtATimeWhenSonosRefusesThePlaylist() async throws {
@@ -395,6 +432,126 @@ final class PlaybackTests: XCTestCase {
         }
         XCTAssertEqual(kitchen.queue, Array(long.prefix(3)))
         XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
+    func testASongWhoseAnswerIsLostWithShuffleOnIsInTheQueueOnce() async throws {
+        // With shuffle on, Sonos lists a new song among the others and not at the end.
+        for lands in [true, false] {
+            let home = FixtureHousehold([["Kitchen"]])
+            let kitchen = home["Kitchen"]
+            kitchen.losesSongReplies = (after: 7, count: 1, lands: lands)
+            kitchen.afterAction = { player, action in
+                if action == "AddMultipleURIsToQueue", player.songsAdded == 5 { player.playMode = "SHUFFLE_NOREPEAT" }
+            }
+            let result = try await Speaker.$timeoutCheckInterval.withValue(.milliseconds(1)) {
+                try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(long))
+            }
+            XCTAssertEqual(result.added, long.count, "lands: \(lands)")
+            XCTAssertEqual(kitchen.queue, long, "lands: \(lands)")
+        }
+    }
+
+    func testASongListedTwiceInARowIsInTheQueueTwice() async throws {
+        let twice = [long[0]] + long.prefix(6) + long.dropFirst(5)
+        for (after, lands) in [(1000, true), (1, true), (1, false), (6, true), (6, false)] {
+            let home = FixtureHousehold([["Kitchen"]])
+            let kitchen = home["Kitchen"]
+            kitchen.queue = ["1", "2"]
+            kitchen.losesSongReplies = (after: after, count: 1, lands: lands)
+            let result = try await Speaker.$timeoutCheckInterval.withValue(.milliseconds(1)) {
+                try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(twice))
+            }
+            XCTAssertEqual(result.added, twice.count, "after \(after), lands: \(lands)")
+            XCTAssertEqual(kitchen.queue, twice, "after \(after), lands: \(lands)")
+        }
+    }
+
+    func testALongPlaylistWithManyUnidentifiedSongsIsLeftToSonos() async throws {
+        // Such as songs the listener uploaded, which Sonos finds in the playlist and Apple Music gives no ID for.
+        for refused in [false, true] {
+            let home = FixtureHousehold([["Kitchen"]])
+            if !refused { home.playlists["p.XyZ789"] = long }
+            let entries: @Sendable () async throws -> [ApplePlaylistTrack] = { [long] in
+                long.enumerated().map { ApplePlaylistTrack(identifiers: $0.offset.isMultiple(of: 3) ? [] : [$0.element], title: $0.element) }
+            }
+            let result = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: entries)
+            let known = long.enumerated().filter { !$0.offset.isMultiple(of: 3) }.map(\.element)
+            XCTAssertEqual(home["Kitchen"].queue, refused ? known : long)
+            XCTAssertEqual(result.added, refused ? known.count : long.count)
+            XCTAssertEqual(result.skipped.count, refused ? long.count - known.count : 0)
+        }
+    }
+
+    func testSongsAreReadAgainWhenTheFirstReadingFailed() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let progress = Progress()
+        let flaky: @Sendable () async throws -> [ApplePlaylistTrack] = {
+            await progress.record(0, 0)
+            if await progress.steps.count == 1 { throw URLError(.networkConnectionLost) }
+            return ["10", "11"].map { ApplePlaylistTrack(identifiers: [$0], title: "Song \($0)") }
+        }
+        let result = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: flaky)
+        XCTAssertEqual(result.added, 2)
+        XCTAssertEqual(home["Kitchen"].queue, ["10", "11"])
+    }
+
+    func testGoesOnAddingWhenTheAnswerToPlayIsLost() async throws {
+        for ids in [long, ["10"]] {
+            for lands in [true, false] {
+                let home = FixtureHousehold([["Kitchen"]])
+                let kitchen = home["Kitchen"]
+                kitchen.losesPlayReplies = (count: 1, lands: lands)
+                let result = try await Speaker.$playCheckInterval.withValue(.milliseconds(1)) {
+                    try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+                }
+                let what = "\(ids.count) songs, lands: \(lands)"
+                XCTAssertEqual(result.added, ids.count, what)
+                XCTAssertEqual(kitchen.queue, ids, what)
+                XCTAssertEqual(kitchen.state, "PLAYING", what)
+                // The first song is asked for again, not passed over.
+                XCTAssertEqual(kitchen.track, 1, what)
+                XCTAssertEqual(kitchen.log.filter { $0 == "Play" }.count, 1, what)
+            }
+        }
+    }
+
+    func testMusicThatStartsLateIsNotReportedAsAFailure() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        kitchen.losesPlayReplies = (count: 1, lands: false)
+        // Sonos is still opening the song while the first ones are added.
+        kitchen.afterAction = { player, action in
+            if action == "AddMultipleURIsToQueue" { player.state = player.songsAdded < 100 ? "TRANSITIONING" : "PLAYING" }
+        }
+        let result = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(long))
+        XCTAssertEqual(result.added, long.count)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
+    func testGivesUpWhenSonosNeverAnswersPlay() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        home["Kitchen"].losesPlayReplies = (count: 1000, lands: false)
+        do {
+            _ = try await Speaker.$playCheckInterval.withValue(.milliseconds(1)) {
+                try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(["10", "11"]))
+            }
+            XCTFail("Expected an error")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Sonos added “Mine” to the queue but could not play its first songs. Check that Apple Music plays in the Sonos app.")
+        }
+    }
+
+    func testAShortPlaylistGoesOnPastAFirstSongSonosCannotPlay() async throws {
+        // Both songs are in the queue before the music can be seen to have stopped.
+        let home = FixtureHousehold([["Kitchen"]])
+        home.unplayableSongs = ["10"]
+        let kitchen = home["Kitchen"]
+        let result = try await Speaker.$playCheckInterval.withValue(.milliseconds(1)) {
+            try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(["10", "11"]))
+        }
+        XCTAssertEqual(result.added, 2)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+        XCTAssertEqual(kitchen.track, 2)
     }
 
     func testGoesOnPastNeighboringSongsSonosRefuses() async throws {

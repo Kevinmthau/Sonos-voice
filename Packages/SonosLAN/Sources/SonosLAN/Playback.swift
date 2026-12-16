@@ -215,7 +215,8 @@ extension Speaker {
     ///
     /// So when `songs` lists more than `wholePlaylistLimit` songs, they are added one at a time instead. Each takes a
     /// quarter to half a second, the music starts with the first, and the speaker answers other requests in between.
-    /// Songs are added that way too when Sonos refuses every ID, as it does for some personal playlists.
+    /// Songs are added that way too when Sonos refuses every ID, as it does for some personal playlists. A long playlist
+    /// goes to Sonos whole when Apple Music could not identify more than a tenth of its songs, as Sonos may know them.
     /// `expectedLength`, the number of songs the playlist had last time, leaves the songs of a short one unread unless
     /// they are needed.
     ///
@@ -241,8 +242,10 @@ extension Speaker {
 
         var refusedSongs: String?
         let early = try await listing?.result(within: Self.listingPatience)
+        // A reading that failed is made again if the songs are needed after all.
+        if case .failure = early { listing = nil }
         if let list = try? early?.get(), list.count > Self.wholePlaylistLimit,
-           let found = try? context.songs(list), !found.resources.isEmpty {
+           let found = try? context.songs(list), found.unidentified.count * 10 <= list.count {
             do {
                 return try await playSongs(found.resources, leftOut: found.unidentified, order: order, title: title,
                                            expectedRooms: expectedRooms, progress: progress)
@@ -255,7 +258,10 @@ extension Speaker {
         let (whole, rejected) = try await addWhole(ids, context: context, title: title, expectedRooms: expectedRooms)
         if let whole {
             try await startQueue(whole, order: order, title: title, expectedRooms: expectedRooms)
-            if order == .reversed { try await reverseQueue(count: whole.count, title: title, progress: progress) }
+            if order == .reversed {
+                try await reverseQueue(count: whole.count, title: title, progress: progress)
+                try await goOnFromLastSong(count: whole.count, title: title, expectedRooms: expectedRooms)
+            }
             return PlaylistResult(added: whole.count, skipped: [])
         }
 
@@ -342,7 +348,11 @@ extension Speaker {
             }
             if last != nil { await progress?(index + 1, songs.count) }
         }
-        if let fault = opening.fault { try await starting(title) { throw fault } }
+        if added <= Self.openingSongs {
+            try await starting(title) { try await settle(&opening, added: added, title: title, expectedRooms: expectedRooms) }
+        }
+        // The music may have started later than the first songs were added, or by the listener's own hand.
+        if let failure = opening.failure, (try? await transportState()) != "PLAYING" { try await starting(title) { throw failure } }
         return PlaylistResult(added: added, skipped: skipped)
     }
 
@@ -353,35 +363,97 @@ extension Speaker {
     /// goes on from the next song.
     private func keepPlaying(_ opening: inout Opening, added: Int, title: String, expectedRooms: Set<String>?) async throws {
         if opening.track > 0 {
-            let state = try? await av("GetTransportInfo").value("CurrentTransportState")
+            let state = try? await transportState()
+            if state == "PLAYING" { opening.failure = nil }
             opening.stops = state == "STOPPED" ? opening.stops + 1 : 0
             // Seen twice, as the speaker may not have got to the song yet. A listener pauses the music and does not stop it.
-            guard opening.stops >= 2, opening.track < added else { return }
+            guard opening.stops >= 2 else { return }
         }
-        guard opening.track < 5 else {
-            throw SonosError("Sonos added “\(title)” to the queue but could not play its first songs. Check that Apple Music plays in the Sonos app.")
+        _ = try await playNext(&opening, added: added, title: title, expectedRooms: expectedRooms)
+    }
+
+    /// Sees to it that the music plays once all songs of a short playlist are added, which can be before it is seen to
+    /// have stopped.
+    private func settle(_ opening: inout Opening, added: Int, title: String, expectedRooms: Set<String>?) async throws {
+        while true {
+            let state = try await settledState()
+            if state == "PLAYING" { opening.failure = nil }
+            guard state == "STOPPED" else { return }
+            guard try await playNext(&opening, added: added, title: title, expectedRooms: expectedRooms) else {
+                throw opening.failure ?? Self.unplayable(title)
+            }
         }
-        opening.track += 1
+    }
+
+    /// Asks for the song after the one asked for last, or for the same one again if that request got no answer.
+    /// Returns false when no song is left to ask for.
+    private func playNext(_ opening: inout Opening, added: Int, title: String, expectedRooms: Set<String>?) async throws -> Bool {
+        let isUnanswered = opening.failure is URLError
+        guard isUnanswered || opening.track < added else { return false }
+        guard opening.attempts < 5 else { throw Self.unplayable(title) }
+        opening.attempts += 1
+        if !isUnanswered { opening.track += 1 }
         opening.stops = 0
-        _ = try await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(opening.track))])
+        do {
+            try await play(track: opening.track, expectedRooms: expectedRooms)
+            opening.failure = nil
+        } catch let failure as PlayRefused {
+            opening.failure = failure.fault
+        } catch let error as URLError where !Task.isCancelled {
+            opening.failure = error
+        }
+        return true
+    }
+
+    /// Plays the queue from song number `track`. Throws `PlayRefused` when Sonos has the song but will not play it.
+    private func play(track: Int, expectedRooms: Set<String>?) async throws {
+        _ = try await av("Seek", [("Unit", "TRACK_NR"), ("Target", String(track))])
         try await confirmPlaybackRooms(expectedRooms)
         do {
             _ = try await av("Play", [("Speed", "1")])
-            opening.fault = nil
         } catch let fault as SOAPFault {
-            opening.fault = fault
+            throw PlayRefused(fault: fault)
         }
+    }
+
+    private static func unplayable(_ title: String) -> SonosError {
+        SonosError("Sonos added “\(title)” to the queue but could not play its first songs. Check that Apple Music plays in the Sonos app.")
     }
 
     /// How the music has started while the first songs are added one at a time.
     private struct Opening {
         /// The number of the song last asked to play. Zero before the first.
         var track = 0
+        /// How many times a song was asked to play.
+        var attempts = 0
         /// How many times in a row the music was found to have stopped since.
         var stops = 0
-        /// What Sonos answered when it would not play that song.
-        var fault: SOAPFault?
+        /// Why that song may not play: the fault Sonos answered with, or a URLError when no answer came.
+        var failure: Error?
     }
+
+    private func transportState() async throws -> String {
+        try await av("GetTransportInfo").value("CurrentTransportState")
+    }
+
+    /// What the group's transport does once it has made up its mind: `STOPPED` only when seen twice in a row, as the
+    /// speaker may not have got to the song yet. Nil if it takes too long to tell.
+    private func settledState() async throws -> String? {
+        var stops = 0
+        for check in 0..<Self.playChecks {
+            if check > 0 { try await Task.sleep(for: Self.playCheckInterval) }
+            let state = try? await transportState()
+            stops = state == "STOPPED" ? stops + 1 : 0
+            if state == "PLAYING" || state == "PAUSED_PLAYBACK" || stops == 2 { return state }
+        }
+        return nil
+    }
+
+    /// How many times to look at whether the music has started.
+    private static let playChecks = 10
+
+    /// How long to wait between looks at whether the music has started.
+    @TaskLocal static var playCheckInterval = Duration.milliseconds(500)
 
     /// How many songs are added before the music is left to itself.
     private static let openingSongs = 20
@@ -394,6 +466,7 @@ extension Speaker {
     private func add(_ song: ServiceResource, after last: LastAdded?) async throws -> Addition {
         var revision = last?.revision ?? 0
         var queueChanged = false
+        var answerLost = false
         var refused = false
         var unanswered = 0
         while true {
@@ -402,8 +475,12 @@ extension Speaker {
             do {
                 if queueChanged, let last {
                     let end = try await queueEnd()
-                    if song.isListed(as: end.address) { return .added(length: end.length, revision: end.revision) }
+                    let isNext = end.length == last.length + 1 && song.isListed(as: end.address)
+                    if answerLost, isNext { return .added(length: end.length, revision: end.revision) }
                     guard try await isStillOurs(end, after: last) else { return .replaced }
+                    if answerLost, try await hasLanded(song, end, after: last) {
+                        return .added(length: end.length, revision: end.revision)
+                    }
                     revision = end.revision
                     queueChanged = false
                 }
@@ -423,6 +500,7 @@ extension Speaker {
                 try await Task.sleep(for: .seconds(Self.songRetryDelay))
                 continue
             } catch {
+                answerLost = true
                 unanswered += 1
                 guard last != nil, unanswered < Self.unansweredLimit, !Task.isCancelled else { throw error }
                 try await Task.sleep(for: Self.timeoutCheckInterval)
@@ -439,14 +517,16 @@ extension Speaker {
     private func isStillOurs(_ end: QueueEnd, after last: LastAdded) async throws -> Bool {
         if last.song.isListed(as: end.address) { return true }
         guard abs(end.length - last.length) <= 50 else { return false }
-        var read = 0
-        while read < end.length {
-            let addresses = try await queuedAddresses(from: read, count: 500).addresses
-            if addresses.isEmpty { break }
-            if addresses.contains(where: { last.song.isListed(as: $0) }) { return true }
-            read += addresses.count
-        }
-        return false
+        return try await queueContains { last.song.isListed(as: $0) }
+    }
+
+    /// Whether `song`, whose answer was lost, is in a queue that has changed since. It is at the end, unless shuffle is
+    /// on or someone has put songs behind it. A playlist can list a song twice, so one that was there before does not
+    /// count: the queue is longer, or ends with another song than `last`.
+    private func hasLanded(_ song: ServiceResource, _ end: QueueEnd, after last: LastAdded) async throws -> Bool {
+        if song.isListed(as: end.address), !last.song.isListed(as: end.address) { return true }
+        guard end.length > last.length else { return false }
+        return try await queueContains { song.isListed(as: $0) }
     }
 
     /// The song added to the queue last, and the queue's length and revision with it.
@@ -599,6 +679,16 @@ extension Speaker {
         return (entries.map { $0.child("res")?.text ?? "" }, try page.number("UpdateID"))
     }
 
+    private func queueContains(_ isMatch: (String) -> Bool) async throws -> Bool {
+        var read = 0
+        while true {
+            let addresses = try await queuedAddresses(from: read, count: 500).addresses
+            if addresses.isEmpty { return false }
+            if addresses.contains(where: isMatch) { return true }
+            read += addresses.count
+        }
+    }
+
     /// Plays the songs `added` at the end of the queue, and removes everything before them: from the first of them, the
     /// last, or any one of them with Sonos's own shuffle on.
     private func startQueue(_ added: Added, order: PlaylistOrder, title: String, expectedRooms: Set<String>?) async throws {
@@ -636,36 +726,65 @@ extension Speaker {
     private func starting(_ title: String, _ steps: () async throws -> Void) async throws {
         do {
             try await steps()
+        } catch let refusal as PlayRefused {
+            throw Self.notStarted(title, refusal.fault)
         } catch let fault as SOAPFault {
-            throw SonosError("Sonos added “\(title)” to the queue but could not start it (error \(fault.code)). Try playing it again.")
+            throw Self.notStarted(title, fault)
+        } catch is URLError where !Task.isCancelled {
+            throw SonosError("Sonos added “\(title)” to the queue but did not answer when asked to play it. Try playing it again.")
         }
+    }
+
+    private static func notStarted(_ title: String, _ fault: SOAPFault) -> SonosError {
+        SonosError("Sonos added “\(title)” to the queue but could not start it (error \(fault.code)). Try playing it again.")
     }
 
     /// Puts the queue in reverse order while its last song plays. Sonos has no such play mode, so each song before it
     /// moves to the end, the nearest first, at about 14 ms a song. The song that plays is never moved itself, and the
     /// one to follow it is in place after the first move.
+    ///
+    /// Throws CancellationError when someone else has replaced the queue.
     private func reverseQueue(count: Int, title: String, progress: PlaylistProgress?) async throws {
         do {
             await progress?(1, count)
-            var revision = try await queueEnd().revision
+            let end = try await queueEnd()
+            guard end.length == count else { throw CancellationError() }
+            var revision = end.revision
             for moved in 1..<max(1, count) {
                 try Task.checkCancellation()
-                revision = try await soap("Queue", "ReorderTracks", [
-                    ("QueueID", "0"), ("StartingIndex", String(count - moved)), ("NumberOfTracks", "1"),
-                    ("InsertBefore", String(count + 1)), ("UpdateID", String(revision))
-                ]).number("NewUpdateID")
+                do {
+                    revision = try await soap("Queue", "ReorderTracks", [
+                        ("QueueID", "0"), ("StartingIndex", String(count - moved)), ("NumberOfTracks", "1"),
+                        ("InsertBefore", String(count + 1)), ("UpdateID", String(revision))
+                    ]).number("NewUpdateID")
+                } catch let fault as SOAPFault where fault.code == Self.staleRevision {
+                    guard try await queueContains({ $0 == end.address }) else { throw CancellationError() }
+                    throw fault
+                }
                 if moved.isMultiple(of: 10) { await progress?(moved + 1, count) }
             }
             await progress?(count, count)
-        } catch where !Task.isCancelled {
+        } catch where !Task.isCancelled && !(error is CancellationError) {
             throw SonosError("“\(title)” is playing from its last song, but Sonos did not put all the others in reverse order. Try playing it again.")
         }
+    }
+
+    /// Goes on from the second song of a reversed queue when the music has stopped. The first was the last in the queue
+    /// when it was asked for, and Sonos does not pass over that one if it cannot play it.
+    private func goOnFromLastSong(count: Int, title: String, expectedRooms: Set<String>?) async throws {
+        guard count > 1, try await settledState() == "STOPPED" else { return }
+        try await starting(title) { try await play(track: 2, expectedRooms: expectedRooms) }
     }
 }
 
 /// Sonos refused every song it was sent, with this error.
 private struct SongsRefused: Error {
     let code: String
+}
+
+/// Sonos would not play a song that is in the queue.
+private struct PlayRefused: Error {
+    let fault: SOAPFault
 }
 
 /// Where a request put a playlist in the queue.
