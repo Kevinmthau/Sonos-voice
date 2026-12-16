@@ -200,6 +200,26 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(steps, [])
     }
 
+    func testReversePlaysWhenSonosRefusesToPlayTheLastSongOverOtherMusic() async throws {
+        // Sonos goes on by itself with the song it was sent to, as music was playing. A station stops instead.
+        for isStation in [false, true] {
+            let home = FixtureHousehold([["Kitchen"]])
+            home.playlists["pl.abc123"] = ["10", "11", "12", "13"]
+            let kitchen = home["Kitchen"]
+            kitchen.queue = ["1", "2"]
+            kitchen.track = 2
+            kitchen.source = isStation ? "x-sonosapi-stream:station" : kitchen.queueURI
+            kitchen.state = "PLAYING"
+            kitchen.faultingOnce = ["Play"]
+            try await Speaker.$playCheckInterval.withValue(.milliseconds(1)) {
+                _ = try await home.speaker("Kitchen").playApplePlaylist([catalog], title: "Jazz", order: .reversed)
+            }
+            XCTAssertEqual(kitchen.queue, ["13", "12", "11", "10"], "station: \(isStation)")
+            XCTAssertEqual(kitchen.state, "PLAYING", "station: \(isStation)")
+            XCTAssertEqual(kitchen.track, isStation ? 2 : 1, "station: \(isStation)")
+        }
+    }
+
     func testSaysWhenTheLastSongIsRefusedAndTheQueueHasChanged() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         home.playlists["pl.abc123"] = ["10", "11", "12", "13"]
@@ -545,12 +565,15 @@ final class PlaybackTests: XCTestCase {
     func testReportsProgressWhenMusicPlaysAlthoughTheSongCouldNotBeChosen() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         let kitchen = home["Kitchen"]
+        kitchen.queue = ["1", "2"]
+        kitchen.source = kitchen.queueURI
         kitchen.state = "PLAYING"
         kitchen.losesRequests["Seek"] = 1
         let progress = Progress()
         _ = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(long)) { await progress.record($0, $1) }
         let steps = await progress.steps
-        XCTAssertEqual(steps.first, "2/\(long.count)")
+        // Sonos takes a moment to get the first song.
+        XCTAssertEqual(steps.first, "4/\(long.count)")
         XCTAssertEqual(steps.last, "\(long.count)/\(long.count)")
     }
 
@@ -581,6 +604,39 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(result.added, long.count)
         XCTAssertEqual(kitchen.queue, long)
         XCTAssertEqual(copies, 1)
+    }
+
+    func testAFirstSongThatLandsLateIsFoundAfterItsRequestTimedOut() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        kitchen.queue = ["1", "2"]
+        kitchen.losesSongReplies = (after: 0, count: 1, lands: true)
+        kitchen.lostReplyError = .timedOut
+        let result = try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(long))
+        XCTAssertEqual(result.added, long.count)
+        XCTAssertEqual(kitchen.queue, long)
+        XCTAssertEqual(kitchen.state, "PLAYING")
+        XCTAssertEqual(kitchen.batchSizes.count, long.count)
+    }
+
+    func testTheSameSongInTheEarlierQueueIsNotTakenForTheFirstOne() async throws {
+        // The request for the first song never arrives, and the earlier queue ends with that song: as it is, or as
+        // shuffle happens to list it.
+        for isShuffled in [false, true] {
+            let home = FixtureHousehold([["Kitchen"]])
+            let kitchen = home["Kitchen"]
+            kitchen.queue = isShuffled ? [long[0], "1", "2"] : ["1", "2", long[0]]
+            kitchen.source = kitchen.queueURI
+            kitchen.track = isShuffled ? 3 : 1
+            if isShuffled { kitchen.playMode = "SHUFFLE_NOREPEAT" }
+            kitchen.losesSongReplies = (after: 0, count: 1, lands: false)
+            let result = try await Speaker.$timeoutCheckInterval.withValue(.milliseconds(1)) {
+                try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(long))
+            }
+            XCTAssertEqual(result.added, long.count, "shuffled: \(isShuffled)")
+            XCTAssertEqual(kitchen.queue, long, "shuffled: \(isShuffled)")
+            XCTAssertEqual(kitchen.state, "PLAYING", "shuffled: \(isShuffled)")
+        }
     }
 
     func testSaysHowFarItGotWhenTheSpeakerStopsAnswering() async throws {
@@ -861,6 +917,39 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(kitchen.queue, long)
     }
 
+    func testLeavesAListenersPauseAloneWhenTheAnswerToPlayWasLost() async throws {
+        // The listener pauses the music before the app has seen it play: after a while, when the answer took long to be
+        // given up on, or just as it starts. The app may have looked at the speaker since, or only added a song.
+        for ids in [long, ["10", "11"]] {
+            for (moment, played) in [("Play", 4), ("GetTransportInfo", 0), ("AddMultipleURIsToQueue", 0)] {
+                let home = FixtureHousehold([["Kitchen"]])
+                let kitchen = home["Kitchen"]
+                kitchen.state = "PAUSED_PLAYBACK"
+                kitchen.losesPlayReplies = (count: 1, lands: true)
+                var isDone = false
+                kitchen.afterAction = { player, action in
+                    guard !isDone, player.log.contains("Play"), action == moment else { return }
+                    isDone = true
+                    player.state = "PAUSED_PLAYBACK"
+                    player.played = played
+                }
+                let what = "\(ids.count) songs, at \(moment)"
+                do {
+                    let result = try await Speaker.$playCheckInterval.withValue(.milliseconds(1)) {
+                        try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+                    }
+                    XCTAssertEqual(result.added, ids.count, what)
+                } catch {
+                    XCTFail("\(what): \(error.localizedDescription)")
+                }
+                XCTAssertTrue(isDone, what)
+                XCTAssertEqual(kitchen.state, "PAUSED_PLAYBACK", what)
+                XCTAssertEqual(kitchen.log.filter { $0 == "Play" }.count, 1, what)
+                XCTAssertEqual(kitchen.queue, ids, what)
+            }
+        }
+    }
+
     func testSaysHowFarItGotWhenSonosStopsTakingSongs() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         home.refusedSongs = Set(long.dropFirst(4))
@@ -962,6 +1051,22 @@ final class PlaybackTests: XCTestCase {
                 XCTAssertEqual(kitchen.queue, ids.prefix(ahead) + theirs + ids.dropFirst(ahead), "\(extra) behind, lands: \(lands)")
             }
         }
+    }
+
+    func testASongListedAgainIsAddedOnceWhenItsFirstCopyIsTakenOut() async throws {
+        // Someone takes the first copy out just as the answer for the second one is lost.
+        let ids = Array(long.prefix(8) + [long[0]] + long.dropFirst(8))
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        kitchen.losesSongReplies = (after: 8, count: 1, lands: true)
+        kitchen.afterAction = { player, action in
+            if action == "AddMultipleURIsToQueue", player.songsAdded == 9, player.queue.count == 9 { player.queue.removeFirst() }
+        }
+        let result = try await Speaker.$timeoutCheckInterval.withValue(.milliseconds(1)) {
+            try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+        }
+        XCTAssertEqual(result.added, ids.count)
+        XCTAssertEqual(kitchen.queue, Array(ids.dropFirst()))
     }
 
     func testANewStartKeepsNoneOfTheSongsAnEarlierOneWasAdding() async throws {
