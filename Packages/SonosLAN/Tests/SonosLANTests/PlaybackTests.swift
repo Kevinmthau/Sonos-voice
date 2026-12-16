@@ -950,6 +950,29 @@ final class PlaybackTests: XCTestCase {
         }
     }
 
+    func testPlaysWhenPlayNeverArrivesAndThePositionCannotBeRead() async throws {
+        // The speaker was paused before and still says so. Without the position, that is not taken for the listener's pause.
+        for ids in [long, ["10", "11"]] {
+            let home = FixtureHousehold([["Kitchen"]])
+            let kitchen = home["Kitchen"]
+            kitchen.state = "PAUSED_PLAYBACK"
+            kitchen.losesPlayReplies = (count: 1, lands: false)
+            var isDone = false
+            kitchen.afterAction = { player, action in
+                guard !isDone, action == "Seek" else { return }
+                isDone = true
+                player.losesRequests["GetPositionInfo"] = 1
+            }
+            let result = try await Speaker.$playCheckInterval.withValue(.milliseconds(1)) {
+                try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+            }
+            XCTAssertEqual(kitchen.losesRequests["GetPositionInfo"], 0, "\(ids.count) songs")
+            XCTAssertEqual(result.added, ids.count)
+            XCTAssertEqual(kitchen.state, "PLAYING", "\(ids.count) songs")
+            XCTAssertEqual(kitchen.queue, ids)
+        }
+    }
+
     func testSaysHowFarItGotWhenSonosStopsTakingSongs() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         home.refusedSongs = Set(long.dropFirst(4))
@@ -1067,6 +1090,22 @@ final class PlaybackTests: XCTestCase {
         }
         XCTAssertEqual(result.added, ids.count)
         XCTAssertEqual(kitchen.queue, Array(ids.dropFirst()))
+    }
+
+    func testASongListedAgainIsAddedWhenShufflePutsItsFirstCopyLast() async throws {
+        // The request for the second copy never arrives, and someone turns shuffle on, which lists the first copy last.
+        let ids = Array(long.prefix(8) + [long[1]] + long.dropFirst(8))
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        kitchen.losesSongReplies = (after: 8, count: 1, lands: false)
+        kitchen.afterAction = { player, action in
+            if action == "LostSong" { player.playMode = "SHUFFLE_NOREPEAT" }
+        }
+        let result = try await Speaker.$timeoutCheckInterval.withValue(.milliseconds(1)) {
+            try await home.speaker("Kitchen").playApplePlaylist([personal], title: "Mine", songs: songs(ids))
+        }
+        XCTAssertEqual(result.added, ids.count)
+        XCTAssertEqual(kitchen.queue, ids)
     }
 
     func testANewStartKeepsNoneOfTheSongsAnEarlierOneWasAdding() async throws {

@@ -487,7 +487,8 @@ extension Speaker {
     private func transportState(after failure: Error? = nil) async -> String? {
         let state = try? await av("GetTransportInfo").value("CurrentTransportState")
         guard state == "PAUSED_PLAYBACK", failure != nil else { return state }
-        let position = try? await av("GetPositionInfo").value("RelTime")
+        // Without the position it cannot be told whose pause this is, and the next look decides.
+        guard let position = try? await av("GetPositionInfo").value("RelTime") else { return nil }
         return position == "0:00:00" ? "STOPPED" : state
     }
 
@@ -546,9 +547,14 @@ extension Speaker {
                     if answerLost, isNext { return .added(length: end.length, revision: end.revision) }
                     guard try await isStillOurs(end, after: last, upcoming: upcoming) else { return .replaced }
                     if answerLost {
-                        // At the end it is the copy just sent, as an earlier one is ahead of `last`. Counting copies finds
-                        // it elsewhere, as with shuffle on, but not if someone has taken an earlier one out.
-                        var isAdded = song.isListed(as: end.address) && !last.song.isListed(as: end.address)
+                        // Right behind `last` at the end it is the copy just sent, as an earlier one is ahead of `last`.
+                        // Counting copies finds it elsewhere, as with shuffle on, but not if someone has taken an earlier
+                        // one out.
+                        var isAdded = false
+                        if end.length > 1, song.isListed(as: end.address), !last.song.isListed(as: end.address),
+                           let place = try await queuedAddresses(from: end.length - 2, count: 1).addresses.first {
+                            isAdded = last.song.isListed(as: place)
+                        }
                         if !isAdded { isAdded = try await queueCount(of: song) > copies }
                         if isAdded { return .added(length: end.length, revision: end.revision) }
                     }
