@@ -455,6 +455,38 @@ final class RemoteTests: XCTestCase {
         }
     }
 
+    func testRoomsCanChangeUntilAReversedPlaylistIsSeenToPlay() async {
+        // Its last song cannot play. All songs are in their place by the time the app sees that and goes on.
+        for leaderLeaves in [false, true] {
+            startAfresh()
+            let home = FixtureHousehold([["Kitchen"], ["Office"]])
+            home.playlists["pl.jazz"] = ["1", "2", "3"]
+            home.unplayableSongs = ["3"]
+            let kitchen = home["Kitchen"]
+            let remote = await remoteInTheKitchen(home, songs: ["1", "2", "3"])
+            if leaderLeaves {
+                remote.toggle(room("Office", remote))
+                await remote.settle()
+            }
+            remote.play(playlist, order: .reversed)
+            await wait { kitchen.update { $0.queue } == ["3", "2", "1"] }
+            try? await Task.sleep(for: .milliseconds(100))
+            // The row does not go back to “Starting…”.
+            XCTAssertEqual(remote.loading, "Playing")
+            remote.toggle(room(leaderLeaves ? "Kitchen" : "Office", remote))
+            await remote.finishStarting()
+            await remote.settle()
+            XCTAssertNil(remote.starting)
+            XCTAssertNil(remote.loading)
+            // No song was left to add when the room left.
+            XCTAssertNil(remote.notice)
+            guard !leaderLeaves else { continue }
+            XCTAssertEqual(home.layout, [["Kitchen", "Office"]])
+            XCTAssertEqual(kitchen.state, "PLAYING")
+            XCTAssertEqual(kitchen.track, 2)
+        }
+    }
+
     func testSaysTheGroupChangedWhenAnotherAppRegroupsTheLeaderBeforeTheMusic() async {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         let remote = remote(home)
@@ -522,6 +554,21 @@ final class RemoteTests: XCTestCase {
 
     private func titles(_ lists: SongLists, _ library: Library) async throws -> [String] {
         try await lists.songs(of: playlist, read: library.songs).map(\.title)
+    }
+
+    func testALengthTheEarlierAppKeptIsStillOfUse() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["pl.jazz"] = ["1", "2", "3"]
+        defaults.set(["pl.jazz": 3], forKey: "remote.playlistLengths")
+        let library = Library()
+        library.set(["1", "2", "3"], delay: .seconds(30))
+        let remote = await remoteInTheKitchen(home, songs: [])
+        remote.songs = library.songs
+        remote.play(playlist)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].queue, ["1", "2", "3"])
+        XCTAssertEqual(library.read, [])
+        XCTAssertNil(remote.notice)
     }
 
     func testAShortPlaylistStartsWithoutWaitingForItsSongs() async {
