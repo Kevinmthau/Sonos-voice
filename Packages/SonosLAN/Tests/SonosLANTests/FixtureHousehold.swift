@@ -125,6 +125,11 @@ final class FixturePlayer {
     var volume = 20
     var groupVolume = 20
     var state = "STOPPED"
+    /// Seconds of the current song that have played.
+    var played = 0
+    /// How many more times this player says it is getting the song before it says that it plays. Real ones take a
+    /// second or two.
+    private var readingsUntilHeard = 0
     var source = ""
     /// Song IDs in the queue, in the order they were added in.
     var queue: [String] = [] { didSet { if queue != oldValue { revision += 1 } } }
@@ -154,6 +159,20 @@ final class FixturePlayer {
     private var current: Int? { listing.indices.contains(track - 1) ? listing[track - 1] : nil }
     private func select(_ place: Int?) {
         if let place, let number = listing.firstIndex(of: place) { track = number + 1 }
+    }
+    /// Goes to the current song while music plays. Sonos passes over songs it cannot play, and stops at the start of the
+    /// queue when none is left.
+    private func open() {
+        played = 0
+        readingsUntilHeard = 2
+        while let place = current, household.unplayableSongs.contains(queue[place]) {
+            guard track < queue.count else {
+                track = 1
+                state = "STOPPED"
+                return
+            }
+            track += 1
+        }
     }
     /// The songs that play after the current one.
     var upNext: [String] { listing.dropFirst(track).map { queue[$0] } }
@@ -303,12 +322,15 @@ final class FixturePlayer {
             }.joined()
             let count = String(household.favorites.count)
             output = [("Result", "<DIDL-Lite xmlns:dc=\"urn:dc\" xmlns:r=\"urn:sonos\">\(items)</DIDL-Lite>"), ("NumberReturned", count), ("TotalMatches", count), ("UpdateID", "1")]
-        case "GetTransportInfo": output = [("CurrentTransportState", state)]
+        case "GetTransportInfo":
+            let isOpening = state == "PLAYING" && readingsUntilHeard > 0
+            if isOpening { readingsUntilHeard -= 1 }
+            output = [("CurrentTransportState", isOpening ? "TRANSITIONING" : state)]
         case "GetMediaInfo": output = [("CurrentURI", source), ("CurrentURIMetaData", requested.last { $0.uri == source }?.metadata ?? "")]
         case "GetPositionInfo":
             let song = source == queueURI ? current.map { queue[$0] } : nil
             let metadata = streamMetadata ?? song.map { "<DIDL-Lite xmlns:dc=\"urn:dc\" xmlns:upnp=\"urn:upnp\"><item><dc:title>Song \($0)</dc:title><dc:creator>Artist \($0)</dc:creator><upnp:albumArtURI>/getaa?u=\($0)</upnp:albumArtURI></item></DIDL-Lite>" } ?? ""
-            output = [("Track", String(track)), ("TrackURI", streamTrack ?? song.map(address(of:)) ?? ""), ("TrackMetaData", metadata)]
+            output = [("Track", String(track)), ("RelTime", String(format: "0:%02d:%02d", played / 60, played % 60)), ("TrackURI", streamTrack ?? song.map(address(of:)) ?? ""), ("TrackMetaData", metadata)]
         case "AddURIToQueue":
             let uri = try input.value("EnqueuedURI")
             requested.append((uri, try input.value("EnqueuedURIMetaData")))
@@ -370,7 +392,14 @@ final class FixturePlayer {
             let playing = source == queueURI ? current.flatMap { kept.firstIndex(of: $0) } : nil
             shuffledFrom = shuffledFrom.map { kept.firstIndex(of: $0) ?? 0 }
             queue = kept.map { queue[$0] }
-            select(playing)
+            if let playing {
+                select(playing)
+            } else {
+                // Without its song, it goes to the first one left, and plays that one if it was playing.
+                track = min(1, queue.count)
+                played = 0
+                if source == queueURI, state == "PLAYING" { open() }
+            }
             log.append(action)
         case "SetAVTransportURI":
             let uri = try input.value("CurrentURI")
@@ -379,6 +408,12 @@ final class FixturePlayer {
             } else if uri != queueURI {
                 requested.append((uri, try input.value("CurrentURIMetaData")))
                 state = "STOPPED"
+            } else {
+                // A station stops when the queue is chosen. The queue itself starts over, and goes on if it was playing.
+                if source != queueURI, state == "PLAYING" { state = "STOPPED" }
+                track = min(1, queue.count)
+                played = 0
+                if state == "PLAYING" { open() }
             }
             source = uri
             log.append(action)
@@ -392,6 +427,8 @@ final class FixturePlayer {
         case "Seek":
             guard try input.value("Unit") == "TRACK_NR" else { throw SonosError("Unexpected seek") }
             track = try input.number("Target")
+            played = 0
+            if state == "PLAYING" { open() }
             log.append(action)
         case "Play":
             let lost = losesPlayReplies.flatMap { $0.count > 0 ? $0 : nil }
@@ -399,12 +436,12 @@ final class FixturePlayer {
             if lost?.lands == false { throw URLError(.networkConnectionLost) }
             if household.missingStations.contains(where: { source.contains("radio%3a\($0)?") }) { return Self.fault(701) }
             state = "PLAYING"
-            if source == queueURI {
-                while let current, household.unplayableSongs.contains(queue[current]), track < queue.count { track += 1 }
-                if let current, household.unplayableSongs.contains(queue[current]) { state = "STOPPED" }
-            }
+            if source == queueURI { open() }
             log.append(action)
-            if lost != nil { throw URLError(.networkConnectionLost) }
+            if lost != nil {
+                afterAction?(self, action)
+                throw URLError(.networkConnectionLost)
+            }
         case "Pause": state = "PAUSED_PLAYBACK"; log.append(action)
         case "Next": track += 1; log.append(action)
         case "Previous": track -= 1; log.append(action)
