@@ -74,6 +74,12 @@ final class Remote {
     @ObservationIgnored private var mayPlayOn = false
     /// The rooms last chosen on the speakers. Until the speakers follow a new choice, `selection` is ahead of them.
     @ObservationIgnored private var controlled: Set<String>
+    /// The rooms last known to be in the leader's group. Unlike `controlled`, never those that may have failed to join it.
+    @ObservationIgnored private var together: Set<String>
+    /// The rooms unchecked one by one, whose music stops.
+    @ObservationIgnored private var unchecked: Set<String> = []
+    /// Whether the checked rooms go on with the music: one of them has it, or was checked before the last that did was unchecked.
+    @ObservationIgnored private var keepsMusic = false
     @ObservationIgnored private var presetVolumes: [String: Int]?
     @ObservationIgnored private var playTask: Task<Void, Never>?
     /// The coordinator a playlist is being added to, while it is.
@@ -119,6 +125,7 @@ final class Remote {
         let selected = defaults.stringArray(forKey: Key.selection)
         selection = Set(selected ?? [])
         controlled = Set(selected ?? [])
+        together = Set(selected ?? [])
         // Only an app that has not stored a choice yet goes by the earlier version's. A stored choice can lack a leader.
         leaderID = defaults.string(forKey: Key.leader) ?? (selected == nil ? defaults.string(forKey: "localSonos.lastCoordinator") : nil)
         lastLeaderID = defaults.string(forKey: Key.lastLeader)
@@ -215,11 +222,14 @@ final class Remote {
             // Follow changes made elsewhere, such as in the Sonos app.
             leaderID = group.coordinator.id
             selection = Set(group.rooms.map(\.id))
+            together = selection
         } else {
             leaderID = nil
             selection.formIntersection(rooms.map(\.id))
+            together = []
         }
         controlled = selection
+        unchecked = []
         save()
         // Regrouped in another app, the room a playlist is being added to plays something else now. A start that has
         // not got to its music checks the group itself.
@@ -267,6 +277,8 @@ final class Remote {
         // Rooms checked one by one from none are a new choice.
         if selection.isEmpty { chosenPreset = nil }
         selection.formSymmetricDifference([room.id])
+        if selection.contains(room.id) { unchecked.remove(room.id) } else { unchecked.insert(room.id) }
+        keepsMusic = !selection.isDisjoint(with: controlled) || (keepsMusic && !selection.isEmpty)
         // A room taken out of the preset is not one that is off, even if it goes off later.
         if let chosen = presets.first(where: { $0.id == chosenPreset }), availableRooms(in: chosen) != selection { chosenPreset = nil }
         presetVolumes = nil
@@ -278,6 +290,7 @@ final class Remote {
         guard !selection.isEmpty else { return }
         cleared.formUnion(selection.union(controlled))
         selection = []
+        keepsMusic = false
         presetVolumes = nil
         roomsChanged(after: .zero)
     }
@@ -291,6 +304,9 @@ final class Remote {
             return
         }
         selection = wanted
+        unchecked.subtract(wanted)
+        // A preset of other rooms leaves the music where it is.
+        keepsMusic = !wanted.isDisjoint(with: controlled)
         chosenPreset = preset.id
         presetVolumes = preset.volumes
         roomsChanged(after: .zero)
@@ -346,6 +362,8 @@ final class Remote {
             // A playlist still being added would go on filling the queue of a room that has left the group.
             if let loadingOn, loadingOn != leaderID { stopLoading() }
         }
+        let moves = await musicMoves(to: target)
+        guard !needsRegroup else { return false }
         // Cleared rooms stop, even if others were chosen since, and so does the last room unchecked. Rooms that could not be
         // grouped have no leader, and each plays its own music, so one that is unchecked has to be stopped there.
         var stopping = cleared
@@ -354,6 +372,9 @@ final class Remote {
             stopping.formUnion(controlled)
         } else if leaderID == nil, !target.isDisjoint(with: controlled) {
             stopping.formUnion(controlled.subtracting(target))
+        } else if !moves, target.isDisjoint(with: together) {
+            // Rooms unchecked go quiet as they leave the group, but none of those checked now is in it.
+            stopping.formUnion(unchecked.intersection(controlled))
         }
         let stopped = stopping.isEmpty ? true : await stopMusic(in: stopping)
         // Stopping can take a while, and a newer choice may be waiting.
@@ -363,8 +384,12 @@ final class Remote {
             guard let entry = rooms.first(where: { target.contains($0.id) }) else {
                 throw SonosError("Those rooms are not available right now.")
             }
-            leaderID = try await speaker(for: entry).gather(target, keeping: leaderID, last: lastLeaderID).coordinator.id
+            let speaker = try await speaker(for: entry)
+            // The rooms join the one that has the music before it leaves, as when they are tapped slowly.
+            if moves, let leaderID { _ = try await speaker.gather(target.union([leaderID]), keeping: leaderID) }
+            leaderID = try await speaker.gather(target, keeping: leaderID, last: lastLeaderID).coordinator.id
             controlled = target
+            together = target
             if !needsRegroup, let levels = presetVolumes {
                 presetVolumes = nil
                 for (id, level) in levels where target.contains(id) { setVolume(level, for: id) }
@@ -378,6 +403,12 @@ final class Remote {
             if !needsRegroup, !mayPlayOn { notice = error.localizedDescription }
             return false
         }
+    }
+
+    /// Whether music is playing that has to be moved to `target`, because none of those rooms is in the group that has it.
+    private func musicMoves(to target: Set<String>) async -> Bool {
+        guard keepsMusic, target.isDisjoint(with: together), let leader else { return false }
+        return (try? await speaker(for: leader).nowPlaying())?.isPlaying == true
     }
 
     /// Stops the music in rooms that were cleared or unchecked, and reports whether it did. If not, the listener is told.
@@ -414,6 +445,7 @@ final class Remote {
         if selection.isEmpty { selection = (remaining?.playing ?? []).intersection(rooms.map(\.id)) }
         controlled = controlled.subtracting(stopping).union(remaining?.playing ?? [])
         leaderID = remaining?.leader
+        together = leaderID == nil ? [] : selection
         if leaderID == nil {
             nowPlaying = nil
             groupVolume = nil
