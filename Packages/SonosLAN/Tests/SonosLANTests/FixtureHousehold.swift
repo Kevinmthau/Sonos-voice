@@ -190,6 +190,8 @@ final class FixturePlayer {
     var faulting: Set<String> = []
     /// Actions this player answers with a fault the first time only.
     var faultingOnce: Set<String> = []
+    /// How many more times this player answers each action with a fault.
+    var faultsLeft: [String: Int] = [:]
     /// Sonos adds a playlist but its answer never arrives, as when the request runs out of time.
     var losesPlaylistReply = false
     /// Sonos fails to add a playlist, and answers with no SOAP fault.
@@ -302,6 +304,10 @@ final class FixturePlayer {
         }
         if faulting.contains(action) { return Self.fault(701) }
         if faultingOnce.remove(action) != nil { return Self.fault(701) }
+        if let count = faultsLeft[action], count > 0 {
+            faultsLeft[action] = count - 1
+            return Self.fault(701)
+        }
         var output: [(String, String)] = []
         switch action {
         case "GetZoneGroupState": output = [("ZoneGroupState", household.topology)]

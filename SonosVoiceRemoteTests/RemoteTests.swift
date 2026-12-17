@@ -296,7 +296,7 @@ final class RemoteTests: XCTestCase {
         await remote.refresh()
         XCTAssertTrue(remote.notice?.hasPrefix("Sonos did not confirm that the music stopped.") == true)
         XCTAssertTrue(remote.selection.isEmpty)
-        // It did all the same, as the room known to lead was asked first.
+        // It did all the same, as the room known to lead was asked directly.
         XCTAssertEqual(home["Kitchen"].state, "PAUSED_PLAYBACK")
 
         // Checking the rooms again finds their music.
@@ -395,9 +395,9 @@ final class RemoteTests: XCTestCase {
 
     func testClearingAgainWhileTheMusicGoesOnTriesAgain() async {
         let (home, remote) = await playingDownstairs()
-        home["Kitchen"].losesRequests["Pause"] = 1
-        home["Kitchen"].faultingOnce = ["Pause", "Stop"]
-        home["Kitchen"].setDelay(0.2, for: "Stop")
+        // The first attempt fails, and takes a while to.
+        home["Kitchen"].faultsLeft = ["Pause": 2, "Stop": 1]
+        home["Kitchen"].setDelay(0.3, for: "Stop")
         remote.clearRooms()
         try? await Task.sleep(for: .milliseconds(50))
         XCTAssertTrue(remote.roomsBusy)
@@ -555,8 +555,8 @@ final class RemoteTests: XCTestCase {
         office.track = 1
         office.source = office.queueURI
         office.state = "PLAYING"
-        office.faultingOnce = ["Pause", "Stop"]
-        office.setDelay(0.2, for: "Stop")
+        office.faultsLeft = ["Pause": 2, "Stop": 1]
+        office.setDelay(0.3, for: "Stop")
         // Office is cleared before it has joined.
         remote.toggle(room("Office", remote))
         remote.clearRooms()

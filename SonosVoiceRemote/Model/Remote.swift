@@ -379,7 +379,7 @@ final class Remote {
         do {
             let leaders = try await silence(stopping)
             // Another app may have changed who leads.
-            if let leader = leaders.first(where: { $0 == leaderID }) ?? leaders.first { lastLeaderID = leader }
+            lastLeaderID = [leaderID, lastLeaderID].compactMap { $0 }.first(where: leaders.contains) ?? leaders.first ?? lastLeaderID
         } catch {
             failure = error
             speakers = [:]
@@ -405,31 +405,28 @@ final class Remote {
         return failure == nil
     }
 
-    /// The room known to lead is paused at once. That works even while Sonos is still regrouping rooms, or while the speaker
-    /// is adding a playlist and answers nothing. Then any speaker can find and silence the groups the rooms are in, so if
-    /// one does not answer another is asked. If three do not, it is the network.
+    /// Any speaker can find and silence the groups the rooms are in, so if one does not answer another is asked. If three do
+    /// not, it is the network.
     private func silence(_ stopping: Set<String>) async throws -> [String] {
         guard rooms.contains(where: { stopping.contains($0.id) }) else { return [] }
-        var asked = rooms.filter { stopping.contains($0.id) && $0.id != leaderID } + rooms.filter { !stopping.contains($0.id) && $0.id != leaderID }
-        if let leader {
-            var answers = true
-            if stopping.contains(leader.id) {
-                do { try await speaker(for: leader).control(.pause) } catch { answers = !(error is URLError) }
-            }
-            asked.insert(leader, at: answers ? 0 : asked.count)
-        }
+        let others = rooms.filter { $0.id != leaderID }
+        let asked = [leader].compactMap { $0 } + others.filter { stopping.contains($0.id) } + others.filter { !stopping.contains($0.id) }
         var failure: Error?
         for room in asked.prefix(3) {
             do {
                 return try await speaker(for: room).silence(stopping)
-            } catch let error as NotSilenced {
-                throw error
             } catch {
                 failure = error
+                if error is NotSilenced { break }
             }
         }
-        if let failure { throw failure }
-        return []
+        guard let failure else { return [] }
+        // The room known to lead may still do as it is asked, although Sonos leaves its group out of a reading, or it is adding
+        // a playlist and answers nothing until it is done.
+        if let leader, stopping.contains(leader.id), (failure as? NotSilenced)?.playing.isEmpty != false {
+            try? await speaker(for: leader).control(.pause)
+        }
+        throw failure
     }
 
     // MARK: Presets

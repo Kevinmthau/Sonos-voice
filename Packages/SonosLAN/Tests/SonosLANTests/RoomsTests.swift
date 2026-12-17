@@ -228,15 +228,35 @@ final class RoomsTests: XCTestCase {
         home["Den"].faulting = ["Pause", "Stop"]
         home["Kitchen"].losesRequests["BecomeCoordinatorOfStandaloneGroup"] = 100
         var playing = try await stillPlaying(home, askedOf: "Den", "Den", "Kitchen", "Office")
-        XCTAssertEqual(playing?.rooms, ["Den", "Kitchen"])
-        XCTAssertEqual(playing?.leader, "Den")
+        // Nor is it known to be playing, as when it was switched off.
+        XCTAssertEqual(playing?.rooms, [])
         XCTAssertEqual(home.layout, [["Den", "Kitchen"], ["Office"]])
 
         // Nor does it keep the leader from leaving the others.
         home.join("Office", to: "Den")
         playing = try await stillPlaying(home, askedOf: "Den", "Den", "Kitchen")
-        XCTAssertEqual(playing?.rooms, ["Kitchen"])
+        XCTAssertEqual(playing?.rooms, [])
         XCTAssertEqual(home.layout, [["Den"], ["Kitchen", "Office"]])
+    }
+
+    func testRoomsLeaveALeaderThatDoesNotAnswer() async throws {
+        let home = FixtureHousehold([["Den", "Kitchen"], ["Office"]])
+        play(home["Den"])
+        home["Den"].losesRequests = ["Pause": 100, "GetTransportInfo": 100]
+        let playing = try await stillPlaying(home, askedOf: "Office", "Den", "Kitchen")
+        XCTAssertEqual(playing?.rooms, [])
+        XCTAssertNotNil(playing)
+        XCTAssertEqual(home.layout, [["Den"], ["Kitchen"], ["Office"]])
+    }
+
+    func testMusicThatSonosHasNotGotToYetIsPaused() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        play(home["Kitchen"])
+        home["Kitchen"].state = "STOPPED"
+        home["Kitchen"].faultingOnce = ["Pause"]
+        home["Kitchen"].afterAction = { player, action in if action == "GetTransportInfo" { player.state = "PLAYING" } }
+        try await home.speaker("Kitchen").silence(ids(home, "Kitchen"))
+        XCTAssertEqual(home["Kitchen"].state, "PAUSED_PLAYBACK")
     }
 
     func testMusicThatEndsBeforeItCanBeStoppedIsQuiet() async throws {
