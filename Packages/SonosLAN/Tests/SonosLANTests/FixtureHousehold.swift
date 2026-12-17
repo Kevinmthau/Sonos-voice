@@ -37,11 +37,12 @@ final class FixtureHousehold {
         onlyGroupsOfSeveral = true
     }
 
-    /// `layout` lists the groups by room name, coordinator first.
-    init(_ layout: [[String]]) {
+    /// `layout` lists the groups by room name, coordinator first. Players are numbered from `first`, so that those of two
+    /// households can differ.
+    init(_ layout: [[String]], first: Int = 1) {
         var built: [FixturePlayer] = []
         for (index, name) in layout.flatMap({ $0 }).enumerated() {
-            built.append(FixturePlayer(id: String(format: "RINCON_FIXTURE%05d01400", index + 1), name: name))
+            built.append(FixturePlayer(id: String(format: "RINCON_FIXTURE%05d01400", first + index), name: name))
         }
         players = built
         groups = layout.map { names in names.map { name in built.first { $0.name == name }!.id } }
@@ -441,10 +442,15 @@ final class FixturePlayer {
             if source == queueURI { playMode = try input.value("NewPlayMode") }
             log.append(action)
         case "Seek":
-            guard try input.value("Unit") == "TRACK_NR" else { throw SonosError("Unexpected seek") }
-            track = try input.number("Target")
-            played = 0
-            if state == "PLAYING" { open() }
+            switch try input.value("Unit") {
+            case "TRACK_NR":
+                track = try input.number("Target")
+                played = 0
+                if state == "PLAYING" { open() }
+            case "REL_TIME":
+                played = try input.value("Target").split(separator: ":").reduce(0) { $0 * 60 + Int($1)! }
+            default: throw SonosError("Unexpected seek")
+            }
             log.append(action)
         case "Play":
             let lost = losesPlayReplies.flatMap { $0.count > 0 ? $0 : nil }
@@ -452,7 +458,12 @@ final class FixturePlayer {
             if lost?.lands == false { throw URLError(.networkConnectionLost) }
             if household.missingStations.contains(where: { source.contains("radio%3a\($0)?") }) { return Self.fault(701) }
             state = "PLAYING"
-            if source == queueURI { open() }
+            if source == queueURI {
+                let place = current, elapsed = played
+                open()
+                // The same song goes on from where it was.
+                if current == place { played = elapsed }
+            }
             log.append(action)
             if lost != nil {
                 afterAction?(self, action)

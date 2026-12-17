@@ -49,7 +49,8 @@ final class Remote {
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let session: URLSession
-    @ObservationIgnored private let discover: (URL?) async throws -> [RoomGroup]
+    /// Finds the Sonos systems on the network, or the one the speaker at an address belongs to.
+    @ObservationIgnored private let discover: (URL?) async throws -> [[RoomGroup]]
     /// Reads a playlist's songs from Apple Music: for a long playlist, which the app adds song by song, and for when
     /// Sonos will not open the playlist itself.
     @ObservationIgnored var songs: SongLists.Reader = { try await PlaylistSongs.tracks(for: $0) }
@@ -65,7 +66,8 @@ final class Remote {
     @ObservationIgnored private var lastLeaderID: String?
     @ObservationIgnored private var speakers: [String: Speaker] = [:]
     @ObservationIgnored private var failures = 0
-    @ObservationIgnored private var refreshing = false
+    /// The newest reading of the speakers, while anyone waits for it.
+    @ObservationIgnored private var reading: Task<Void, Never>?
     @ObservationIgnored private var polling: Task<Void, Never>?
     // Observed, because the screen shows `roomsBusy`.
     private var needsRegroup = false
@@ -95,6 +97,8 @@ final class Remote {
     @ObservationIgnored private var volumeQueue: [String: Int] = [:]
     @ObservationIgnored private var volumeSenders: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var volumeHold: [String: Date] = [:]
+    /// Whether Sonos still has to note how loud each room is, before the group volume moves.
+    @ObservationIgnored private var isBalanceDue = false
     @ObservationIgnored private let live: Bool
 
     private enum Key {
@@ -113,18 +117,18 @@ final class Remote {
     }
 
     init(defaults: UserDefaults = .standard, session: URLSession = LocalHTTP.session, lists: SongLists = SongLists(), live: Bool = true,
-         discover: ((URL?) async throws -> [RoomGroup])? = nil) {
+         discover: ((URL?) async throws -> [[RoomGroup]])? = nil) {
         self.defaults = defaults
         self.session = session
         self.lists = lists
         self.live = live
-        self.discover = discover ?? { try await Discovery.groups(seed: $0, session: session) }
+        self.discover = discover ?? { try await Discovery.households(seed: $0, session: session) }
         func stored<T: Decodable>(_ type: T.Type, _ key: String) -> T? {
             defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(type, from: $0) }
         }
-        presets = stored([Preset].self, Key.presets)
+        presets = stored([Readable<Preset>].self, Key.presets)?.compactMap(\.value)
             ?? stored([EarlierPreset].self, "localSonos.presets")?.map { Preset(id: $0.id, name: $0.name, rooms: $0.members.sorted()) } ?? []
-        saved = stored([SavedItem].self, Key.saved) ?? []
+        saved = stored([Readable<SavedItem>].self, Key.saved)?.compactMap(\.value) ?? []
         chosenPreset = defaults.string(forKey: Key.chosenPreset).flatMap(UUID.init)
         let selected = defaults.stringArray(forKey: Key.selection)
         selection = Set(selected ?? [])
@@ -138,16 +142,27 @@ final class Remote {
         rooms = stored([RoomMember].self, Key.rooms) ?? []
     }
 
-    private func save() {
-        func store<T: Encodable>(_ value: T, _ key: String) { defaults.set(try? JSONEncoder().encode(value), forKey: key) }
-        store(presets, Key.presets)
-        store(saved, Key.saved)
+    private func store<T: Encodable>(_ value: T, _ key: String) {
+        if let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: key) }
+    }
+
+    /// Keeps the rooms and which of them are chosen. Every reading of the speakers does, so the presets and the music are
+    /// kept apart, and only when the listener changes them: they may hold what another version of the app saved and this one
+    /// cannot read.
+    private func saveRooms() {
         store(rooms, Key.rooms)
         defaults.set(chosenPreset?.uuidString, forKey: Key.chosenPreset)
         defaults.set(selection.sorted(), forKey: Key.selection)
         defaults.set(leaderID, forKey: Key.leader)
         defaults.set(lastLeaderID, forKey: Key.lastLeader)
     }
+
+    private func savePresets() {
+        store(presets, Key.presets)
+        defaults.set(chosenPreset?.uuidString, forKey: Key.chosenPreset)
+    }
+
+    private func saveMusic() { store(saved, Key.saved) }
 
     // MARK: Finding the speakers
 
@@ -156,9 +171,12 @@ final class Remote {
         endBackgroundTime()
         guard live, polling == nil else { return }
         readSongs()
+        // A reading begun before the app left the screen may be waiting for an answer that was lost.
+        reading?.cancel()
+        reading = nil
         polling = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refresh()
+                await self?.poll()
                 try? await Task.sleep(for: .seconds(self?.phase == .ready ? 4 : 8))
             }
         }
@@ -190,14 +208,45 @@ final class Remote {
         await refresh()
     }
 
+    /// Reads the speakers anew, and returns once the newest reading is over. An earlier one still under way is given up: it
+    /// may be searching at an address since corrected, or have begun before the rooms last changed.
     func refresh() async {
-        guard live, !refreshing else { return }
-        refreshing = true
-        defer { refreshing = false }
+        guard live else { return }
+        reading?.cancel()
+        let own = Task { [weak self] in
+            guard let self else { return }
+            await self.read()
+        }
+        reading = own
+        await withTaskCancellationHandler {
+            await newestReading()
+        } onCancel: {
+            own.cancel()
+        }
+    }
+
+    /// Reads the speakers again, unless they are being read. The listener may have asked for that reading, and starting it over
+    /// would only keep them waiting.
+    func poll() async {
+        if reading == nil { await refresh() } else { await newestReading() }
+    }
+
+    private func newestReading() async {
+        while !Task.isCancelled, let newest = reading {
+            await newest.value
+            if reading == newest { reading = nil }
+        }
+    }
+
+    private func read() async {
         let generation = regroups
         do {
-            adopt(try await topology(), current: generation == regroups)
+            let found = try await topology()
+            // A reading that was given up says nothing about the speakers, whatever came of it.
+            guard !Task.isCancelled else { return }
+            adopt(found, current: generation == regroups)
         } catch {
+            guard !Task.isCancelled else { return }
             speakers = [:]
             failures += 1
             // One missed reply is not worth a warning. Keep showing the rooms and ask again.
@@ -213,9 +262,43 @@ final class Remote {
     private func topology() async throws -> [RoomGroup] {
         let known = rooms.first { $0.id == leaderID } ?? rooms.first
         if let known, let found = try? await speaker(for: known).groups(), !found.isEmpty { return found }
+        try Task.checkCancellation()
         speakers = [:]
         let address = speakerAddress.trimmingCharacters(in: .whitespaces)
-        return try await discover(address.isEmpty ? nil : Discovery.address(address))
+        guard !address.isEmpty else {
+            let found = household(among: try await discover(nil))
+            // Another system may answer while this one restarts. It is taken once this one has been missed twice before, or when
+            // the listener tries again, as they may have moved.
+            guard isKnown(found) || failures > 1 else { throw SonosError("Your speakers are not answering.") }
+            return found
+        }
+        do {
+            return household(among: try await discover(Discovery.address(address)))
+        } catch {
+            try Task.checkCancellation()
+            // The speaker may have been given another address since. If the search finds none either, the address is the news. So it
+            // is if only another system answers, as the listener chose this one by its address.
+            guard let found = try? await discover(nil) else { throw error }
+            let system = household(among: found)
+            guard isKnown(system) else { throw error }
+            return system
+        }
+    }
+
+    /// Whether a room of `household` is on the screen. While there are none, any household will do.
+    private func isKnown(_ household: [RoomGroup]) -> Bool {
+        rooms.isEmpty || !Set(rooms.map(\.id)).isDisjoint(with: household.flatMap(\.rooms).map(\.id))
+    }
+
+    /// Two Sonos systems can share a network. Rooms of one cannot play with rooms of the other, and a speaker lists only
+    /// those of its own, so the app keeps to one system: the one it has been controlling, or else the one with the most rooms.
+    private func household(among found: [[RoomGroup]]) -> [RoomGroup] {
+        let known = Set(rooms.map(\.id))
+        func rank(_ household: [RoomGroup]) -> (Int, Int, Int) {
+            let ids = household.flatMap(\.rooms).map(\.id)
+            return (ids.contains { $0 == leaderID } ? 1 : 0, known.intersection(ids).count, ids.count)
+        }
+        return found.max { rank($0) < rank($1) } ?? []
     }
 
     /// `current` is false when the rooms were regrouped while the reading was taken, so it may show a half-made group.
@@ -239,7 +322,7 @@ final class Remote {
         controlled = selection
         trail = selection
         unchecked = []
-        save()
+        saveRooms()
         // Regrouped in another app, the room a playlist is being added to plays something else now. A start that has
         // not got to its music checks the group itself.
         if loading != nil, let loadingOn, loadingOn != leaderID { stopLoading(quietly: true) }
@@ -258,6 +341,7 @@ final class Remote {
 
     private func refreshPlayback() async {
         guard let leader, let coordinator = try? await speaker(for: leader) else {
+            guard !Task.isCancelled else { return }
             nowPlaying = nil
             groupVolume = nil
             return
@@ -272,10 +356,11 @@ final class Remote {
             }
             for await (id, level) in group { levels[id] = level }
         }
+        guard !Task.isCancelled else { return }
         let now = Date()
         for (id, level) in levels where (volumeHold[id] ?? .distantPast) < now { volumes[id] = level }
         let (current, combined) = await (playing, together)
-        guard leader.id == leaderID else { return }
+        guard !Task.isCancelled, leader.id == leaderID else { return }
         if let current { nowPlaying = current }
         if (volumeHold[Key.groupVolume] ?? .distantPast) < now { groupVolume = combined }
     }
@@ -378,7 +463,7 @@ final class Remote {
         defer {
             // A reading taken in the meantime may show a half-made group too.
             regroups += 1
-            save()
+            saveRooms()
             // A playlist still being added would go on filling the queue of a room that has left the group.
             if let loadingOn, loadingOn != leaderID { stopLoading() }
         }
@@ -556,19 +641,19 @@ final class Remote {
         let preset = Preset(name: name, rooms: selection.sorted(), volumes: keepingVolumes ? volumes.filter { selection.contains($0.key) } : nil)
         presets.append(preset)
         chosenPreset = preset.id
-        save()
+        savePresets()
     }
 
     func rename(_ preset: Preset, to name: String) {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, let index = presets.firstIndex(where: { $0.id == preset.id }) else { return }
         presets[index].name = name
-        save()
+        savePresets()
     }
 
     func delete(_ preset: Preset) {
         presets.removeAll { $0.id == preset.id }
-        save()
+        savePresets()
     }
 
     func roomNames(in preset: Preset) -> String {
@@ -589,7 +674,7 @@ final class Remote {
             saved.append(item)
             if item.kind == .playlist { readSongs() }
         }
-        save()
+        saveMusic()
     }
 
     /// Reads the songs of the saved playlists ahead of time, so that a long one starts at once.
@@ -630,12 +715,12 @@ final class Remote {
 
     func removeSaved(at offsets: IndexSet) {
         saved.remove(atOffsets: offsets)
-        save()
+        saveMusic()
     }
 
     func moveSaved(from offsets: IndexSet, to destination: Int) {
         saved.move(fromOffsets: offsets, toOffset: destination)
-        save()
+        saveMusic()
     }
 
     // MARK: Playing
@@ -824,10 +909,7 @@ final class Remote {
     }
 
     /// Call when the listener starts moving the group volume, so the rooms keep their balance.
-    func beginGroupVolume() {
-        guard live, let leader else { return }
-        Task { try? await speaker(for: leader).snapshotGroupVolume() }
-    }
+    func beginGroupVolume() { isBalanceDue = true }
 
     func setGroupVolume(_ level: Int) {
         groupVolume = level
@@ -844,7 +926,13 @@ final class Remote {
                 do {
                     if key == Key.groupVolume {
                         guard let leader else { break }
-                        try await speaker(for: leader).setGroupVolume(next)
+                        let coordinator = try await speaker(for: leader)
+                        // Sonos goes by the balance it last noted, so it has to note the one of now before the first level.
+                        if isBalanceDue {
+                            isBalanceDue = false
+                            try? await coordinator.snapshotGroupVolume()
+                        }
+                        try await coordinator.setGroupVolume(next)
                     } else {
                         guard let room = rooms.first(where: { $0.id == key }) else { break }
                         try await speaker(for: room).setVolume(next)

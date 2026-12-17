@@ -25,7 +25,7 @@ final class RemoteTests: XCTestCase {
         let session = home.session()
         let seed = home.players[0].location
         let remote = Remote(defaults: defaults, session: session, lists: SongLists(file: songFile, patience: .milliseconds(50))) { _ in
-            try await Speaker.connect(seed, session: session).groups()
+            [try await Speaker.connect(seed, session: session).groups()]
         }
         remote.songs = { _ in throw SonosError("Apple Music is not available.") }
         return remote
@@ -2138,5 +2138,172 @@ final class RemoteTests: XCTestCase {
         await remote.refresh()
         XCTAssertEqual(remote.phase, .unreachable("No Sonos speakers replied."))
         XCTAssertTrue(remote.rooms.isEmpty)
+    }
+
+    /// Finds the simulated household only where `search` says, as when a speaker has another address or none answers.
+    private func remote(_ home: FixtureHousehold, search: @escaping (URL?) async throws -> Void) -> Remote {
+        let session = home.session()
+        let seed = home.players[0].location
+        return Remote(defaults: defaults, session: session, lists: SongLists(file: songFile)) { address in
+            // The household is kept for as long as it can be found.
+            defer { withExtendedLifetime(home) {} }
+            try await search(address)
+            return [try await Speaker.connect(seed, session: session).groups()]
+        }
+    }
+
+    func testSearchesTheNetworkWhenTheStoredAddressNoLongerAnswers() async {
+        defaults.set("10.0.0.9", forKey: "remote.address")
+        let remote = remote(FixtureHousehold([["Kitchen"]])) { address in
+            if address != nil { throw SonosError("The speaker description is unavailable.") }
+        }
+        await remote.refresh()
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen"])
+    }
+
+    func testSaysWhatIsWrongWithAnAddressWhenNoSpeakerIsFoundEither() async {
+        let remote = remote(FixtureHousehold([["Kitchen"]])) { _ in throw SonosError("No Sonos speakers replied.") }
+        remote.speakerAddress = "kitchen"
+        await remote.refresh()
+        XCTAssertEqual(remote.phase, .unreachable("Enter a speaker's IPv4 address or .local hostname."))
+    }
+
+    /// iOS makes the app inactive while it asks for Local Network access, which ends the search that made it ask.
+    func testASearchThatIsInterruptedIsNoFailure() async {
+        let remote = remote(FixtureHousehold([["Kitchen"]])) { _ in try await Task.sleep(for: .seconds(5)) }
+        let search = Task { await remote.refresh() }
+        try? await Task.sleep(for: .milliseconds(50))
+        search.cancel()
+        await search.value
+        XCTAssertEqual(remote.phase, .searching)
+    }
+
+    func testTryAgainDoesNotWaitForTheSearchBeforeIt() async {
+        // A network search takes its time even when nobody waits for it anymore.
+        let remote = remote(FixtureHousehold([["Kitchen"]])) { address in
+            guard address == nil else { return }
+            await withCheckedContinuation { done in DispatchQueue.main.asyncAfter(deadline: .now() + 1) { done.resume() } }
+            throw SonosError("No Sonos speakers replied.")
+        }
+        let search = Task { await remote.refresh() }
+        try? await Task.sleep(for: .milliseconds(50))
+        remote.speakerAddress = "10.0.0.2"
+        let started = ContinuousClock.now
+        await remote.retry()
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertLessThan(ContinuousClock.now - started, .milliseconds(800))
+        await search.value
+        try? await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen"])
+    }
+
+    func testKeepsToOneOfTwoSonosSystems() async {
+        let older = FixtureHousehold([["Attic"]], first: 11), newer = FixtureHousehold([["Kitchen"], ["Office"]])
+        func remote() -> Remote {
+            let seeds = [older, newer].map { ($0.session(), $0.players[0].location) }
+            return Remote(defaults: defaults, session: newer.session(), lists: SongLists(file: songFile)) { _ in
+                var found: [[RoomGroup]] = []
+                for (session, seed) in seeds { found.append(try await Speaker.connect(seed, session: session).groups()) }
+                return found
+            }
+        }
+        // A speaker lists only the rooms of its own system, so those of both would not stay on the screen.
+        let first = remote()
+        for _ in 0..<2 {
+            await first.refresh()
+            XCTAssertEqual(first.rooms.map(\.name), ["Kitchen", "Office"])
+        }
+
+        // The system that was controlled before is the one to look for, even if it is the smaller.
+        defaults.set(older.players[0].id, forKey: "remote.leader")
+        defaults.removeObject(forKey: "remote.rooms")
+        let second = remote()
+        for _ in 0..<2 {
+            await second.refresh()
+            XCTAssertEqual(second.rooms.map(\.name), ["Attic"])
+        }
+    }
+
+    /// All speakers of a system can be gone for a while, as when they restart for an update.
+    func testAnotherSystemIsNotTakenForSpeakersThatMissOneReading() async {
+        let controlled = FixtureHousehold([["Kitchen"], ["Office"]]), other = FixtureHousehold([["Attic"]], first: 11)
+        for address in ["", "10.0.0.2"] {
+            startAfresh()
+            defaults.set(address, forKey: "remote.address")
+            var isGone = false
+            let remote = Remote(defaults: defaults, session: controlled.session(), lists: SongLists(file: songFile)) { address in
+                if isGone, address != nil { throw SonosError("The speaker description is unavailable.") }
+                let home = isGone ? other : controlled
+                return [try await Speaker.connect(home.players[0].location, session: home.session()).groups()]
+            }
+            await remote.refresh()
+            remote.toggle(room("Office", remote))
+            await remote.settle()
+
+            isGone = true
+            for player in controlled.players { player.update { $0.losesRequests["GetZoneGroupState"] = 100 } }
+            await remote.refresh()
+            XCTAssertEqual(remote.phase, .ready, address)
+            XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen", "Office"], address)
+            XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"], address)
+
+            // The listener may have moved, but an address they entered says which system they want.
+            await remote.retry()
+            XCTAssertEqual(remote.rooms.map(\.name), address.isEmpty ? ["Attic"] : ["Kitchen", "Office"], address)
+            remote.speakerAddress = ""
+            await remote.retry()
+            XCTAssertEqual(remote.rooms.map(\.name), ["Attic"], address)
+            for player in controlled.players { player.update { $0.losesRequests = [:] } }
+        }
+    }
+
+    func testPollingLeavesASearchTheListenerAskedForAlone() async {
+        var searches = 0
+        let home = FixtureHousehold([["Kitchen"]])
+        let remote = remote(home) { _ in
+            searches += 1
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        let search = Task { await remote.retry() }
+        while searches == 0 { await Task.yield() }
+        await remote.poll()
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(searches, 1)
+        await search.value
+
+        // With none under way it reads the speakers itself.
+        let before = home.requests.count
+        await remote.poll()
+        XCTAssertGreaterThan(home.requests.count, before)
+    }
+
+    func testAnItemThisVersionCannotReadCostsNoOther() async {
+        let music = Data(#"[{"id":"pl.jazz","kind":"playlist","appleIDs":["pl.jazz"],"title":"Jazz","subtitle":"Playlist"},{"id":"l.1","kind":"album","appleIDs":["l.1"],"title":"Blue","subtitle":"Album"}]"#.utf8)
+        let presets = Data(#"[{"id":"0E5B2F0C-4F0B-4C3E-9B0B-2D6C7C0A1F11","name":"Desk","rooms":["RINCON_A"]},{"name":"Later"}]"#.utf8)
+        defaults.set(music, forKey: "remote.saved")
+        defaults.set(presets, forKey: "remote.presets")
+        let home = FixtureHousehold([["Kitchen"]])
+        let remote = remote(home)
+        XCTAssertEqual(remote.saved.map(\.title), ["Jazz"])
+        XCTAssertEqual(remote.presets.map(\.name), ["Desk"])
+
+        await remote.refresh()
+        XCTAssertEqual(remote.phase, .ready)
+        // A version that can read them still finds them.
+        XCTAssertEqual(defaults.data(forKey: "remote.saved"), music)
+        XCTAssertEqual(defaults.data(forKey: "remote.presets"), presets)
+    }
+
+    func testTheGroupVolumeKeepsTheBalanceTheRoomsHaveNow() async {
+        let (home, remote) = await playingDownstairs()
+        home["Kitchen"].update { $0.log = [] }
+        remote.beginGroupVolume()
+        remote.setGroupVolume(30)
+        remote.setGroupVolume(35)
+        await remote.settle()
+        XCTAssertEqual(home["Kitchen"].log, ["SnapshotGroupVolume", "SetGroupVolume"])
+        XCTAssertEqual(home["Kitchen"].groupVolume, 35)
     }
 }

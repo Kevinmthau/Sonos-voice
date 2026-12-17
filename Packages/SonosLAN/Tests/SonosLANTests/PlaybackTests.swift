@@ -94,6 +94,33 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(kitchen.log.filter { $0.hasPrefix("Add") }, ["AddURIToQueue"])
     }
 
+    /// The rooms are looked at again right before Sonos is asked for the playlist.
+    func testRoomsThatCannotBeConfirmedAreNotTakenForARefusedPlaylist() async throws {
+        for regrouping in [true, false] {
+            let home = FixtureHousehold([["Kitchen", "Den"]])
+            home.playlists["pl.abc123"] = ["10", "11"]
+            let kitchen = home["Kitchen"]
+            let speaker = try await home.speaker("Kitchen")
+            if regrouping {
+                home.incompleteReadingsAfter(1, count: 4)
+            } else {
+                kitchen.afterAction = { kitchen, action in if action == "GetZoneGroupState" { kitchen.losesRequests[action] = 1 } }
+            }
+            do {
+                try await speaker.playApplePlaylist([catalog, personal], title: "Jazz", expectedRooms: Set(home.players.map(\.id)), songs: songs(["30"]))
+                XCTFail("Played in rooms that were not confirmed")
+            } catch {
+                if regrouping {
+                    XCTAssertEqual(error.localizedDescription, "Sonos is still regrouping rooms. Try again in a moment.")
+                } else {
+                    XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+                }
+            }
+            XCTAssertFalse(kitchen.wasAsked)
+            XCTAssertEqual(kitchen.log, [])
+        }
+    }
+
     func testTriesThePlaylistsOtherIDWhenSonosRefusesTheFirst() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         home.playlists["p.XyZ789"] = ["20", "21"]
@@ -1311,6 +1338,27 @@ final class PlaybackTests: XCTestCase {
         } catch {}
         XCTAssertEqual(kitchen.source, kitchen.queueURI)
         XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
+    func testAStationAppleMusicLacksLeavesTheQueueWhereItWas() async throws {
+        // A song that is only starting counts as playing.
+        for (state, after) in [("PLAYING", "PLAYING"), ("TRANSITIONING", "PLAYING"), ("PAUSED_PLAYBACK", "STOPPED")] {
+            let home = FixtureHousehold([["Kitchen"]])
+            let kitchen = home["Kitchen"]
+            home.missingStations = ["ra.999"]
+            kitchen.queue = ["1", "2", "3"]
+            kitchen.source = kitchen.queueURI
+            kitchen.track = 3
+            kitchen.played = 75
+            kitchen.state = state
+            do {
+                try await home.speaker("Kitchen").playAppleStation(AppleStationID("ra.999")!, title: "Gone Station")
+                XCTFail("A missing station should not play")
+            } catch {}
+            XCTAssertEqual(kitchen.state, after, state)
+            XCTAssertEqual(kitchen.track, 3, state)
+            XCTAssertEqual(kitchen.played, 75, state)
+        }
     }
 
     func testAStationDoesNotStartWhenTheGroupChanged() async throws {

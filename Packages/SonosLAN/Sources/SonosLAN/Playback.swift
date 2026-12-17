@@ -51,7 +51,7 @@ public struct NowPlaying: Equatable, Sendable {
         self.track = track
     }
 
-    public var isPlaying: Bool { state == "PLAYING" || state == "TRANSITIONING" }
+    public var isPlaying: Bool { Speaker.makesSound(state) }
     /// A station has no previous track to return to.
     public var isStation: Bool { source.hasPrefix("x-sonosapi-radio:") || Self.broadcasts.contains(where: source.hasPrefix) }
     /// Sources that play one continuous stream, such as an internet radio station.
@@ -134,17 +134,30 @@ extension Speaker {
 public struct TransportSource: Equatable, Sendable {
     public let uri: String
     public let metadata: String
+    /// The number of the current song and the time it has played, when the source is the queue.
+    var track: Int?
+    var elapsed: String?
 }
 
 extension Speaker {
     public func transportSource() async throws -> TransportSource {
         let media = try await av("GetMediaInfo")
-        return try TransportSource(uri: media.value("CurrentURI"), metadata: media.value("CurrentURIMetaData"))
+        var source = try TransportSource(uri: media.value("CurrentURI"), metadata: media.value("CurrentURIMetaData"))
+        if source.uri.hasPrefix("x-rincon-queue:"), let position = try? await av("GetPositionInfo") {
+            source.track = try? position.number("Track")
+            source.elapsed = try? position.value("RelTime")
+        }
+        return source
     }
 
-    /// Sets the group's transport back to `source` without playing it.
+    /// Sets the group's transport back to `source` without playing it. A queue starts over when it is selected, so it is
+    /// moved back to the song it was at. If Sonos will not, the queue is still there, at its beginning.
     public func restore(_ source: TransportSource) async throws {
         _ = try await av("SetAVTransportURI", [("CurrentURI", source.uri), ("CurrentURIMetaData", source.metadata)])
+        guard let track = source.track, track > 0, (try? await seek(to: track)) != nil else { return }
+        // Sonos says NOT_IMPLEMENTED when it does not know the time.
+        guard let elapsed = source.elapsed, elapsed.first?.isNumber == true, elapsed != "0:00:00" else { return }
+        _ = try? await av("Seek", [("Unit", "REL_TIME"), ("Target", elapsed)])
     }
 }
 
@@ -179,15 +192,15 @@ extension Speaker {
     /// Replaces what the group plays with an Apple Music station. Ask the group's coordinator.
     ///
     /// Sonos accepts any station address and only refuses one that Apple Music lacks when asked to play it.
-    /// The group's previous source is then put back, and played again if it was playing, so the group is not
-    /// left on a station that cannot play. Nothing is put back after other failures: the group may have
+    /// The group's previous source is then put back where it was, and played again if it was playing, so the group is
+    /// not left on a station that cannot play. Nothing is put back after other failures: the group may have
     /// changed by then, and setting a source on a speaker that joined another group would pull it out.
     public func playAppleStation(_ station: AppleStationID, title: String, expectedRooms: Set<String>? = nil) async throws {
         let (context, playing) = try await appleContext()
         let resource = try context.station(station, title: title, playingSerial: playing)
         try await confirmPlaybackRooms(expectedRooms)
         let previous = try? await transportSource()
-        let wasPlaying = await isPlaying()
+        let wasPlaying = await transportState().map(Self.makesSound) == true
         do {
             _ = try await av("SetAVTransportURI", [("CurrentURI", resource.uri), ("CurrentURIMetaData", resource.metadata)])
         } catch let fault as SOAPFault {
@@ -661,20 +674,20 @@ extension Speaker {
             // The request waits for any earlier one at this speaker, then notes the queue's length and adds the playlist.
             let request = await QueueAdds.shared.add(on: self.id) { await self.attempt(resource, expectedRooms: expectedRooms) }
             guard let attempt = try await request.result()?.get() else { continue }
-            switch attempt.result {
-            case .success(let added):
+            switch attempt {
+            case .added(let added):
                 if added.count > 0 { return (added, "") }
-            case .failure(let error) where (error as? SonosError)?.errorDescription == Self.groupChanged:
+            case .notSent(let error):
                 throw error
-            case .failure(let fault as SOAPFault):
+            case .failed(let fault as SOAPFault, _, _):
                 rejected = "Sonos could not open “\(title)” (error \(fault.code))."
-            case .failure(let error):
+            case .failed(let error, let landed, let unknown):
                 // Sonos may have added the playlist anyway, and the queue tells. A request that ran out of time or
                 // lost its answer may still be adding a long playlist, so it was waited for, and it is never sent
                 // again: a late copy would land behind the first. A request that failed quickly is over, and the
                 // next way is tried.
-                if let late = attempt.landed { return (late, "") }
-                if Self.unfinished(error) || attempt.unknown {
+                if let landed { return (landed, "") }
+                if Self.unfinished(error) || unknown {
                     throw SonosError("Sonos did not answer while adding “\(title)”. It may still appear in the queue.")
                 }
                 rejected = "Sonos could not add “\(title)”: \(error.localizedDescription)"
@@ -690,20 +703,20 @@ extension Speaker {
         do {
             try await confirmPlaybackRooms(expectedRooms)
         } catch {
-            return Attempt(result: .failure(error), landed: nil, unknown: false)
+            return .notSent(error)
         }
         let before = try? await queueLength()
         do {
-            return Attempt(result: .success(try await addToQueue(playlist)), landed: nil, unknown: false)
+            return .added(try await addToQueue(playlist))
         } catch {
             // Without the queue's length before, a failure that is not a refusal cannot show whether it was added.
             guard !(error is SOAPFault), let before else {
-                return Attempt(result: .failure(error), landed: nil, unknown: !(error is SOAPFault))
+                return .failed(error, landed: nil, unknown: !(error is SOAPFault))
             }
             guard let length = await settledQueueLength(beyond: before, patient: Self.unfinished(error)) else {
-                return Attempt(result: .failure(error), landed: nil, unknown: false)
+                return .failed(error, landed: nil, unknown: false)
             }
-            return Attempt(result: .failure(error), landed: Added(first: before + 1, count: length - before), unknown: false)
+            return .failed(error, landed: Added(first: before + 1, count: length - before), unknown: false)
         }
     }
 
@@ -899,12 +912,14 @@ private struct Added: Sendable {
     let count: Int
 }
 
-/// What a request to add a playlist got, and where the playlist went when the answer did not say.
-private struct Attempt: @unchecked Sendable {
-    let result: Result<Added, Error>
-    let landed: Added?
-    /// Whether the playlist may have been added without the queue showing it.
-    let unknown: Bool
+/// What became of a request to add a playlist.
+private enum Attempt: Sendable {
+    case added(Added)
+    /// The rooms could not be confirmed right before the request, so Sonos was never asked.
+    case notSent(Error)
+    /// `landed` is where the playlist went after all, when the queue shows it. `unknown` is whether it may have been added
+    /// without the queue showing it.
+    case failed(Error, landed: Added?, unknown: Bool)
 }
 
 /// The latest request to add a whole playlist at each speaker, which may still be running after its start was

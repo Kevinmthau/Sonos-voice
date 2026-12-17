@@ -19,6 +19,7 @@ public enum Discovery {
         try await households(seed: seed, session: session).flatMap { $0 }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    /// The groups of each Sonos system on the network. There can be two, as when older speakers stay on the S1 app.
     public static func households(seed: URL? = nil, session: URLSession = LocalHTTP.session) async throws -> [[RoomGroup]] {
         let locations: [URL]
         if let seed { locations = [seed] } else {
@@ -124,7 +125,7 @@ private final class BonjourDiscovery: NSObject, @preconcurrency NetServiceBrowse
             browser.searchForServices(ofType: "_sonos._tcp.", inDomain: "local.")
             Task {
                 try? await Task.sleep(for: .seconds(3))
-                finish(.success(Array(locations)))
+                finish(.success(locations.sorted { $0.absoluteString < $1.absoluteString }))
             }
         }
     }
