@@ -78,7 +78,7 @@ extension Speaker {
                 let state = await transportState()
                 if let state, !Self.makesSound(state) { return .none }
                 if await isTV() { return .tv }
-                if error is SOAPFault { refusals += 1 } else { losses += 1 }
+                if error is URLError { losses += 1 } else { refusals += 1 }
                 let failure = state == nil ? Sound.unknown(error) : .music(error)
                 if refusals == 10 || (refusals > 0 && state == "PLAYING") {
                     if (try? await av("Stop")) != nil { return .none }

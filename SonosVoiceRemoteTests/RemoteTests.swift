@@ -535,6 +535,42 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.notice)
     }
 
+    func testRoomsThatCouldNotBeGroupedStopWhenUncheckedOneAfterTheOther() async {
+        let (home, remote) = await playingApart()
+        home["Kitchen"].setDelay(0.2, for: "Pause")
+        remote.toggle(room("Kitchen", remote))
+        try? await Task.sleep(for: .milliseconds(500))
+        XCTAssertTrue(remote.roomsBusy)
+        remote.toggle(room("Den", remote))
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["PAUSED_PLAYBACK", "PAUSED_PLAYBACK", "STOPPED"])
+        XCTAssertTrue(remote.selection.isEmpty)
+        XCTAssertNil(remote.notice)
+    }
+
+    func testEveryClearedRoomIsTriedAgainAfterAFailure() async {
+        let (home, remote) = await playingDownstairs()
+        let office = home["Office"]
+        office.queue = ["9"]
+        office.track = 1
+        office.source = office.queueURI
+        office.state = "PLAYING"
+        office.faultingOnce = ["Pause", "Stop"]
+        office.setDelay(0.2, for: "Stop")
+        // Office is cleared before it has joined.
+        remote.toggle(room("Office", remote))
+        remote.clearRooms()
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(remote.roomsBusy)
+        remote.toggle(room("Kitchen", remote))
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        XCTAssertEqual(office.state, "PAUSED_PLAYBACK")
+        XCTAssertEqual(home["Kitchen"].state, "PAUSED_PLAYBACK")
+        XCTAssertTrue(remote.selection.isEmpty)
+        XCTAssertNil(remote.notice)
+    }
+
     func testChoosingOtherRoomsLeavesTheMusicOfRoomsThatCouldNotBeGrouped() async {
         let (home, remote) = await playingApart()
         remote.apply(Preset(name: "Work", rooms: [home["Office"].id]))

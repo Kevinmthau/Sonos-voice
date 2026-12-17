@@ -384,7 +384,10 @@ final class Remote {
             failure = error
             speakers = [:]
             // The rooms were cleared again in the meantime, which is about to try once more.
-            if !cleared.isEmpty || (needsRegroup && selection.isEmpty) { return false }
+            if !cleared.isEmpty || (needsRegroup && selection.isEmpty) {
+                cleared.formUnion(stopping)
+                return false
+            }
             lastLeaderID = leaderID ?? lastLeaderID
             notice = "Sonos did not confirm that the music stopped. \(error.localizedDescription)"
                 + (unfinished.map { " The rest of “\($0.title)” was not added." } ?? "")
@@ -393,7 +396,7 @@ final class Remote {
         }
         let remaining = failure as? NotSilenced
         if selection.isEmpty { selection = (remaining?.playing ?? []).intersection(rooms.map(\.id)) }
-        controlled = remaining?.playing ?? []
+        controlled = controlled.subtracting(stopping).union(remaining?.playing ?? [])
         leaderID = remaining?.leader
         if leaderID == nil {
             nowPlaying = nil
