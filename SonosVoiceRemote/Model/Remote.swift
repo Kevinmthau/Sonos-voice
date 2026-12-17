@@ -375,9 +375,16 @@ final class Remote {
             stopLoading(quietly: true)
         }
         var failure: Error?
-        do { try await silence(stopping) } catch {
+        do {
+            let leaders = try await silence(stopping)
+            // Another app may have changed who leads.
+            if let leader = leaders.first(where: { $0 == leaderID }) ?? leaders.first { lastLeaderID = leader }
+        } catch {
             failure = error
             speakers = [:]
+            // The rooms were cleared again in the meantime, which is about to try once more.
+            if !cleared.isEmpty || (needsRegroup && selection.isEmpty) { return false }
+            lastLeaderID = leaderID ?? lastLeaderID
             notice = "Sonos did not confirm that the music stopped. \(error.localizedDescription)"
                 + (unfinished.map { " The rest of “\($0.title)” was not added." } ?? "")
             // The rooms chosen since may go on with that music.
@@ -386,7 +393,6 @@ final class Remote {
         let remaining = failure as? NotSilenced
         if selection.isEmpty { selection = (remaining?.playing ?? []).intersection(rooms.map(\.id)) }
         controlled = remaining?.playing ?? []
-        lastLeaderID = leaderID ?? lastLeaderID
         leaderID = remaining?.leader
         if leaderID == nil {
             nowPlaying = nil
@@ -396,8 +402,8 @@ final class Remote {
     }
 
     /// Any speaker can silence rooms, so if one does not answer another is asked. If three do not, it is the network.
-    private func silence(_ stopping: Set<String>) async throws {
-        guard rooms.contains(where: { stopping.contains($0.id) }) else { return }
+    private func silence(_ stopping: Set<String>) async throws -> [String] {
+        guard rooms.contains(where: { stopping.contains($0.id) }) else { return [] }
         let others = rooms.filter { $0.id != leaderID }
         let asked = [leader].compactMap { $0 } + others.filter { stopping.contains($0.id) } + others.filter { !stopping.contains($0.id) }
         var failure: Error?
@@ -411,6 +417,7 @@ final class Remote {
             }
         }
         if let failure { throw failure }
+        return []
     }
 
     // MARK: Presets

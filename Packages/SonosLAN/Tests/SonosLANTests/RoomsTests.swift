@@ -170,8 +170,10 @@ final class RoomsTests: XCTestCase {
     func testAPauseThatGotLostIsSentAgain() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         play(home["Kitchen"])
-        home["Kitchen"].losesRequests["Pause"] = 1
-        try await home.speaker("Kitchen").silence(ids(home, "Kitchen"))
+        // Wi-Fi can lose the next request too.
+        home["Kitchen"].losesRequests = ["Pause": 1, "GetTransportInfo": 1, "GetMediaInfo": 1]
+        let leaders = try await home.speaker("Kitchen").silence(ids(home, "Kitchen"))
+        XCTAssertEqual(leaders, [home["Kitchen"].id])
         XCTAssertEqual(home["Kitchen"].state, "PAUSED_PLAYBACK")
         XCTAssertEqual(home["Kitchen"].log, ["Pause"])
     }
@@ -241,6 +243,22 @@ final class RoomsTests: XCTestCase {
         play(home["Kitchen"])
         playing = try await stillPlaying(home, askedOf: "Kitchen", "Office")
         XCTAssertEqual(playing?.rooms, ["Office"])
+        // Kitchen was not to be silenced, so it is nobody's to control.
+        XCTAssertNotNil(playing)
+        XCTAssertNil(playing?.leader)
+    }
+
+    func testARoomThatLeftWithoutSonosSayingSoIsQuiet() async throws {
+        let home = FixtureHousehold([["Den", "Kitchen"], ["Office", "Patio"]])
+        play(home["Den"])
+        let speaker = try await home.speaker("Den")
+        // Once Kitchen has been asked to leave, Sonos leaves Office's group out of its readings.
+        home["Kitchen"].afterAction = { player, action in
+            if action == "BecomeCoordinatorOfStandaloneGroup" { player.household.incompleteReadingsAfter(0, count: 1_000) }
+        }
+        try await speaker.silence(ids(home, "Kitchen"))
+        XCTAssertEqual(home["Den"].state, "PLAYING")
+        XCTAssertEqual(home["Kitchen"].state, "STOPPED")
     }
 
     func testSilencingStopsTheRoomsItCanSeeWhenSonosLeavesOneOut() async throws {

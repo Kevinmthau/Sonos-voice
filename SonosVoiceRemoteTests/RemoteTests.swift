@@ -384,6 +384,29 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(home["Living Room"].state, "PAUSED_PLAYBACK")
         XCTAssertTrue(remote.selection.isEmpty)
         XCTAssertNil(remote.notice)
+
+        remote.toggle(room("Kitchen", remote))
+        remote.toggle(room("Living Room", remote))
+        await remote.settle()
+        XCTAssertEqual(home["Living Room"].queue, ["1", "2"])
+        XCTAssertEqual(remote.nowPlaying?.title, "Song 1")
+    }
+
+    func testClearingAgainWhileTheMusicGoesOnTriesAgain() async {
+        let (home, remote) = await playingDownstairs()
+        home["Kitchen"].faultingOnce = ["Pause", "Stop"]
+        home["Kitchen"].setDelay(0.2, for: "Stop")
+        remote.clearRooms()
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(remote.roomsBusy)
+        remote.apply(Preset(name: "Work", rooms: [home["Office"].id]))
+        remote.clearRooms()
+        await remote.settle()
+        await remote.refresh()
+        XCTAssertEqual(home["Kitchen"].state, "PAUSED_PLAYBACK")
+        XCTAssertTrue(remote.selection.isEmpty)
+        XCTAssertEqual(home.layout, [["Kitchen"], ["Living Room"], ["Office"]])
+        XCTAssertNil(remote.notice)
     }
 
     func testARoomCheckedAgainAfterClearHasItsQueue() async {
