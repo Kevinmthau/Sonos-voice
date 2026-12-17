@@ -714,7 +714,7 @@ final class RemoteTests: XCTestCase {
         home["Office"].faulting = ["SetAVTransportURI"]
         home["Office"].setDelay(0.5, for: "SetAVTransportURI")
         toggle("Living Room", "Office", on: remote)
-        try? await Task.sleep(for: .milliseconds(600))
+        await wait { home["Office"].update { $0.arrived.contains("SetAVTransportURI") } }
         XCTAssertTrue(remote.roomsBusy)
         toggle("Kitchen", "Office", "Living Room", on: remote)
         await remote.settle()
@@ -773,7 +773,7 @@ final class RemoteTests: XCTestCase {
             home["Office"].faultsLeft = ["SetAVTransportURI": 1]
             home["Office"].setDelay(0.3, for: "SetAVTransportURI")
             remote.apply(work(home))
-            try? await Task.sleep(for: .milliseconds(100))
+            await wait { home["Office"].update { $0.arrived.contains("SetAVTransportURI") } }
             XCTAssertTrue(remote.roomsBusy)
             if again { remote.apply(work(home)) } else { toggle("Office", on: remote) }
             await remote.settle()
@@ -879,7 +879,7 @@ final class RemoteTests: XCTestCase {
             home["Kitchen"].losesRequests["BecomeCoordinatorOfStandaloneGroup"] = 1
             home["Kitchen"].setDelay(0.3, for: "BecomeCoordinatorOfStandaloneGroup")
             toggle("Kitchen", on: remote)
-            try? await Task.sleep(for: .milliseconds(500))
+            await wait { home["Kitchen"].update { $0.arrived.contains("BecomeCoordinatorOfStandaloneGroup") } }
             XCTAssertTrue(remote.roomsBusy)
             for player in home.players { player.update { $0.losesRequests["GetZoneGroupState"] = 100 } }
             await remote.settle()
@@ -890,20 +890,64 @@ final class RemoteTests: XCTestCase {
         }
     }
 
-    func testTheMusicMovesWhileItsSpeakerIsTooBusyAddingSongsToAnswer() async {
+    func testSaysSoWhenTheMusicDoesNotArrive() async {
+        let (home, remote) = await playingInTheKitchen()
+        home["Kitchen"].afterAction = { [unowned home] _, action in
+            if action == "BecomeCoordinatorOfStandaloneGroup" { home["Office"].state = "STOPPED" }
+        }
+        toggle("Office", "Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertEqual(remote.notice, "The music stopped as it moved to the rooms you checked. Start it again there.")
+    }
+
+    func testARoomThatIsGoneCanBeSwappedWhileSongsAreAddedToIt() async {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         let kitchen = home["Kitchen"]
         kitchen.delays["AddMultipleURIsToQueue"] = 0.05
         let remote = await remoteInTheKitchen(home, songs: long)
         remote.play(playlist)
         await wait { remote.loading != nil }
-        kitchen.update { $0.losesRequests["GetTransportInfo"] = 100 }
+        playItsOwnMusic(home["Office"])
+        kitchen.update { kitchen in
+            for action in ["describe", "GetZoneGroupState", "GetTransportInfo", "GetMediaInfo", "Pause", "Stop", "BecomeCoordinatorOfStandaloneGroup"] {
+                kitchen.losesRequests[action] = 1000
+            }
+        }
         toggle("Office", "Kitchen", on: remote)
         await remote.settle()
-        await wait { remote.starting == nil }
-        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "PLAYING"])
+        XCTAssertEqual(home["Office"].state, "PLAYING")
+        XCTAssertEqual(home["Office"].queue, ["9"])
         XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
-        XCTAssertLessThan(kitchen.update { $0.songsAdded }, long.count)
+        XCTAssertNotNil(remote.notice)
+    }
+
+    func testSaysTheRestWasNotAddedWhereTheMusicPlaysOn() async {
+        let home = FixtureHousehold([["Kitchen"], ["Living Room"], ["Office"]])
+        home["Kitchen"].delays["AddMultipleURIsToQueue"] = 0.05
+        let remote = await remoteInTheKitchen(home, songs: long)
+        toggle("Living Room", on: remote)
+        remote.toggleSaved(playlist)
+        remote.play(playlist)
+        await wait { remote.loading != nil }
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Kitchen", "Living Room"])
+        toggle("Kitchen", on: remote)
+        remote.apply(Preset(name: "Work", rooms: [home["Office"].id]))
+        await remote.settle()
+        XCTAssertEqual(home["Living Room"].state, "PLAYING")
+        XCTAssertEqual(remote.notice, "The rest of “Jazz” was not added.")
+    }
+
+    func testAPresetKeepsItsMusicWhenTheRoomBeforeIsTappedByMistake() async {
+        let (home, remote) = await playingInTheKitchen()
+        playItsOwnMusic(home["Office"])
+        remote.apply(Preset(name: "Work", rooms: [home["Office"].id]))
+        toggle("Kitchen", "Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home["Office"].queue, ["9"])
+        XCTAssertEqual(home["Office"].state, "PLAYING")
+        XCTAssertNotEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertNil(remote.notice)
     }
 
     func testAPresetWithTheRoomTheMusicIsMovingToTakesItOver() async {
@@ -953,7 +997,7 @@ final class RemoteTests: XCTestCase {
         let (home, remote) = await playingInTheKitchen()
         home["Office"].setDelay(0.5, for: "SetAVTransportURI")
         toggle("Office", "Kitchen", on: remote)
-        try? await Task.sleep(for: .milliseconds(600))
+        await wait { home["Office"].update { $0.arrived.contains("SetAVTransportURI") } }
         XCTAssertTrue(remote.roomsBusy)
         toggle("Kitchen", on: remote)
         await remote.settle()
@@ -969,7 +1013,7 @@ final class RemoteTests: XCTestCase {
         home["Office"].faulting = ["SetAVTransportURI"]
         home["Office"].setDelay(0.5, for: "SetAVTransportURI")
         toggle("Office", "Kitchen", on: remote)
-        try? await Task.sleep(for: .milliseconds(600))
+        await wait { home["Office"].update { $0.arrived.contains("SetAVTransportURI") } }
         XCTAssertTrue(remote.roomsBusy)
         toggle("Living Room", "Office", on: remote)
         await remote.settle()
@@ -1003,7 +1047,7 @@ final class RemoteTests: XCTestCase {
                 home["Living Room"].setDelay(0.5, for: "SetAVTransportURI")
                 if refuses { home["Living Room"].faulting = ["SetAVTransportURI"] }
                 remote.apply(Preset(name: "Downstairs", rooms: [home["Kitchen"].id, home["Living Room"].id]))
-                try? await Task.sleep(for: .milliseconds(100))
+                await wait { home["Living Room"].update { $0.arrived.contains("SetAVTransportURI") } }
                 XCTAssertTrue(remote.roomsBusy)
                 for name in taps { toggle(name, on: remote) }
                 await remote.settle()
@@ -1054,7 +1098,7 @@ final class RemoteTests: XCTestCase {
         home["Living Room"].faulting = ["SetAVTransportURI"]
         home["Living Room"].setDelay(0.5, for: "SetAVTransportURI")
         remote.apply(Preset(name: "Downstairs", rooms: [home["Kitchen"].id, home["Living Room"].id]))
-        try? await Task.sleep(for: .milliseconds(100))
+        await wait { home["Living Room"].update { $0.arrived.contains("SetAVTransportURI") } }
         XCTAssertTrue(remote.roomsBusy)
         toggle("Office", "Living Room", "Kitchen", on: remote)
         await remote.settle()
@@ -1068,7 +1112,7 @@ final class RemoteTests: XCTestCase {
         for name in ["Living Room", "Kitchen"] {
             startAfresh()
             let (home, remote) = await playingDownstairs()
-            home["Office"].losesRequests["GetZoneGroupState"] = 1
+            home["Office"].losesRequests["GetZoneGroupState"] = 2
             toggle(name, on: remote)
             remote.apply(Preset(name: "Work", rooms: [home["Office"].id]))
             await remote.settle()

@@ -216,6 +216,8 @@ final class FixturePlayer {
     var afterAction: ((FixturePlayer, String) -> Void)?
     /// Seconds an action takes to answer. Its change happens when it answers.
     var delays: [String: Double] = [:]
+    /// The actions this player was asked for, also those it has not answered yet.
+    private(set) var arrived: Set<String> = []
     /// When the request being handled is done. A speaker handles one at a time, so the others wait for it.
     private var busyUntil = 0.0
 
@@ -246,7 +248,9 @@ final class FixturePlayer {
         defer { household.lock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
         let header = request.value(forHTTPHeaderField: "SOAPACTION") ?? ""
-        let own = delays[String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")] ?? 0
+        let action = String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")
+        arrived.insert(action)
+        let own = delays[action] ?? 0
         guard own > 0 || busyUntil > now else { return 0 }
         // The extra millisecond keeps requests that waited for the same one in order.
         busyUntil = max(busyUntil, now) + own + 0.001

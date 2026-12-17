@@ -287,7 +287,8 @@ final class Remote {
         if selection.isEmpty { chosenPreset = nil }
         selection.formSymmetricDifference([room.id])
         if selection.contains(room.id) { unchecked.remove(room.id) } else { unchecked.insert(room.id) }
-        trail = selection.isEmpty ? [] : trail.union(selection)
+        // Once the listener has started over, the rooms left behind would join the new ones without their music.
+        trail = selection.isEmpty ? [] : trail.union(trail.isDisjoint(with: together) ? selection.subtracting(together) : selection)
         // A room taken out of the preset is not one that is off, even if it goes off later.
         if let chosen = presets.first(where: { $0.id == chosenPreset }), availableRooms(in: chosen) != selection { chosenPreset = nil }
         presetVolumes = nil
@@ -421,6 +422,9 @@ final class Remote {
             heirID = nil
             controlled = target
             together = target
+            if moves == true, let leaderID, (try? await speaker.canHandOver(musicOf: leaderID)) == false, !needsRegroup {
+                notice = "The music stopped as it moved to the rooms you checked. Start it again there."
+            }
             if !needsRegroup, let levels = presetVolumes {
                 presetVolumes = nil
                 for (id, level) in levels where target.contains(id) { setVolume(level, for: id) }
@@ -448,9 +452,7 @@ final class Remote {
         guard let source = heirID ?? leaderID, cleared.isEmpty, !target.isEmpty, target.isDisjoint(with: together),
               !trail.isDisjoint(with: together), together.isSubset(of: unchecked),
               let entry = rooms.first(where: { target.contains($0.id) }) else { return false }
-        // While songs are being added to the speaker, it may be too busy to answer, and it is known to play.
-        let isAddingSongs = loadingOn != nil
-        return try await speaker(for: entry).canHandOver(musicOf: source) ?? (isAddingSongs ? true : nil)
+        return try await speaker(for: entry).canHandOver(musicOf: source)
     }
 
     /// Stops the music in rooms that were cleared or unchecked, and reports whether it did. If not, the listener is told.
@@ -499,8 +501,10 @@ final class Remote {
             nowPlaying = nil
             groupVolume = nil
         }
-        // Who chose the room again finds the queue as it was left.
-        if failure == nil, starting == nil, let unfinished, let filling, selection.contains(filling) { notice = Self.restMessage(unfinished) }
+        // Who chose the room again finds the queue as it was left, and rooms of its group may play on.
+        if failure == nil, starting == nil, let unfinished, let filling, selection.contains(filling) || !together.isEmpty {
+            notice = Self.restMessage(unfinished)
+        }
         return failure == nil
     }
 
@@ -510,8 +514,10 @@ final class Remote {
     /// not, it is the network.
     private func silence(_ stopping: Set<String>) async throws -> [String] {
         guard rooms.contains(where: { stopping.contains($0.id) }) else { return [] }
-        let others = rooms.filter { $0.id != leaderID }
-        let asked = [leader].compactMap { $0 } + others.filter { stopping.contains($0.id) } + others.filter { !stopping.contains($0.id) }
+        // A room chosen instead comes first, since the others may be off.
+        let next = rooms.first { selection.contains($0.id) && !stopping.contains($0.id) }
+        let others = rooms.filter { $0.id != leaderID && $0.id != next?.id }
+        let asked = [next, leader].compactMap { $0 } + others.filter { stopping.contains($0.id) } + others.filter { !stopping.contains($0.id) }
         var failure: Error?
         for room in asked.prefix(3) {
             do {
