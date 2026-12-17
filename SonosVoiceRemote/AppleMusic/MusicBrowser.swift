@@ -47,7 +47,9 @@ final class MusicBrowser {
     private(set) var foundSongs: [SongChoice] = []
     private(set) var loading = false
     private(set) var searching = false
-    private(set) var problem: String?
+    /// Why the listener's own music, or the last search, could not be loaded.
+    private(set) var loadProblem: String?
+    private(set) var searchProblem: String?
 
     func connect() async {
         authorization = await MusicAuthorization.request()
@@ -67,9 +69,9 @@ final class MusicBrowser {
             let library = try await PlaylistSongs.libraryPages(request)
             let cloudIDs = PlaylistSongs.mediaPlaylistIDs()
             playlists = library.compactMap { MusicChoice($0, cloudIDs: cloudIDs) }
-            problem = nil
+            loadProblem = nil
         } catch {
-            problem = "Apple Music could not load your playlists. Check that you are signed in to Music, then try again."
+            loadProblem = "Apple Music could not load your playlists. Check that you are signed in to Music, then try again."
         }
         recent = await recents
         recentSongs = await songs
@@ -80,6 +82,7 @@ final class MusicBrowser {
         guard authorization == .authorized, !term.isEmpty else {
             found = []
             foundSongs = []
+            searchProblem = nil
             searching = false
             return
         }
@@ -92,12 +95,12 @@ final class MusicBrowser {
             guard !Task.isCancelled else { return }
             found = response.stations.compactMap(MusicChoice.init) + response.playlists.compactMap { MusicChoice($0) }
             foundSongs = response.songs.compactMap(SongChoice.init)
-            problem = nil
+            searchProblem = nil
         } catch {
             guard !Task.isCancelled else { return }
             found = []
             foundSongs = []
-            problem = "Apple Music search is not available right now. \(error.localizedDescription)"
+            searchProblem = "Apple Music search is not available right now. \(error.localizedDescription)"
         }
     }
 

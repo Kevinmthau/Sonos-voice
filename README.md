@@ -20,7 +20,9 @@ In **Add from Apple Music**, recently played songs and song search results open 
 
 The station is the song's own station, such as “Blue In Green Station”, not the artist's station. Apple Music names it `ra.` followed by the song's catalog ID, and the app plays nothing when Apple Music offers a different station. Sonos streams the station itself, as it does any Apple Music station. The app can make a station from what is playing when the song is from Apple Music; for a song from your library, this iPhone must use the same Apple Account as Sonos.
 
-If the app finds no speakers, enter the IP address of one speaker when asked. The Sonos app lists it under Settings → System → About My System.
+If the app finds no speakers, enter the IP address of one speaker when asked. The Sonos app lists it under Settings → System → About My System. If that address stops working, the app searches the network again.
+
+The app controls one Sonos system. When two share the network, such as an S1 and an S2 system, it keeps to the one it has been controlling, or else takes the one with the most rooms.
 
 ## How playback works
 

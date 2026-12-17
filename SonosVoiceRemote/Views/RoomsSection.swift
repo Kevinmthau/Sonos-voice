@@ -10,7 +10,6 @@ struct RoomsSection: View {
     @State private var showingAll = false
 
     var body: some View {
-        @Bindable var remote = remote
         Section {
             if remote.rooms.isEmpty {
                 switch remote.phase {
@@ -21,9 +20,7 @@ struct RoomsSection: View {
                     }
                 case .unreachable(let reason):
                     Label(reason, systemImage: "wifi.exclamationmark")
-                    TextField("Speaker IP address (optional)", text: $remote.speakerAddress)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.numbersAndPunctuation)
-                    Button("Try Again") { Task { await remote.retry() } }
+                    addressEntry
                 case .ready:
                     Text("Sonos reported no rooms.").foregroundStyle(.secondary)
                 }
@@ -31,6 +28,7 @@ struct RoomsSection: View {
                 if case .unreachable = remote.phase {
                     Label("Your speakers are not answering. Check that this iPhone is on their Wi-Fi.", systemImage: "wifi.exclamationmark")
                         .font(.subheadline).foregroundStyle(.secondary)
+                    addressEntry
                 }
                 presets
                 // A long list of rooms pushes the music off the screen, so it opens showing the checked rooms.
@@ -84,6 +82,14 @@ struct RoomsSection: View {
             Button("Save") { remote.rename(preset, to: name) }
             Button("Cancel", role: .cancel) {}
         }
+    }
+
+    /// For a network that keeps the speakers from being found, or has given them other addresses.
+    @ViewBuilder private var addressEntry: some View {
+        @Bindable var remote = remote
+        TextField("Speaker IP address (optional)", text: $remote.speakerAddress)
+            .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.numbersAndPunctuation)
+        Button("Try Again") { Task { await remote.retry() } }
     }
 
     private var presets: some View {

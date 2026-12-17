@@ -56,7 +56,7 @@ struct AddMusicView: View {
         let term = query.trimmingCharacters(in: .whitespaces)
         let mine = term.isEmpty ? browser.playlists : browser.playlists.filter { $0.item.title.localizedCaseInsensitiveContains(term) }
         return List {
-            if let problem = browser.problem {
+            if let problem = term.isEmpty ? browser.loadProblem : browser.searchProblem {
                 Label(problem, systemImage: "exclamationmark.triangle").font(.subheadline).foregroundStyle(.secondary)
             }
             if term.isEmpty, !browser.recent.isEmpty {
@@ -76,7 +76,7 @@ struct AddMusicView: View {
                             ProgressView()
                             Text("Searching…").foregroundStyle(.secondary)
                         }
-                    } else if browser.found.isEmpty, browser.foundSongs.isEmpty, browser.problem == nil {
+                    } else if browser.found.isEmpty, browser.foundSongs.isEmpty, browser.searchProblem == nil {
                         Text("Nothing in Apple Music matches “\(term)”.").foregroundStyle(.secondary)
                     }
                 }
@@ -89,7 +89,7 @@ struct AddMusicView: View {
         .overlay {
             if browser.loading, browser.playlists.isEmpty, browser.recent.isEmpty, browser.recentSongs.isEmpty, term.isEmpty {
                 ProgressView("Loading your music…")
-            } else if !browser.loading, mine.isEmpty, browser.recent.isEmpty, browser.recentSongs.isEmpty, term.isEmpty, browser.problem == nil {
+            } else if !browser.loading, mine.isEmpty, browser.recent.isEmpty, browser.recentSongs.isEmpty, term.isEmpty, browser.loadProblem == nil {
                 ContentUnavailableView("No Playlists Yet", systemImage: "music.note.list", description: Text("Search for a playlist, station or song."))
             }
         }

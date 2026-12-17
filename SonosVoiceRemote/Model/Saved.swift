@@ -9,6 +9,12 @@ struct Preset: Codable, Identifiable, Equatable {
     var volumes: [String: Int]?
 }
 
+/// An entry of a stored list, which is passed over when this version of the app cannot read it, so it costs no other.
+struct Readable<Value: Decodable>: Decodable {
+    let value: Value?
+    init(from decoder: Decoder) { value = try? Value(from: decoder) }
+}
+
 /// An Apple Music playlist or station kept on the home screen.
 struct SavedItem: Codable, Identifiable, Hashable {
     enum Kind: String, Codable { case playlist, station }

@@ -19,13 +19,19 @@ enum PlaylistSongs {
         guard MusicAuthorization.currentStatus == .authorized else {
             throw SonosError("This iPhone has no access to Apple Music. Allow it in Settings, then try again.")
         }
-        let cloudIDs = mediaPlaylistIDs()
-        let mine = try await libraryPages(MusicLibraryRequest<Playlist>())
-            .filter { !identifiers($0, cloudIDs: cloudIDs).isDisjoint(with: item.appleIDs) }
-        if mine.count == 1 {
-            return await tracks(try await entries(mine[0], library: true))
-        }
         var failure: Error = SonosError("Apple Music no longer has this playlist.")
+        do {
+            let cloudIDs = mediaPlaylistIDs()
+            let mine = try await libraryPages(MusicLibraryRequest<Playlist>())
+                .filter { !identifiers($0, cloudIDs: cloudIDs).isDisjoint(with: item.appleIDs) }
+            if mine.count == 1 {
+                return await tracks(try await entries(mine[0], library: true))
+            }
+        } catch {
+            // The library may not have all of it on this iPhone yet. Apple Music can still have it under one of its IDs.
+            try Task.checkCancellation()
+            failure = error
+        }
         for id in item.appleIDs {
             do {
                 if id.hasPrefix("p.") {

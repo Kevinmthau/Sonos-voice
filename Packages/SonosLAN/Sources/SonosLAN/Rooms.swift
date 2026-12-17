@@ -53,10 +53,8 @@ extension Speaker {
         _ = try await soap("GroupRenderingControl", "SetGroupMute", [("InstanceID", "0"), ("DesiredMute", muted ? "1" : "0")])
     }
 
-    /// Whether the group this speaker coordinates is playing.
-    func isPlaying() async -> Bool { await transportState() == "PLAYING" }
-
-    private static func makesSound(_ state: String) -> Bool { state == "PLAYING" || state == "TRANSITIONING" }
+    /// Whether a group in this state is heard. It is only getting its next song while it is `TRANSITIONING`.
+    static func makesSound(_ state: String) -> Bool { state == "PLAYING" || state == "TRANSITIONING" }
 
     /// Whether the group this speaker coordinates plays the sound of a TV.
     private func playsTV() async throws -> Bool {
