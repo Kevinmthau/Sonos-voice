@@ -325,6 +325,36 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(home["Den"].state, "PAUSED_PLAYBACK")
     }
 
+    func testTellsWhetherARoomHasMusicToHandOver() async throws {
+        let home = FixtureHousehold([["Den", "Kitchen"], ["Office"]])
+        let den = home["Den"], office = try await home.speaker("Office")
+        /// Nil when Sonos does not say.
+        func answer(_ room: String) async -> Bool? { try? await office.canHandOver(musicOf: home[room].id) }
+        play(den)
+        // Kitchen plays what its leader plays.
+        for (room, expected) in [("Den", true), ("Kitchen", true), ("Office", false)] {
+            let has = await answer(room)
+            XCTAssertEqual(has, expected)
+        }
+        // A request that got lost is sent again, once.
+        for action in ["GetTransportInfo", "GetMediaInfo", "describe"] {
+            den.losesRequests[action] = 1
+            var has = await answer("Den")
+            XCTAssertEqual(has, true, action)
+            den.losesRequests[action] = 2
+            has = await answer("Den")
+            XCTAssertNil(has, action)
+        }
+        // Sonos is still regrouping the rooms.
+        home.incompleteReadingsAfter(0, count: 5)
+        var has = await answer("Den")
+        XCTAssertEqual(has, true)
+
+        den.source = "x-sonos-htastream:\(den.id):spdif"
+        has = await answer("Den")
+        XCTAssertEqual(has, false)
+    }
+
     func testRefusesARoomThatIsNotAvailable() async throws {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         do {

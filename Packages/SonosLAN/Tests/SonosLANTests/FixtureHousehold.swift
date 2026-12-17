@@ -205,7 +205,7 @@ final class FixturePlayer {
     var losesSongReplies: (after: Int, count: Int, lands: Bool)?
     /// The error those requests end with.
     var lostReplyError = URLError.Code.networkConnectionLost
-    /// How many requests for each action never reach the speaker.
+    /// How many requests for each action never reach the speaker. Its description counts as "describe".
     var losesRequests: [String: Int] = [:]
     /// This many requests to play get no answer. The music starts all the same when `lands`.
     var losesPlayReplies: (count: Int, lands: Bool)?
@@ -216,6 +216,8 @@ final class FixturePlayer {
     var afterAction: ((FixturePlayer, String) -> Void)?
     /// Seconds an action takes to answer. Its change happens when it answers.
     var delays: [String: Double] = [:]
+    /// The actions this player was asked for, also those it has not answered yet.
+    private(set) var arrived: Set<String> = []
     /// When the request being handled is done. A speaker handles one at a time, so the others wait for it.
     private var busyUntil = 0.0
 
@@ -246,7 +248,9 @@ final class FixturePlayer {
         defer { household.lock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
         let header = request.value(forHTTPHeaderField: "SOAPACTION") ?? ""
-        let own = delays[String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")] ?? 0
+        let action = String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")
+        arrived.insert(action.isEmpty ? "describe" : action)
+        let own = delays[action] ?? 0
         guard own > 0 || busyUntil > now else { return 0 }
         // The extra millisecond keeps requests that waited for the same one in order.
         busyUntil = max(busyUntil, now) + own + 0.001
@@ -291,6 +295,10 @@ final class FixturePlayer {
         defer { household.lock.unlock() }
         if request.url!.path == location.path {
             household.requests.append("describe")
+            if let count = losesRequests["describe"], count > 0 {
+                losesRequests["describe"] = count - 1
+                throw URLError(.networkConnectionLost)
+            }
             let services = ["AVTransport", "ContentDirectory", "ZoneGroupTopology", "MusicServices", "RenderingControl", "GroupRenderingControl", "Queue"]
             let list = services.map { "<service><serviceType>urn:schemas-upnp-org:service:\($0):1</serviceType><controlURL>/\($0)</controlURL></service>" }.joined()
             return (200, "<root><device><deviceType>urn:schemas-upnp-org:device:ZonePlayer:1</deviceType><UDN>uuid:\(id)</UDN><serviceList>\(list)</serviceList></device></root>")
