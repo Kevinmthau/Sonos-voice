@@ -76,8 +76,8 @@ final class Remote {
     @ObservationIgnored private var playTask: Task<Void, Never>?
     /// The coordinator a playlist is being added to, while it is.
     @ObservationIgnored private var loadingOn: String?
-    /// The time iOS has granted to go on adding songs after the app has left the screen.
-    @ObservationIgnored private var backgroundTime = UIBackgroundTaskIdentifier.invalid
+    /// The time iOS has granted to go on adding songs, or grouping and stopping rooms, after the app has left the screen.
+    @ObservationIgnored private(set) var backgroundTime = UIBackgroundTaskIdentifier.invalid
     /// Counts regroups, so a speaker reading taken before one can be told apart from one taken after.
     @ObservationIgnored private var regroups = 0
     @ObservationIgnored private var volumeQueue: [String: Int] = [:]
@@ -153,9 +153,15 @@ final class Remote {
     func deactivate() {
         polling?.cancel()
         polling = nil
-        // Songs may still be on their way to the speaker. iOS lets the app go on for half a minute or so.
-        guard live, starting != nil, backgroundTime == .invalid else { return }
-        backgroundTime = UIApplication.shared.beginBackgroundTask(withName: "Adding songs") { [weak self] in self?.endBackgroundTime() }
+        // Songs may still be on their way to the speaker, or cleared rooms still playing. iOS lets the app go on for half a
+        // minute or so.
+        guard live, starting != nil || roomsBusy, backgroundTime == .invalid else { return }
+        backgroundTime = UIApplication.shared.beginBackgroundTask(withName: "Finishing with the speakers") { [weak self] in self?.endBackgroundTime() }
+    }
+
+    /// Gives the time back once there is nothing left to do with it.
+    private func finishBackgroundTime() {
+        if starting == nil, !roomsBusy { endBackgroundTime() }
     }
 
     private func endBackgroundTime() {
@@ -309,6 +315,7 @@ final class Remote {
                 grouped = await self.regroup()
             }
             self?.regroupWork = nil
+            self?.finishBackgroundTime()
             await self?.refresh()
             return grouped
         }
@@ -406,7 +413,7 @@ final class Remote {
             groupVolume = nil
         }
         // Who chose the room again finds the queue as it was left.
-        if failure == nil, let unfinished, let filling, selection.contains(filling) { notice = Self.restMessage(unfinished) }
+        if failure == nil, starting == nil, let unfinished, let filling, selection.contains(filling) { notice = Self.restMessage(unfinished) }
         return failure == nil
     }
 
@@ -545,7 +552,7 @@ final class Remote {
             guard let self, self.starting == item.id, !Task.isCancelled else { return }
             self.starting = nil
             self.loading = nil
-            self.endBackgroundTime()
+            self.finishBackgroundTime()
         }
     }
 
@@ -592,7 +599,7 @@ final class Remote {
                 self.notice = error.localizedDescription
                 self.starting = nil
                 self.creatingStation = nil
-                self.endBackgroundTime()
+                self.finishBackgroundTime()
                 return
             }
             guard let self, !Task.isCancelled, self.starting == pending else { return }
@@ -603,7 +610,7 @@ final class Remote {
             self.starting = nil
             self.loading = nil
             self.creatingStation = nil
-            self.endBackgroundTime()
+            self.finishBackgroundTime()
         }
     }
 
@@ -659,7 +666,7 @@ final class Remote {
         starting = nil
         loading = nil
         creatingStation = nil
-        endBackgroundTime()
+        finishBackgroundTime()
     }
 
     private func sayTheRestWasNotAdded(_ item: SavedItem) {

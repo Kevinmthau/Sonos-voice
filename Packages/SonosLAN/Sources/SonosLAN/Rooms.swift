@@ -79,7 +79,7 @@ extension Speaker {
                 let state = await transportState()
                 silences = state.map(Self.makesSound) == false ? silences + 1 : 0
                 if silences == 2 { return .none }
-                if silences == 0, await isTV() { return .tv }
+                if silences == 0, state != nil, await isTV() { return .tv }
                 if error is URLError { losses += 1 } else { refusals += 1 }
                 let failure = state == nil ? Sound.unknown(error) : .music(error)
                 if refusals == 10 || (refusals > 1 && state == "PLAYING") {

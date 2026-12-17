@@ -553,6 +553,20 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.notice)
     }
 
+    func testClearGoesOnAfterTheAppHasLeftTheScreen() async {
+        let (home, remote) = await playingDownstairs()
+        remote.deactivate()
+        XCTAssertEqual(remote.backgroundTime, .invalid)
+
+        home["Kitchen"].setDelay(0.3, for: "Pause")
+        remote.clearRooms()
+        remote.deactivate()
+        XCTAssertNotEqual(remote.backgroundTime, .invalid)
+        await remote.settle()
+        XCTAssertEqual(home["Kitchen"].state, "PAUSED_PLAYBACK")
+        XCTAssertEqual(remote.backgroundTime, .invalid)
+    }
+
     func testEveryClearedRoomIsTriedAgainAfterAFailure() async {
         let (home, remote) = await playingDownstairs()
         let office = home["Office"]
