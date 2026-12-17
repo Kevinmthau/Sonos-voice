@@ -2226,6 +2226,59 @@ final class RemoteTests: XCTestCase {
         }
     }
 
+    /// All speakers of a system can be gone for a while, as when they restart for an update.
+    func testAnotherSystemIsNotTakenForSpeakersThatMissOneReading() async {
+        let controlled = FixtureHousehold([["Kitchen"], ["Office"]]), other = FixtureHousehold([["Attic"]], first: 11)
+        for address in ["", "10.0.0.2"] {
+            startAfresh()
+            defaults.set(address, forKey: "remote.address")
+            var isGone = false
+            let remote = Remote(defaults: defaults, session: controlled.session(), lists: SongLists(file: songFile)) { address in
+                if isGone, address != nil { throw SonosError("The speaker description is unavailable.") }
+                let home = isGone ? other : controlled
+                return [try await Speaker.connect(home.players[0].location, session: home.session()).groups()]
+            }
+            await remote.refresh()
+            remote.toggle(room("Office", remote))
+            await remote.settle()
+
+            isGone = true
+            for player in controlled.players { player.update { $0.losesRequests["GetZoneGroupState"] = 100 } }
+            await remote.refresh()
+            XCTAssertEqual(remote.phase, .ready, address)
+            XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen", "Office"], address)
+            XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"], address)
+
+            // The listener may have moved, but an address they entered says which system they want.
+            await remote.retry()
+            XCTAssertEqual(remote.rooms.map(\.name), address.isEmpty ? ["Attic"] : ["Kitchen", "Office"], address)
+            remote.speakerAddress = ""
+            await remote.retry()
+            XCTAssertEqual(remote.rooms.map(\.name), ["Attic"], address)
+            for player in controlled.players { player.update { $0.losesRequests = [:] } }
+        }
+    }
+
+    func testPollingLeavesASearchTheListenerAskedForAlone() async {
+        var searches = 0
+        let home = FixtureHousehold([["Kitchen"]])
+        let remote = remote(home) { _ in
+            searches += 1
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        let search = Task { await remote.retry() }
+        while searches == 0 { await Task.yield() }
+        await remote.poll()
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(searches, 1)
+        await search.value
+
+        // With none under way it reads the speakers itself.
+        let before = home.requests.count
+        await remote.poll()
+        XCTAssertGreaterThan(home.requests.count, before)
+    }
+
     func testAnItemThisVersionCannotReadCostsNoOther() async {
         let music = Data(#"[{"id":"pl.jazz","kind":"playlist","appleIDs":["pl.jazz"],"title":"Jazz","subtitle":"Playlist"},{"id":"l.1","kind":"album","appleIDs":["l.1"],"title":"Blue","subtitle":"Album"}]"#.utf8)
         let presets = Data(#"[{"id":"0E5B2F0C-4F0B-4C3E-9B0B-2D6C7C0A1F11","name":"Desk","rooms":["RINCON_A"]},{"name":"Later"}]"#.utf8)

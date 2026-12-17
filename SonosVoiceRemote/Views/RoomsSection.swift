@@ -26,7 +26,8 @@ struct RoomsSection: View {
                 }
             } else {
                 if case .unreachable = remote.phase {
-                    Label("Your speakers are not answering. Check that this iPhone is on their Wi-Fi.", systemImage: "wifi.exclamationmark")
+                    Label("Your speakers are not answering. Check that this iPhone is on their Wi-Fi."
+                        + (remote.speakerAddress.isEmpty ? "" : " To look for other speakers, clear the address."), systemImage: "wifi.exclamationmark")
                         .font(.subheadline).foregroundStyle(.secondary)
                     addressEntry
                 }

@@ -66,7 +66,7 @@ final class Remote {
     @ObservationIgnored private var lastLeaderID: String?
     @ObservationIgnored private var speakers: [String: Speaker] = [:]
     @ObservationIgnored private var failures = 0
-    /// The newest reading of the speakers, which may be over.
+    /// The newest reading of the speakers, while anyone waits for it.
     @ObservationIgnored private var reading: Task<Void, Never>?
     @ObservationIgnored private var polling: Task<Void, Never>?
     // Observed, because the screen shows `roomsBusy`.
@@ -171,9 +171,12 @@ final class Remote {
         endBackgroundTime()
         guard live, polling == nil else { return }
         readSongs()
+        // A reading begun before the app left the screen may be waiting for an answer that was lost.
+        reading?.cancel()
+        reading = nil
         polling = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refresh()
+                await self?.poll()
                 try? await Task.sleep(for: .seconds(self?.phase == .ready ? 4 : 8))
             }
         }
@@ -216,13 +219,22 @@ final class Remote {
         }
         reading = own
         await withTaskCancellationHandler {
-            var ended: Task<Void, Never>?
-            while !Task.isCancelled, let newest = reading, newest != ended {
-                await newest.value
-                ended = newest
-            }
+            await newestReading()
         } onCancel: {
             own.cancel()
+        }
+    }
+
+    /// Reads the speakers again, unless they are being read. The listener may have asked for that reading, and starting it over
+    /// would only keep them waiting.
+    func poll() async {
+        if reading == nil { await refresh() } else { await newestReading() }
+    }
+
+    private func newestReading() async {
+        while !Task.isCancelled, let newest = reading {
+            await newest.value
+            if reading == newest { reading = nil }
         }
     }
 
@@ -253,15 +265,29 @@ final class Remote {
         try Task.checkCancellation()
         speakers = [:]
         let address = speakerAddress.trimmingCharacters(in: .whitespaces)
-        guard !address.isEmpty else { return household(among: try await discover(nil)) }
+        guard !address.isEmpty else {
+            let found = household(among: try await discover(nil))
+            // Another system may answer while this one restarts. It is taken once this one has been missed twice before, or when
+            // the listener tries again, as they may have moved.
+            guard isKnown(found) || failures > 1 else { throw SonosError("Your speakers are not answering.") }
+            return found
+        }
         do {
             return household(among: try await discover(Discovery.address(address)))
         } catch {
             try Task.checkCancellation()
-            // The speaker may have been given another address since. If the search finds none either, the address is the news.
+            // The speaker may have been given another address since. If the search finds none either, the address is the news. So it
+            // is if only another system answers, as the listener chose this one by its address.
             guard let found = try? await discover(nil) else { throw error }
-            return household(among: found)
+            let system = household(among: found)
+            guard isKnown(system) else { throw error }
+            return system
         }
+    }
+
+    /// Whether a room of `household` is on the screen. While there are none, any household will do.
+    private func isKnown(_ household: [RoomGroup]) -> Bool {
+        rooms.isEmpty || !Set(rooms.map(\.id)).isDisjoint(with: household.flatMap(\.rooms).map(\.id))
     }
 
     /// Two Sonos systems can share a network. Rooms of one cannot play with rooms of the other, and a speaker lists only
