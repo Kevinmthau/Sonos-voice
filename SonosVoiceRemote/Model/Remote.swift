@@ -70,6 +70,8 @@ final class Remote {
     @ObservationIgnored private var regroupDelay: Task<Void, Never>?
     /// The rooms that were cleared and may still be playing.
     @ObservationIgnored private var cleared: Set<String> = []
+    /// Whether the listener was told, since the rooms were last settled, that music may go on.
+    @ObservationIgnored private var mayPlayOn = false
     /// The rooms last chosen on the speakers. Until the speakers follow a new choice, `selection` is ahead of them.
     @ObservationIgnored private var controlled: Set<String>
     @ObservationIgnored private var presetVolumes: [String: Int]?
@@ -265,6 +267,8 @@ final class Remote {
         // Rooms checked one by one from none are a new choice.
         if selection.isEmpty { chosenPreset = nil }
         selection.formSymmetricDifference([room.id])
+        // A room taken out of the preset is not one that is off, even if it goes off later.
+        if let chosen = presets.first(where: { $0.id == chosenPreset }), availableRooms(in: chosen) != selection { chosenPreset = nil }
         presetVolumes = nil
         roomsChanged(after: .milliseconds(400))
     }
@@ -308,6 +312,7 @@ final class Remote {
 
     private func startRegroup() {
         guard needsRegroup, regroupWork == nil else { return }
+        mayPlayOn = false
         regroupWork = Task { [weak self] in
             var grouped = false
             while let self, self.needsRegroup {
@@ -370,7 +375,7 @@ final class Remote {
             // Without a leader, rooms that were not chosen this time are left to themselves, as when grouping succeeds.
             if leaderID == nil { controlled = target }
             // A newer choice is about to replace this one, so its failure no longer matters. That music goes on matters more.
-            if !needsRegroup, stopped { notice = error.localizedDescription }
+            if !needsRegroup, !mayPlayOn { notice = error.localizedDescription }
             return false
         }
     }
@@ -399,6 +404,7 @@ final class Remote {
                 return false
             }
             lastLeaderID = leaderID ?? lastLeaderID
+            mayPlayOn = true
             notice = "Sonos did not confirm that the music stopped. \(error.localizedDescription)"
                 + (unfinished.map { " " + Self.restMessage($0) } ?? "")
             // The rooms chosen since may go on with that music.

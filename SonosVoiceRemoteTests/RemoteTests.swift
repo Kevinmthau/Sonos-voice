@@ -181,6 +181,24 @@ final class RemoteTests: XCTestCase {
         }
     }
 
+    func testARoomTakenOutOfAPresetDoesNotCountAsOff() async throws {
+        let home = FixtureHousehold([["Kitchen"], ["Roam"]])
+        let both = Preset(name: "Both", rooms: home.players.map(\.id)), kitchen = Preset(name: "Kitchen only", rooms: [home["Kitchen"].id])
+        defaults.set(try JSONEncoder().encode([both, kitchen]), forKey: "remote.presets")
+        let remote = remote(home)
+        await remote.refresh()
+        remote.apply(both)
+        await remote.settle()
+        remote.toggle(room("Roam", remote))
+        await remote.settle()
+        XCTAssertEqual(remote.activePreset, kitchen.id)
+
+        home.hidden = [home["Roam"].id]
+        await remote.refresh()
+        XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen"])
+        XCTAssertEqual(remote.activePreset, kitchen.id)
+    }
+
     func testClearUnchecksEveryRoomAndStopsTheMusic() async {
         // The earlier version of the app remembers a room, which must not come back once the rooms are cleared.
         let home = FixtureHousehold([["Kitchen"], ["Living Room"], ["Office"]])
@@ -376,6 +394,21 @@ final class RemoteTests: XCTestCase {
                 XCTAssertNil(remote.notice)
             }
         }
+    }
+
+    func testSaysTheMusicGoesOnEvenWhenRoomsChosenLaterFail() async {
+        let (home, remote) = await playingDownstairs()
+        // Nothing answers, and the listener chooses other rooms before the app has given up.
+        for player in home.players { player.losesRequests["GetZoneGroupState"] = 100 }
+        home["Kitchen"].losesRequests["Pause"] = 100
+        home["Kitchen"].setDelay(0.3, for: "GetZoneGroupState")
+        remote.clearRooms()
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(remote.roomsBusy)
+        remote.apply(Preset(name: "Work", rooms: [home["Office"].id]))
+        await remote.settle()
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertTrue(remote.notice?.hasPrefix("Sonos did not confirm that the music stopped.") == true)
     }
 
     func testClearStopsTheMusicWhenAnotherAppHasMadeAnotherRoomTheLeader() async {
