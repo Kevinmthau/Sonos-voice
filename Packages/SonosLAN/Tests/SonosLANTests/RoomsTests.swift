@@ -328,28 +328,29 @@ final class RoomsTests: XCTestCase {
     func testTellsWhetherARoomHasMusicToHandOver() async throws {
         let home = FixtureHousehold([["Den", "Kitchen"], ["Office"]])
         let den = home["Den"], office = try await home.speaker("Office")
-        func answer(_ room: String) async throws -> Bool? { try await office.canHandOver(musicOf: home[room].id) }
+        /// Nil when Sonos does not say.
+        func answer(_ room: String) async -> Bool? { try? await office.canHandOver(musicOf: home[room].id) }
         play(den)
         // Kitchen plays what its leader plays.
-        for room in ["Den", "Kitchen"] {
-            let has = try await answer(room)
-            XCTAssertEqual(has, true)
+        for (room, expected) in [("Den", true), ("Kitchen", true), ("Office", false)] {
+            let has = await answer(room)
+            XCTAssertEqual(has, expected)
         }
-        var has = try await answer("Office")
-        XCTAssertEqual(has, false)
-
-        den.losesRequests["GetTransportInfo"] = 1
-        has = try await answer("Den")
-        XCTAssertEqual(has, true)
-        den.losesRequests["GetTransportInfo"] = 2
-        has = try await answer("Den")
-        XCTAssertNil(has)
+        // A request that got lost is sent again, once.
+        for action in ["GetTransportInfo", "GetMediaInfo", "describe"] {
+            den.losesRequests[action] = 1
+            var has = await answer("Den")
+            XCTAssertEqual(has, true, action)
+            den.losesRequests[action] = 2
+            has = await answer("Den")
+            XCTAssertNil(has, action)
+        }
         home.incompleteReadingsAfter(0, count: 4)
-        has = try await answer("Den")
+        var has = await answer("Den")
         XCTAssertNil(has)
 
         den.source = "x-sonos-htastream:\(den.id):spdif"
-        has = try await answer("Den")
+        has = await answer("Den")
         XCTAssertEqual(has, false)
     }
 

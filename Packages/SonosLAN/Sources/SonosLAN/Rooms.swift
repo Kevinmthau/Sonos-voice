@@ -291,18 +291,17 @@ extension Speaker {
     }
 
     /// Whether the group that `room` is in plays music that other rooms can take over from it. The sound of a TV stays with its
-    /// speaker. Nil when the group or its leader does not say. Any speaker in the household can be asked.
-    public func canHandOver(musicOf room: String) async throws -> Bool? {
+    /// speaker. Throws when Sonos does not say. Any speaker in the household can be asked.
+    public func canHandOver(musicOf room: String) async throws -> Bool {
         let reading = try await Self.retrying { try await household() }
         guard let leader = reading.groups.first(where: { $0.members.contains { $0.id == room } })?.coordinator else {
-            return reading.complete ? false : nil
+            if !reading.complete { throw Self.regrouping }
+            return false
         }
-        do {
-            guard let coordinator = try await Self.retrying({ try await members([leader]) })[leader.id] else { return nil }
-            let state = try await Self.retrying { try await coordinator.av("GetTransportInfo").value("CurrentTransportState") }
-            guard Self.makesSound(state) else { return false }
-            return try await !Self.retrying { try await coordinator.playsTV() }
-        } catch { return nil }
+        guard let coordinator = try await Self.retrying({ try await members([leader]) })[leader.id] else { return false }
+        let state = try await Self.retrying { try await coordinator.av("GetTransportInfo").value("CurrentTransportState") }
+        guard Self.makesSound(state) else { return false }
+        return try await !Self.retrying { try await coordinator.playsTV() }
     }
 
     /// Takes `leaving` out of `group`, and returns why some may still be with other rooms, and which of them are known to be,

@@ -796,6 +796,34 @@ final class RemoteTests: XCTestCase {
         }
     }
 
+    func testNothingChangesWhenItCannotBeToldWhetherMusicCanMove() async {
+        let (home, remote) = await playingInTheKitchen()
+        home["Kitchen"].losesRequests["GetTransportInfo"] = 2
+        toggle("Office", "Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["PLAYING", "STOPPED", "STOPPED"])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Kitchen"])
+        XCTAssertNotNil(remote.notice)
+    }
+
+    func testTheLeaderCanBePausedWhenItIsNotKnownWhetherItLeft() async {
+        for pause in [{ (remote: Remote) in remote.send(.pause) }, { $0.clearRooms() }] {
+            startAfresh()
+            let (home, remote) = await playingDownstairs()
+            home["Kitchen"].losesRequests["BecomeCoordinatorOfStandaloneGroup"] = 1
+            home["Kitchen"].setDelay(0.3, for: "BecomeCoordinatorOfStandaloneGroup")
+            toggle("Kitchen", on: remote)
+            try? await Task.sleep(for: .milliseconds(500))
+            XCTAssertTrue(remote.roomsBusy)
+            for player in home.players { player.update { $0.losesRequests["GetZoneGroupState"] = 100 } }
+            await remote.settle()
+            XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+            pause(remote)
+            await remote.settle()
+            await wait { home["Kitchen"].update { $0.state } == "PAUSED_PLAYBACK" }
+        }
+    }
+
     func testTheMusicMovesWhileItsSpeakerIsTooBusyAddingSongsToAnswer() async {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         let kitchen = home["Kitchen"]
