@@ -696,6 +696,191 @@ final class RemoteTests: XCTestCase {
         XCTAssertTrue(remote.notice?.contains("701") == true)
     }
 
+    /// Kitchen, Living Room and Office, with only Kitchen checked. It plays a playlist.
+    private func playingInTheKitchen() async -> (FixtureHousehold, Remote) {
+        let home = FixtureHousehold([["Kitchen"], ["Living Room"], ["Office"]])
+        home.playlists["pl.jazz"] = ["1", "2"]
+        let remote = remote(home)
+        await remote.refresh()
+        toggle("Kitchen", on: remote)
+        remote.play(playlist)
+        await remote.finishStarting()
+        return (home, remote)
+    }
+
+    func testAnUncheckedRoomStopsAfterGroupingFailedHalfway() async {
+        let (home, remote) = await playingDownstairs()
+        // Living Room leaves, and then Office refuses to join.
+        home["Office"].faulting = ["SetAVTransportURI"]
+        home["Office"].setDelay(0.5, for: "SetAVTransportURI")
+        toggle("Living Room", "Office", on: remote)
+        try? await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(remote.roomsBusy)
+        toggle("Kitchen", "Office", "Living Room", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.filter { $0.state == "PLAYING" }.map(\.name), [])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Living Room"])
+        XCTAssertNil(remote.notice)
+    }
+
+    func testTheRoomThatHasTheMusicIsCheckedWhenSonosDoesNotConfirmThatTheLeaderLeft() async {
+        let (home, remote) = await playingDownstairs()
+        home["Kitchen"].afterAction = { [unowned home] _, action in
+            if action == "BecomeCoordinatorOfStandaloneGroup" { home["Living Room"].losesRequests["GetZoneGroupState"] = 1 }
+        }
+        toggle("Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "PLAYING", "STOPPED"])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Living Room"])
+        XCTAssertEqual(remote.nowPlaying?.title, "Song 1")
+        XCTAssertNotNil(remote.notice)
+    }
+
+    func testTheRoomThatPlaysIsCheckedAgainWhenTheOneThatWasToStayIsOff() async {
+        let (home, remote) = await playingDownstairs()
+        // Living Room drops out, which the app has not seen yet.
+        home.join("Living Room", to: "Office")
+        home.join("Office", to: "Kitchen")
+        home.hidden = [home["Living Room"].id]
+        home["Living Room"].losesRequests["GetZoneGroupState"] = 100
+        toggle("Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Kitchen", "Office"])
+        XCTAssertEqual(remote.nowPlaying?.title, "Song 1")
+        XCTAssertNotNil(remote.notice)
+    }
+
+    func testTheRoomTheMusicMovedToIsCheckedWhenSonosDoesNotConfirmIt() async {
+        let (home, remote) = await playingInTheKitchen()
+        home["Kitchen"].afterAction = { [unowned home] _, action in
+            if action == "BecomeCoordinatorOfStandaloneGroup" { home["Office"].losesRequests["GetZoneGroupState"] = 1 }
+        }
+        toggle("Office", "Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "STOPPED", "PLAYING"])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertEqual(remote.nowPlaying?.title, "Song 1")
+        XCTAssertNotNil(remote.notice)
+    }
+
+    func testAPresetOfOtherRoomsLeavesTheMusicWhenItsRoomsAreSlowToGroup() async {
+        let work = { (home: FixtureHousehold) in Preset(name: "Work", rooms: [home["Living Room"].id, home["Office"].id]) }
+        // Tapped again, or one of its rooms unchecked, before the first attempt fails.
+        for again in [true, false] {
+            startAfresh()
+            let (home, remote) = await playingInTheKitchen()
+            home["Office"].faultsLeft = ["SetAVTransportURI": 1]
+            home["Office"].setDelay(0.3, for: "SetAVTransportURI")
+            remote.apply(work(home))
+            try? await Task.sleep(for: .milliseconds(100))
+            XCTAssertTrue(remote.roomsBusy)
+            if again { remote.apply(work(home)) } else { toggle("Office", on: remote) }
+            await remote.settle()
+            XCTAssertEqual(home.players.filter { $0.state == "PLAYING" }.map(\.name), ["Kitchen"])
+            XCTAssertEqual(remote.selectedRooms.map(\.name), again ? ["Living Room", "Office"] : ["Living Room"])
+            XCTAssertNil(remote.notice)
+        }
+    }
+
+    func testTheMusicMovesWhenARequestIsLost() async {
+        let (home, remote) = await playingInTheKitchen()
+        home["Kitchen"].losesRequests["GetTransportInfo"] = 1
+        toggle("Office", "Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "STOPPED", "PLAYING"])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertNil(remote.notice)
+    }
+
+    func testTheMusicMovesWhileItsSpeakerIsTooBusyAddingSongsToAnswer() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let kitchen = home["Kitchen"]
+        kitchen.delays["AddMultipleURIsToQueue"] = 0.05
+        let remote = await remoteInTheKitchen(home, songs: long)
+        remote.play(playlist)
+        await wait { remote.loading != nil }
+        kitchen.update { $0.losesRequests["GetTransportInfo"] = 100 }
+        toggle("Office", "Kitchen", on: remote)
+        await remote.settle()
+        await wait { remote.starting == nil }
+        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "PLAYING"])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertLessThan(kitchen.update { $0.songsAdded }, long.count)
+    }
+
+    func testAPresetWithTheRoomTheMusicIsMovingToTakesItOver() async {
+        let (home, remote) = await playingInTheKitchen()
+        toggle("Office", "Kitchen", on: remote)
+        remote.apply(Preset(name: "Work", rooms: [home["Living Room"].id, home["Office"].id]))
+        await remote.settle()
+        XCTAssertEqual(home["Kitchen"].state, "STOPPED")
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Living Room", "Office"])
+        XCTAssertEqual(remote.nowPlaying?.title, "Song 1")
+        XCTAssertEqual(remote.nowPlaying?.isPlaying, true)
+        XCTAssertNil(remote.notice)
+    }
+
+    func testTheMusicMovesWhenAnotherAppHasMadeAnotherRoomTheLeader() async {
+        let (home, remote) = await playingDownstairs()
+        // Kitchen hands its music to Living Room and joins it, which the app has not seen yet.
+        home.join("Kitchen", to: "Office")
+        home.join("Kitchen", to: "Living Room")
+        XCTAssertEqual(home["Living Room"].state, "PLAYING")
+        toggle("Office", "Living Room", "Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "STOPPED", "PLAYING"])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertNil(remote.notice)
+    }
+
+    func testARoomKeepsItsOwnMusicWhenTheOneBeforeItPlaysTheTV() async {
+        let home = FixtureHousehold([["Den"], ["Office"]])
+        home["Den"].source = "x-sonos-htastream:\(home["Den"].id):spdif"
+        home["Den"].state = "PLAYING"
+        home["Den"].faulting = ["Pause", "Stop"]
+        let remote = remote(home)
+        await remote.refresh()
+        toggle("Den", on: remote)
+        await remote.settle()
+        playItsOwnMusic(home["Office"])
+        toggle("Office", "Den", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["PLAYING", "PLAYING"])
+        XCTAssertEqual(home["Office"].queue, ["9"])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertNil(remote.notice)
+    }
+
+    func testARoomCheckedAgainWhileItsMusicIsMovedStaysInTheGroup() async {
+        let (home, remote) = await playingInTheKitchen()
+        home["Office"].setDelay(0.5, for: "SetAVTransportURI")
+        toggle("Office", "Kitchen", on: remote)
+        try? await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(remote.roomsBusy)
+        toggle("Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.layout, [["Kitchen", "Office"], ["Living Room"]])
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertFalse(home["Kitchen"].log.contains("BecomeCoordinatorOfStandaloneGroup"))
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Kitchen", "Office"])
+        XCTAssertNil(remote.notice)
+    }
+
+    func testTheMusicMovesToAnotherRoomWhenTheFirstRefusesIt() async {
+        let (home, remote) = await playingInTheKitchen()
+        home["Office"].faulting = ["SetAVTransportURI"]
+        home["Office"].setDelay(0.5, for: "SetAVTransportURI")
+        toggle("Office", "Kitchen", on: remote)
+        try? await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(remote.roomsBusy)
+        toggle("Living Room", "Office", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "PLAYING", "STOPPED"])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Living Room"])
+        XCTAssertNil(remote.notice)
+    }
+
     func testARoomCheckedAgainAtOnceGoesOnPlaying() async {
         let (home, remote) = await playingDownstairs()
         toggle("Living Room", "Kitchen", "Kitchen", on: remote)
