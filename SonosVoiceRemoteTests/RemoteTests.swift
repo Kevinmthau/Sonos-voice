@@ -796,14 +796,80 @@ final class RemoteTests: XCTestCase {
         }
     }
 
-    func testNothingChangesWhenItCannotBeToldWhetherMusicCanMove() async {
+    func testARoomThatDoesNotSayWhetherItPlaysCanBeSwapped() async {
         let (home, remote) = await playingInTheKitchen()
         home["Kitchen"].losesRequests["GetTransportInfo"] = 2
+        toggle("Office", "Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["PAUSED_PLAYBACK", "STOPPED", "STOPPED"])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertEqual(remote.notice, "The music was stopped, because Sonos did not say whether it could move to the other rooms.")
+    }
+
+    func testMusicStartsInTheNextRoomWhenTheOneBeforeItIsGone() async {
+        let (home, remote) = await playingInTheKitchen()
+        // Unplugged, but Sonos still lists it.
+        let kitchen = home["Kitchen"]
+        for action in ["describe", "GetZoneGroupState", "GetTransportInfo", "GetMediaInfo", "Pause", "Stop", "BecomeCoordinatorOfStandaloneGroup"] {
+            kitchen.losesRequests[action] = 1000
+        }
+        toggle("Office", "Kitchen", on: remote)
+        remote.play(playlist)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Office"].state, "PLAYING")
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertTrue(remote.notice?.hasPrefix("Sonos did not confirm that the music stopped.") == true)
+    }
+
+    func testNothingChangesWhenTheNextRoomDoesNotAnswer() async {
+        let (home, remote) = await playingInTheKitchen()
+        home["Office"].losesRequests["GetZoneGroupState"] = 2
         toggle("Office", "Kitchen", on: remote)
         await remote.settle()
         XCTAssertEqual(home.players.map(\.state), ["PLAYING", "STOPPED", "STOPPED"])
         XCTAssertEqual(remote.selectedRooms.map(\.name), ["Kitchen"])
         XCTAssertNotNil(remote.notice)
+    }
+
+    func testTheMusicMovesWhenItIsOnlyBetweenSongs() async {
+        let (home, remote) = await playingInTheKitchen()
+        home["Kitchen"].state = "STOPPED"
+        home["Kitchen"].setDelay(0.1, for: "GetTransportInfo")
+        home["Kitchen"].afterAction = { player, action in
+            if action == "GetTransportInfo" { player.state = "PLAYING" }
+        }
+        toggle("Office", "Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "STOPPED", "PLAYING"])
+        XCTAssertNil(remote.notice)
+    }
+
+    func testAnyRoomThatStayedIsFollowedWhenAnotherIsOff() async {
+        for off in ["Den", "Office"] {
+            startAfresh()
+            let home = FixtureHousehold([["Kitchen", "Den", "Office"]])
+            home.playlists["pl.jazz"] = ["1", "2"]
+            let remote = remote(home)
+            await remote.refresh()
+            toggle("Kitchen", on: remote)
+            await remote.settle()
+            for name in ["Den", "Office"] where !remote.selectedRooms.contains(where: { $0.name == name }) { toggle(name, on: remote) }
+            remote.play(playlist)
+            await remote.finishStarting()
+            // Kitchen leaves, but the reading that would confirm it is lost, and then Sonos no longer lists one of the others.
+            home["Kitchen"].afterAction = { [unowned home] _, action in
+                guard action == "BecomeCoordinatorOfStandaloneGroup" else { return }
+                home.join(off, to: "Kitchen")
+                home.hidden = [home[off].id]
+                for player in home.players where player.name != "Kitchen" { player.losesRequests["GetZoneGroupState"] = 1 }
+            }
+            toggle("Kitchen", on: remote)
+            await remote.settle()
+            let stays = off == "Den" ? "Office" : "Den"
+            XCTAssertEqual(home[stays].state, "PLAYING")
+            XCTAssertEqual(remote.selectedRooms.map(\.name), [stays])
+            XCTAssertEqual(remote.nowPlaying?.title, "Song 1")
+        }
     }
 
     func testTheLeaderCanBePausedWhenItIsNotKnownWhetherItLeft() async {

@@ -291,17 +291,29 @@ extension Speaker {
     }
 
     /// Whether the group that `room` is in plays music that other rooms can take over from it. The sound of a TV stays with its
-    /// speaker. Throws when Sonos does not say. Any speaker in the household can be asked.
-    public func canHandOver(musicOf room: String) async throws -> Bool {
-        let reading = try await Self.retrying { try await household() }
-        guard let leader = reading.groups.first(where: { $0.members.contains { $0.id == room } })?.coordinator else {
-            if !reading.complete { throw Self.regrouping }
-            return false
+    /// speaker. Nil when the group's leader does not say. Any speaker in the household can be asked.
+    public func canHandOver(musicOf room: String) async throws -> Bool? {
+        func leader(in household: [RoomGroup]) -> RoomMember? {
+            household.first { $0.members.contains { $0.id == room } }?.coordinator
         }
-        guard let coordinator = try await Self.retrying({ try await members([leader]) })[leader.id] else { return false }
-        let state = try await Self.retrying { try await coordinator.av("GetTransportInfo").value("CurrentTransportState") }
-        guard Self.makesSound(state) else { return false }
-        return try await !Self.retrying { try await coordinator.playsTV() }
+        let reading = try await Self.retrying { try await household() }
+        var found = leader(in: reading.groups)
+        if found == nil, !reading.complete { found = leader(in: try await waitForHousehold { _ in true }) }
+        guard let found else { return false }
+        do {
+            guard let coordinator = try await Self.retrying({ try await members([found]) })[found.id] else { return nil }
+            func state() async throws -> String {
+                try await Self.retrying { try await coordinator.av("GetTransportInfo").value("CurrentTransportState") }
+            }
+            var now = try await state()
+            if now == "STOPPED" {
+                // It may only not have got to its next song yet.
+                try await Task.sleep(for: .milliseconds(300))
+                now = try await state()
+            }
+            guard Self.makesSound(now) else { return false }
+            return try await !Self.retrying { try await coordinator.playsTV() }
+        } catch { return nil }
     }
 
     /// Takes `leaving` out of `group`, and returns why some may still be with other rooms, and which of them are known to be,

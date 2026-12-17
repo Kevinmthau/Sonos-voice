@@ -223,8 +223,8 @@ final class Remote {
         rooms = found.flatMap(\.rooms).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         // While the listener's own choice is being applied, the speakers do not yet show it.
         guard current, !roomsBusy else { return }
-        func group(of room: String?) -> RoomGroup? { found.first { $0.members.contains { $0.id == room } } }
-        let group = group(of: heirID) ?? group(of: leaderID)
+        func group(of rooms: Set<String>) -> RoomGroup? { found.first { $0.members.contains { rooms.contains($0.id) } } }
+        let group = (heirID == nil ? nil : group(of: together)) ?? leaderID.flatMap { group(of: [$0]) }
         heirID = nil
         if let group {
             // Follow changes made elsewhere, such as in the Sonos app.
@@ -376,11 +376,11 @@ final class Remote {
             // A playlist still being added would go on filling the queue of a room that has left the group.
             if let loadingOn, loadingOn != leaderID { stopLoading() }
         }
-        let moves: Bool
+        let moves: Bool?
         do {
             moves = try await musicMoves(to: target)
         } catch {
-            // Nothing changes when it is not known whether there is music to move.
+            // Nothing changes when the next room does not answer.
             speakers = [:]
             if !needsRegroup, !mayPlayOn { notice = error.localizedDescription }
             return false
@@ -394,13 +394,14 @@ final class Remote {
             stopping.formUnion(controlled)
         } else if leaderID == nil, !target.isDisjoint(with: controlled) {
             stopping.formUnion(controlled.subtracting(target))
-        } else if !moves, target.isDisjoint(with: together) {
+        } else if moves != true, target.isDisjoint(with: together) {
             // Rooms unchecked go quiet as they leave the group, but none of those checked now is in it.
             stopping.formUnion(unchecked.intersection(controlled))
         }
         let stopped = stopping.isEmpty ? true : await stopMusic(in: stopping)
         // Stopping can take a while, and a newer choice may be waiting.
         guard !target.isEmpty, !needsRegroup else { return stopped }
+        if moves == nil, stopped, !stopping.isEmpty { notice = "The music was stopped, because Sonos did not say whether it could move to the other rooms." }
         controlled.formUnion(target)
         do {
             guard let entry = rooms.first(where: { target.contains($0.id) }) else {
@@ -408,7 +409,7 @@ final class Remote {
             }
             let speaker = try await speaker(for: entry)
             // The rooms join the one that has the music before it leaves, as when they are tapped slowly.
-            if moves, let source = heirID ?? leaderID {
+            if moves == true, let source = heirID ?? leaderID {
                 together.formIntersection([source])
                 _ = try await speaker.gather(target.union([source]), keeping: source)
                 together = target.union([source])
@@ -440,18 +441,14 @@ final class Remote {
         }
     }
 
-    /// Whether music is playing that has to be moved to `target`, because none of those rooms is in the group that has it.
-    private func musicMoves(to target: Set<String>) async throws -> Bool {
-        guard let source = heirID ?? leaderID, cleared.isEmpty, !target.isEmpty, target.isDisjoint(with: together), !trail.isDisjoint(with: together),
-              let entry = rooms.first(where: { target.contains($0.id) }) else { return false }
+    /// Whether music is playing that has to be moved to `target`, because none of those rooms is in the group that has it. Nil
+    /// when the speaker that may be playing does not say.
+    private func musicMoves(to target: Set<String>) async throws -> Bool? {
+        guard let source = heirID ?? leaderID, cleared.isEmpty, !target.isEmpty, target.isDisjoint(with: together),
+              !trail.isDisjoint(with: together), let entry = rooms.first(where: { target.contains($0.id) }) else { return false }
+        // While songs are being added to the speaker, it may be too busy to answer, and it is known to play.
         let isAddingSongs = loadingOn != nil
-        do {
-            return try await speaker(for: entry).canHandOver(musicOf: source)
-        } catch {
-            // The speaker may be too busy with that to answer, and it is known to play.
-            if isAddingSongs { return true }
-            throw error
-        }
+        return try await speaker(for: entry).canHandOver(musicOf: source) ?? (isAddingSongs ? true : nil)
     }
 
     /// Stops the music in rooms that were cleared or unchecked, and reports whether it did. If not, the listener is told.
@@ -525,8 +522,10 @@ final class Remote {
         guard let failure else { return [] }
         // The room known to lead may still do as it is asked, although Sonos leaves its group out of a reading, or it is adding
         // a playlist and answers nothing until it is done.
-        if let leader, stopping.contains(leader.id), (failure as? NotSilenced)?.playing.isEmpty != false {
-            try? await speaker(for: leader).control(.pause)
+        if (failure as? NotSilenced)?.playing.isEmpty != false {
+            for room in rooms where stopping.contains(room.id) && [leaderID, heirID].contains(room.id) {
+                try? await speaker(for: room).control(.pause)
+            }
         }
         throw failure
     }

@@ -345,9 +345,10 @@ final class RoomsTests: XCTestCase {
             has = await answer("Den")
             XCTAssertNil(has, action)
         }
-        home.incompleteReadingsAfter(0, count: 4)
+        // Sonos is still regrouping the rooms.
+        home.incompleteReadingsAfter(0, count: 5)
         var has = await answer("Den")
-        XCTAssertNil(has)
+        XCTAssertEqual(has, true)
 
         den.source = "x-sonos-htastream:\(den.id):spdif"
         has = await answer("Den")
