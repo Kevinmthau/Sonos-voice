@@ -344,7 +344,8 @@ final class Remote {
             stopping.formUnion(controlled.subtracting(target))
         }
         let stopped = stopping.isEmpty ? true : await stopMusic(in: stopping)
-        guard !target.isEmpty else { return stopped }
+        // Stopping can take a while, and a newer choice may be waiting.
+        guard !target.isEmpty, !needsRegroup else { return stopped }
         controlled.formUnion(target)
         do {
             guard let entry = rooms.first(where: { target.contains($0.id) }) else {
@@ -401,11 +402,19 @@ final class Remote {
         return failure == nil
     }
 
-    /// Any speaker can silence rooms, so if one does not answer another is asked. If three do not, it is the network.
+    /// The room known to lead is paused at once. That works even while Sonos is still regrouping rooms, or while the speaker
+    /// is adding a playlist and answers nothing. Then any speaker can find and silence the groups the rooms are in, so if
+    /// one does not answer another is asked. If three do not, it is the network.
     private func silence(_ stopping: Set<String>) async throws -> [String] {
         guard rooms.contains(where: { stopping.contains($0.id) }) else { return [] }
-        let others = rooms.filter { $0.id != leaderID }
-        let asked = [leader].compactMap { $0 } + others.filter { stopping.contains($0.id) } + others.filter { !stopping.contains($0.id) }
+        var asked = rooms.filter { stopping.contains($0.id) && $0.id != leaderID } + rooms.filter { !stopping.contains($0.id) && $0.id != leaderID }
+        if let leader {
+            var answers = true
+            if stopping.contains(leader.id) {
+                do { try await speaker(for: leader).control(.pause) } catch { answers = !(error is URLError) }
+            }
+            asked.insert(leader, at: answers ? 0 : asked.count)
+        }
         var failure: Error?
         for room in asked.prefix(3) {
             do {

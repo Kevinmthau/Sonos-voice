@@ -221,6 +221,34 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(home.layout, [["Den"], ["Kitchen"]])
     }
 
+    func testARoomThatDoesNotAnswerKeepsNoOtherInTheGroup() async throws {
+        let home = FixtureHousehold([["Den", "Kitchen", "Office"]])
+        home["Den"].source = "x-sonos-htastream:\(home["Den"].id):spdif"
+        home["Den"].state = "PLAYING"
+        home["Den"].faulting = ["Pause", "Stop"]
+        home["Kitchen"].losesRequests["BecomeCoordinatorOfStandaloneGroup"] = 100
+        var playing = try await stillPlaying(home, askedOf: "Den", "Den", "Kitchen", "Office")
+        XCTAssertEqual(playing?.rooms, ["Den", "Kitchen"])
+        XCTAssertEqual(playing?.leader, "Den")
+        XCTAssertEqual(home.layout, [["Den", "Kitchen"], ["Office"]])
+
+        // Nor does it keep the leader from leaving the others.
+        home.join("Office", to: "Den")
+        playing = try await stillPlaying(home, askedOf: "Den", "Den", "Kitchen")
+        XCTAssertEqual(playing?.rooms, ["Kitchen"])
+        XCTAssertEqual(home.layout, [["Den"], ["Kitchen", "Office"]])
+    }
+
+    func testMusicThatEndsBeforeItCanBeStoppedIsQuiet() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        play(home["Kitchen"])
+        home["Kitchen"].faulting = ["Pause"]
+        home["Kitchen"].losesRequests["Stop"] = 1
+        // The music ends on its own by the time Sonos is asked again.
+        home["Kitchen"].afterAction = { player, action in if action == "GetMediaInfo" { player.state = "STOPPED" } }
+        try await home.speaker("Kitchen").silence(ids(home, "Kitchen"))
+    }
+
     func testPausedRoomsThatCannotComeApartAreQuietAllTheSame() async throws {
         let home = FixtureHousehold([["Kitchen", "Living Room"], ["Office"]])
         play(home["Kitchen"])

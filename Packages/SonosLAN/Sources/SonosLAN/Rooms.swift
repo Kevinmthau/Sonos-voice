@@ -81,7 +81,8 @@ extension Speaker {
                 if error is SOAPFault { refusals += 1 } else { losses += 1 }
                 let failure = state == nil ? Sound.unknown(error) : .music(error)
                 if refusals == 10 || (refusals > 0 && state == "PLAYING") {
-                    return (try? await av("Stop")) != nil ? .none : failure
+                    if (try? await av("Stop")) != nil { return .none }
+                    return await transportState().map(Self.makesSound) == false ? .none : failure
                 }
                 // A speaker that takes too long twice in a row is not there. Other losses can be a moment of bad Wi-Fi.
                 let isGone = state == nil && (error as? URLError)?.code == .timedOut
@@ -275,6 +276,37 @@ extension Speaker {
         return result
     }
 
+    /// Takes `leaving` out of `group`, and returns those that are still with other rooms after all, and why. Each is asked
+    /// on its own, so one that does not answer keeps no other there.
+    private func release(_ leaving: Set<String>, from group: RoomGroup) async -> (staying: Set<String>, reason: Error)? {
+        let rooms = group.rooms.filter { leaving.contains($0.id) }
+        var failure: Error?
+        // The leader goes last, so it hands its music to a room that stays.
+        for part in [rooms.filter { $0.id != group.coordinator.id }, rooms.filter { $0.id == group.coordinator.id }] where !part.isEmpty {
+            let failures = await withTaskGroup(of: (String, Error?).self) { tasks in
+                for room in part {
+                    tasks.addTask {
+                        do {
+                            try await members([room])[room.id]?.requestLeave()
+                            return (room.id, nil)
+                        } catch { return (room.id, error) }
+                    }
+                }
+                var found: [String: Error] = [:]
+                for await (id, error) in tasks { found[id] = error }
+                return found
+            }
+            failure = failure ?? failures.values.first
+            do {
+                _ = try await waitForHousehold { now in part.allSatisfy { failures[$0.id] != nil || Self.standsAlone($0.id, in: now) } }
+            } catch { failure = failure ?? error }
+        }
+        guard let failure else { return nil }
+        let now = (try? await household().groups) ?? []
+        let staying = leaving.filter { !Self.standsAlone($0, in: now) }
+        return staying.isEmpty ? nil : (staying, failure)
+    }
+
     /// Stops the music in `rooms` and takes them apart, as when they leave their group one by one. Any speaker in the
     /// household can be asked.
     ///
@@ -311,27 +343,27 @@ extension Speaker {
         for group in groups {
             let leader = group.coordinator.id
             let listed = Set(group.rooms.map(\.id))
-            let leaving = listed.intersection(rooms), others = listed.subtracting(rooms)
+            // A room with others to leave the music to goes too. Otherwise the leader stays where it is, with its queue.
+            let isShared = !listed.isSubset(of: rooms)
+            let leaving = listed.intersection(rooms).subtracting(isShared ? [] : [leader])
             switch sounds[group.id] {
             case .some(.none):
                 leaders.append(leader)
                 // It does no harm if rooms that are quiet stay together after all.
-                _ = try? await gather([leader], keeping: leader)
-            case .music(let error): failures.append(NotSilenced(playing: leaving, leader: leader, reason: error))
+                _ = await release(leaving, from: group)
+            case .music(let error): failures.append(NotSilenced(playing: listed, leader: leader, reason: error))
             case .unknown(let error): failures.append(NotSilenced(playing: [], leader: nil, reason: error))
             case .tv, nil:
                 // The rooms leave the TV, or the others in the group. They are quiet once they have.
-                do {
-                    _ = try await gather(others.isEmpty ? [leader] : others, keeping: leader)
-                } catch {
-                    let now = try? await self.household().groups.first { $0.members.contains { $0.id == leader } }
-                    let staying = now.map { leaving.intersection($0.rooms.map(\.id)) } ?? leaving
-                    if staying.subtracting(others.isEmpty ? [leader] : []).isEmpty { continue }
-                    let state = try? await members([group.coordinator])[leader]?.transportState()
-                    if let state, !Self.makesSound(state) { continue }
-                    // Rooms in a group led by one that was not silenced are not the listener's to control.
-                    failures.append(NotSilenced(playing: state == nil ? [] : staying, leader: staying.contains(leader) ? leader : nil, reason: error))
-                }
+                guard let (staying, reason) = await release(leaving, from: group) else { continue }
+                let now = try? await self.household().groups.first { $0.rooms.contains { staying.contains($0.id) } }
+                let coordinator = now?.coordinator ?? group.coordinator
+                let state = try? await members([coordinator])[coordinator.id]?.transportState()
+                if let state, !Self.makesSound(state) { continue }
+                let playing = isShared ? staying : staying.union([leader])
+                // Rooms in a group led by one that was not silenced are not the listener's to control.
+                failures.append(NotSilenced(playing: state == nil ? [] : playing, leader: playing.contains(coordinator.id) ? coordinator.id : nil,
+                                            reason: reason))
             }
         }
         if let first = failures.first {
