@@ -803,7 +803,7 @@ final class RemoteTests: XCTestCase {
         await remote.settle()
         XCTAssertEqual(home.players.map(\.state), ["PAUSED_PLAYBACK", "STOPPED", "STOPPED"])
         XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
-        XCTAssertEqual(remote.notice, "The music was stopped, because Sonos did not say whether it could move to the other rooms.")
+        XCTAssertEqual(remote.notice, "Sonos did not say whether the music could move to the rooms you checked, so it was not moved.")
     }
 
     func testMusicStartsInTheNextRoomWhenTheOneBeforeItIsGone() async {
@@ -973,7 +973,7 @@ final class RemoteTests: XCTestCase {
         XCTAssertTrue(remote.roomsBusy)
         toggle("Living Room", "Office", on: remote)
         await remote.settle()
-        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "PLAYING", "STOPPED"])
+        XCTAssertEqual(home.players.filter { $0.state == "PLAYING" }.map(\.name), ["Living Room"])
         XCTAssertEqual(remote.selectedRooms.map(\.name), ["Living Room"])
         XCTAssertNil(remote.notice)
     }
@@ -1023,6 +1023,44 @@ final class RemoteTests: XCTestCase {
         // Only Kitchen was unchecked. A preset leaves the music of other rooms alone.
         XCTAssertEqual(home.players.map(\.state), ["STOPPED", "PLAYING", "STOPPED"])
         XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertNil(remote.notice)
+    }
+
+    func testRoomsThatWereNotUncheckedPlayOnWhenTheirLeaderDoesNotLeave() async {
+        let (home, remote) = await playingDownstairs()
+        home["Kitchen"].losesRequests["BecomeCoordinatorOfStandaloneGroup"] = 1000
+        toggle("Kitchen", on: remote)
+        remote.apply(Preset(name: "Work", rooms: [home["Office"].id]))
+        await remote.settle()
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertEqual(home.layout, [["Kitchen", "Living Room"], ["Office"]])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertTrue(remote.notice?.hasPrefix("Sonos did not confirm that the music stopped.") == true)
+    }
+
+    func testMusicStaysInRoomsThatWereNotUncheckedOneByOne() async {
+        let (home, remote) = await playingDownstairs()
+        remote.apply(Preset(name: "Work", rooms: [home["Office"].id]))
+        toggle("Kitchen", "Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "PLAYING", "STOPPED"])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertNil(remote.notice)
+    }
+
+    func testAnUncheckedRoomThatNeverJoinedStopsToo() async {
+        let (home, remote) = await playingInTheKitchen()
+        playItsOwnMusic(home["Living Room"])
+        home["Living Room"].faulting = ["SetAVTransportURI"]
+        home["Living Room"].setDelay(0.5, for: "SetAVTransportURI")
+        remote.apply(Preset(name: "Downstairs", rooms: [home["Kitchen"].id, home["Living Room"].id]))
+        try? await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(remote.roomsBusy)
+        toggle("Office", "Living Room", "Kitchen", on: remote)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "PAUSED_PLAYBACK", "PLAYING"])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertEqual(remote.nowPlaying?.title, "Song 1")
         XCTAssertNil(remote.notice)
     }
 
