@@ -336,7 +336,7 @@ final class RemoteTests: XCTestCase {
     }
 
     func testClearStopsALongPlaylistThatIsStillBeingAdded() async {
-        for refused in [["Pause"], ["Pause", "Stop"]] as [Set<String>] {
+        for (refused, again) in [(["Pause"], false), (["Pause", "Stop"], false), ([], true)] as [(Set<String>, Bool)] {
             startAfresh()
             let home = FixtureHousehold([["Kitchen", "Office"]])
             let kitchen = home["Kitchen"]
@@ -354,6 +354,7 @@ final class RemoteTests: XCTestCase {
                 await wait { remote.loading != nil }
                 kitchen.update { $0.faulting = refused }
                 remote.clearRooms()
+                if again { remote.toggle(room("Kitchen", remote)) }
                 await remote.settle()
             }
             try? await Task.sleep(for: .milliseconds(100))
@@ -361,7 +362,11 @@ final class RemoteTests: XCTestCase {
             let added = kitchen.update { $0.songsAdded }
             XCTAssertLessThan(added, long.count)
             XCTAssertNil(remote.starting)
-            if refused.contains("Stop") {
+            if again {
+                XCTAssertEqual(kitchen.state, "PAUSED_PLAYBACK")
+                XCTAssertEqual(remote.selectedRooms.map(\.name), ["Kitchen"])
+                XCTAssertEqual(remote.notice, "The rest of “Jazz” was not added.")
+            } else if refused.contains("Stop") {
                 XCTAssertEqual(kitchen.state, "PLAYING")
                 XCTAssertEqual(remote.selection.count, 2)
                 XCTAssertTrue(remote.notice?.hasSuffix("The rest of “Jazz” was not added.") == true)
@@ -537,7 +542,7 @@ final class RemoteTests: XCTestCase {
 
     func testRoomsThatCouldNotBeGroupedStopWhenUncheckedOneAfterTheOther() async {
         let (home, remote) = await playingApart()
-        home["Kitchen"].setDelay(0.2, for: "Pause")
+        home["Kitchen"].setDelay(1.5, for: "Pause")
         remote.toggle(room("Kitchen", remote))
         try? await Task.sleep(for: .milliseconds(500))
         XCTAssertTrue(remote.roomsBusy)
@@ -577,6 +582,22 @@ final class RemoteTests: XCTestCase {
         await remote.settle()
         XCTAssertEqual(home.players.map(\.state), ["PLAYING", "PLAYING", "STOPPED"])
         XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertNil(remote.notice)
+    }
+
+    func testChoosingOtherRoomsTwiceLeavesThatMusicToo() async {
+        let (home, remote) = await playingApart()
+        let work = Preset(name: "Work", rooms: [home["Office"].id])
+        // Nothing answers the first time, not even the reading that follows.
+        for player in home.players { player.losesRequests["GetZoneGroupState"] = 100 }
+        remote.apply(work)
+        await remote.settle()
+        XCTAssertNotNil(remote.notice)
+        for player in home.players { player.losesRequests = [:] }
+        remote.notice = nil
+        remote.apply(work)
+        await remote.settle()
+        XCTAssertEqual(home.players.map(\.state), ["PLAYING", "PLAYING", "STOPPED"])
         XCTAssertNil(remote.notice)
     }
 

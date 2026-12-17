@@ -289,8 +289,13 @@ extension Speaker {
             let failures = await withTaskGroup(of: (String, Error?).self) { tasks in
                 for room in part {
                     tasks.addTask {
+                        func leave() async throws { try await members([room])[room.id]?.requestLeave() }
                         do {
-                            try await members([room])[room.id]?.requestLeave()
+                            do { try await leave() } catch let error as URLError where error.code != .timedOut {
+                                // A moment of bad Wi-Fi.
+                                try await Task.sleep(for: .milliseconds(300))
+                                try await leave()
+                            }
                             return (room.id, nil)
                         } catch { return (room.id, error) }
                     }

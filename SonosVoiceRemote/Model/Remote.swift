@@ -360,6 +360,8 @@ final class Remote {
             return true
         } catch {
             speakers = [:]
+            // Without a leader, rooms that were not chosen this time are left to themselves, as when grouping succeeds.
+            if leaderID == nil { controlled = target }
             // A newer choice is about to replace this one, so its failure no longer matters. That music goes on matters more.
             if !needsRegroup, stopped { notice = error.localizedDescription }
             return false
@@ -371,6 +373,7 @@ final class Remote {
     private func stopMusic(in stopping: Set<String>) async -> Bool {
         // First of all the songs still being added, since adding them can start the music again.
         var unfinished: SavedItem?
+        let filling = loadingOn
         if let loadingOn, stopping.contains(loadingOn) {
             if loading != nil, isRestMissing { unfinished = saved.first { $0.id == starting } }
             stopLoading(quietly: true)
@@ -390,7 +393,7 @@ final class Remote {
             }
             lastLeaderID = leaderID ?? lastLeaderID
             notice = "Sonos did not confirm that the music stopped. \(error.localizedDescription)"
-                + (unfinished.map { " The rest of “\($0.title)” was not added." } ?? "")
+                + (unfinished.map { " " + Self.restMessage($0) } ?? "")
             // The rooms chosen since may go on with that music.
             if !selection.isEmpty { return false }
         }
@@ -402,8 +405,12 @@ final class Remote {
             nowPlaying = nil
             groupVolume = nil
         }
+        // Who chose the room again finds the queue as it was left.
+        if failure == nil, let unfinished, let filling, selection.contains(filling) { notice = Self.restMessage(unfinished) }
         return failure == nil
     }
+
+    private static func restMessage(_ item: SavedItem) -> String { "The rest of “\(item.title)” was not added." }
 
     /// Any speaker can find and silence the groups the rooms are in, so if one does not answer another is asked. If three do
     /// not, it is the network.

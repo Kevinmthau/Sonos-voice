@@ -216,6 +216,8 @@ final class RoomsTests: XCTestCase {
         home["Den"].faulting = ["Pause", "Stop"]
 
         home["Kitchen"].faulting = []
+        // A request lost on the way is sent again.
+        home["Kitchen"].losesRequests["BecomeCoordinatorOfStandaloneGroup"] = 1
         playing = try await stillPlaying(home, askedOf: "Den", "Den", "Kitchen")
         XCTAssertNil(playing)
         XCTAssertEqual(home.layout, [["Den"], ["Kitchen"]])
