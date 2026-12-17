@@ -784,13 +784,16 @@ final class RemoteTests: XCTestCase {
     }
 
     func testTheMusicMovesWhenARequestIsLost() async {
-        let (home, remote) = await playingInTheKitchen()
-        home["Kitchen"].losesRequests["GetTransportInfo"] = 1
-        toggle("Office", "Kitchen", on: remote)
-        await remote.settle()
-        XCTAssertEqual(home.players.map(\.state), ["STOPPED", "STOPPED", "PLAYING"])
-        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
-        XCTAssertNil(remote.notice)
+        for action in ["GetTransportInfo", "GetMediaInfo", "describe"] {
+            startAfresh()
+            let (home, remote) = await playingInTheKitchen()
+            home["Kitchen"].losesRequests[action] = 1
+            toggle("Office", "Kitchen", on: remote)
+            await remote.settle()
+            XCTAssertEqual(home.players.map(\.state), ["STOPPED", "STOPPED", "PLAYING"], action)
+            XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+            XCTAssertNil(remote.notice)
+        }
     }
 
     func testTheMusicMovesWhileItsSpeakerIsTooBusyAddingSongsToAnswer() async {
@@ -927,6 +930,63 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(home.players.map(\.state), ["STOPPED", "PLAYING", "STOPPED"])
         XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
         XCTAssertNil(remote.notice)
+    }
+
+    func testRoomsThatPlayOnAreCheckedAgainWhenAPresetOfOthersFails() async {
+        for name in ["Living Room", "Kitchen"] {
+            startAfresh()
+            let (home, remote) = await playingDownstairs()
+            home["Office"].losesRequests["GetZoneGroupState"] = 1
+            toggle(name, on: remote)
+            remote.apply(Preset(name: "Work", rooms: [home["Office"].id]))
+            await remote.settle()
+            let other = name == "Kitchen" ? "Living Room" : "Kitchen"
+            XCTAssertEqual(home.players.filter { $0.state == "PLAYING" }.map(\.name), [other])
+            XCTAssertEqual(remote.selectedRooms.map(\.name), [other])
+            XCTAssertEqual(remote.nowPlaying?.title, "Song 1")
+            XCTAssertNotNil(remote.notice)
+        }
+    }
+
+    func testRoomsAPresetLeavesOutStopWhenTheMusicCannotMoveToItsRooms() async {
+        let home = FixtureHousehold([["Den", "Kitchen"], ["Office"]])
+        home["Den"].source = "x-sonos-htastream:\(home["Den"].id):spdif"
+        home["Den"].state = "PLAYING"
+        home["Den"].faulting = ["Pause", "Stop"]
+        let remote = remote(home)
+        await remote.refresh()
+        toggle("Den", "Kitchen", on: remote)
+        await remote.settle()
+        toggle("Office", on: remote)
+        remote.apply(Preset(name: "Work", rooms: [home["Office"].id]))
+        await remote.settle()
+        // The TV plays on, without Kitchen.
+        XCTAssertEqual(home.layout, [["Den"], ["Kitchen"], ["Office"]])
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        XCTAssertNil(remote.notice)
+    }
+
+    func testALostReplyDoesNotCostARoomItsOwnMusic() async {
+        for tv in [false, true] {
+            for (name, action) in [("Office", "GetZoneGroupState"), ("Kitchen", "GetMediaInfo")] {
+                startAfresh()
+                let home = FixtureHousehold([["Kitchen"], ["Office"]])
+                let remote = remote(home)
+                await remote.refresh()
+                toggle("Kitchen", on: remote)
+                await remote.settle()
+                if tv {
+                    home["Kitchen"].source = "x-sonos-htastream:\(home["Kitchen"].id):spdif"
+                    home["Kitchen"].state = "PLAYING"
+                }
+                playItsOwnMusic(home["Office"])
+                home[name].losesRequests[action] = 1
+                toggle("Office", "Kitchen", on: remote)
+                await remote.settle()
+                XCTAssertEqual(home["Office"].state, "PLAYING", "\(action), TV: \(tv)")
+                XCTAssertEqual(home["Office"].queue, ["9"])
+            }
+        }
     }
 
     func testARoomKeepsItsOwnMusicWhenTheOneBeforeItHasNone() async {

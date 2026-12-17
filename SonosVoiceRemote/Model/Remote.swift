@@ -311,8 +311,13 @@ final class Remote {
             notice = "None of the rooms in “\(preset.name)” are available right now."
             return
         }
-        // A preset of other rooms leaves the music where it is.
-        trail = wanted.isDisjoint(with: selection) ? wanted : trail.union(wanted)
+        if wanted.isDisjoint(with: selection) {
+            // A preset of other rooms leaves the music where it is.
+            trail = wanted
+        } else {
+            trail.formUnion(wanted)
+            unchecked.formUnion(selection)
+        }
         unchecked.subtract(wanted)
         selection = wanted
         chosenPreset = preset.id
@@ -370,7 +375,15 @@ final class Remote {
             // A playlist still being added would go on filling the queue of a room that has left the group.
             if let loadingOn, loadingOn != leaderID, formerLeaderID == nil { stopLoading() }
         }
-        let moves = await musicMoves(to: target)
+        let moves: Bool
+        do {
+            moves = try await musicMoves(to: target)
+        } catch {
+            // The room the music would move to does not answer, so it stays where it is.
+            speakers = [:]
+            if !needsRegroup { notice = error.localizedDescription }
+            return false
+        }
         guard !needsRegroup else { return false }
         // Cleared rooms stop, even if others were chosen since, and so does the last room unchecked. Rooms that could not be
         // grouped have no leader, and each plays its own music, so one that is unchecked has to be stopped there.
@@ -430,16 +443,11 @@ final class Remote {
     }
 
     /// Whether music is playing that has to be moved to `target`, because none of those rooms is in the group that has it.
-    private func musicMoves(to target: Set<String>) async -> Bool {
-        guard let leaderID, !target.isEmpty, target.isDisjoint(with: together), !trail.isDisjoint(with: together),
+    private func musicMoves(to target: Set<String>) async throws -> Bool {
+        guard let leaderID, cleared.isEmpty, !target.isEmpty, target.isDisjoint(with: together), !trail.isDisjoint(with: together),
               let entry = rooms.first(where: { target.contains($0.id) }) else { return false }
-        do {
-            // A speaker may be too busy to answer while songs are being added to it.
-            return try await speaker(for: entry).canHandOver(musicOf: leaderID) ?? (loadingOn == leaderID)
-        } catch {
-            // That room will not join either, and the music stays where it is.
-            return true
-        }
+        // A speaker may be too busy to answer while songs are being added to it.
+        return try await speaker(for: entry).canHandOver(musicOf: leaderID) ?? (loadingOn == leaderID)
     }
 
     /// Stops the music in rooms that were cleared or unchecked, and reports whether it did. If not, the listener is told.
@@ -475,9 +483,15 @@ final class Remote {
         let remaining = failure as? NotSilenced
         if selection.isEmpty { selection = (remaining?.playing ?? []).intersection(rooms.map(\.id)) }
         controlled = controlled.subtracting(stopping).union(remaining?.playing ?? [])
-        leaderID = remaining?.leader
+        if let leader = remaining?.leader {
+            leaderID = leader
+            together = selection
+        } else {
+            // Rooms of the group that were not to stop play on.
+            together.subtract(stopping)
+            if let leaderID, !together.contains(leaderID) { self.leaderID = together.first }
+        }
         formerLeaderID = nil
-        together = leaderID == nil ? [] : selection
         if leaderID == nil {
             nowPlaying = nil
             groupVolume = nil

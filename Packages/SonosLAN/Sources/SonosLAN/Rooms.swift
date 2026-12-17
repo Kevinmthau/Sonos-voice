@@ -59,8 +59,8 @@ extension Speaker {
     private static func makesSound(_ state: String) -> Bool { state == "PLAYING" || state == "TRANSITIONING" }
 
     /// Whether the group this speaker coordinates plays the sound of a TV.
-    private func isTV() async -> Bool {
-        (try? await av("GetMediaInfo").value("CurrentURI"))?.hasPrefix("x-sonos-htastream:") == true
+    private func playsTV() async throws -> Bool {
+        try await av("GetMediaInfo").value("CurrentURI").hasPrefix("x-sonos-htastream:")
     }
 
     /// What is heard from a group that was asked to be quiet. The sound of a TV cannot be paused.
@@ -72,6 +72,7 @@ extension Speaker {
     /// seen twice in a row, as it may not have got to its song yet. A song that is only starting is given about three
     /// seconds. Music that Sonos still will not pause is stopped.
     private func quiet() async -> Sound {
+        func isTV() async -> Bool { (try? await playsTV()) == true }
         var refusals = 0, losses = 0, silences = 0
         while true {
             do {
@@ -280,25 +281,28 @@ extension Speaker {
         return result
     }
 
+    /// Does `work`, and does it once more if a request got lost, as in a moment of bad Wi-Fi. A speaker that takes too long is
+    /// not asked again.
+    private static func retrying<T>(_ work: () async throws -> T) async throws -> T {
+        do { return try await work() } catch let error as URLError where error.code != .timedOut {
+            try await Task.sleep(for: .milliseconds(300))
+            return try await work()
+        }
+    }
+
     /// Whether the group that `room` is in plays music that other rooms can take over from it. The sound of a TV stays with its
-    /// speaker. Nil when Sonos does not say. Any speaker in the household can be asked.
+    /// speaker. Nil when the group or its leader does not say. Any speaker in the household can be asked.
     public func canHandOver(musicOf room: String) async throws -> Bool? {
-        let reading = try await household()
+        let reading = try await Self.retrying { try await household() }
         guard let leader = reading.groups.first(where: { $0.members.contains { $0.id == room } })?.coordinator else {
             return reading.complete ? false : nil
         }
-        guard let coordinator = try? await members([leader])[leader.id] else { return nil }
-        func state() async throws -> String { try await coordinator.av("GetTransportInfo").value("CurrentTransportState") }
         do {
-            let now: String
-            do { now = try await state() } catch let error as URLError where error.code != .timedOut {
-                // A moment of bad Wi-Fi.
-                try await Task.sleep(for: .milliseconds(300))
-                now = try await state()
-            }
-            guard Self.makesSound(now) else { return false }
+            guard let coordinator = try await Self.retrying({ try await members([leader]) })[leader.id] else { return nil }
+            let state = try await Self.retrying { try await coordinator.av("GetTransportInfo").value("CurrentTransportState") }
+            guard Self.makesSound(state) else { return false }
+            return try await !Self.retrying { try await coordinator.playsTV() }
         } catch { return nil }
-        return await !coordinator.isTV()
     }
 
     /// Takes `leaving` out of `group`, and returns why some may still be with other rooms, and which of them are known to be,
@@ -312,13 +316,8 @@ extension Speaker {
             let failures = await withTaskGroup(of: (String, Error?).self) { tasks in
                 for room in part {
                     tasks.addTask {
-                        func leave() async throws { try await members([room])[room.id]?.requestLeave() }
                         do {
-                            do { try await leave() } catch let error as URLError where error.code != .timedOut {
-                                // A moment of bad Wi-Fi.
-                                try await Task.sleep(for: .milliseconds(300))
-                                try await leave()
-                            }
+                            try await Self.retrying { try await members([room])[room.id]?.requestLeave() }
                             return (room.id, nil)
                         } catch { return (room.id, error) }
                     }

@@ -205,7 +205,7 @@ final class FixturePlayer {
     var losesSongReplies: (after: Int, count: Int, lands: Bool)?
     /// The error those requests end with.
     var lostReplyError = URLError.Code.networkConnectionLost
-    /// How many requests for each action never reach the speaker.
+    /// How many requests for each action never reach the speaker. Its description counts as "describe".
     var losesRequests: [String: Int] = [:]
     /// This many requests to play get no answer. The music starts all the same when `lands`.
     var losesPlayReplies: (count: Int, lands: Bool)?
@@ -291,6 +291,10 @@ final class FixturePlayer {
         defer { household.lock.unlock() }
         if request.url!.path == location.path {
             household.requests.append("describe")
+            if let count = losesRequests["describe"], count > 0 {
+                losesRequests["describe"] = count - 1
+                throw URLError(.networkConnectionLost)
+            }
             let services = ["AVTransport", "ContentDirectory", "ZoneGroupTopology", "MusicServices", "RenderingControl", "GroupRenderingControl", "Queue"]
             let list = services.map { "<service><serviceType>urn:schemas-upnp-org:service:\($0):1</serviceType><controlURL>/\($0)</controlURL></service>" }.joined()
             return (200, "<root><device><deviceType>urn:schemas-upnp-org:device:ZonePlayer:1</deviceType><UDN>uuid:\(id)</UDN><serviceList>\(list)</serviceList></device></root>")
