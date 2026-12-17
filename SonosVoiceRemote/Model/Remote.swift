@@ -287,8 +287,7 @@ final class Remote {
         if selection.isEmpty { chosenPreset = nil }
         selection.formSymmetricDifference([room.id])
         if selection.contains(room.id) { unchecked.remove(room.id) } else { unchecked.insert(room.id) }
-        // Once the listener has started over, the rooms left behind would join the new ones without their music.
-        trail = selection.isEmpty ? [] : trail.union(trail.isDisjoint(with: together) ? selection.subtracting(together) : selection)
+        extendTrail()
         // A room taken out of the preset is not one that is off, even if it goes off later.
         if let chosen = presets.first(where: { $0.id == chosenPreset }), availableRooms(in: chosen) != selection { chosenPreset = nil }
         presetVolumes = nil
@@ -305,6 +304,16 @@ final class Remote {
         roomsChanged(after: .zero)
     }
 
+    /// Adds the rooms just checked to the trail. Once the listener has started over, rooms left behind that are checked again
+    /// would join the new ones without their music, so they do not count.
+    private func extendTrail() {
+        if selection.isSubset(of: together) {
+            trail = selection
+        } else {
+            trail.formUnion(trail.isDisjoint(with: together) ? selection.subtracting(together) : selection)
+        }
+    }
+
     private func availableRooms(in preset: Preset) -> Set<String> { Set(preset.rooms).intersection(rooms.map(\.id)) }
 
     func apply(_ preset: Preset) {
@@ -313,15 +322,11 @@ final class Remote {
             notice = "None of the rooms in “\(preset.name)” are available right now."
             return
         }
-        if wanted.isDisjoint(with: selection) {
-            // A preset of other rooms leaves the music where it is.
-            trail = wanted
-        } else {
-            trail.formUnion(wanted)
-            unchecked.formUnion(selection)
-        }
+        // A preset of other rooms leaves the music where it is.
+        if wanted.isDisjoint(with: selection) { trail = [] } else { unchecked.formUnion(selection) }
         unchecked.subtract(wanted)
         selection = wanted
+        extendTrail()
         chosenPreset = preset.id
         presetVolumes = preset.volumes
         roomsChanged(after: .zero)
@@ -395,10 +400,9 @@ final class Remote {
             stopping.formUnion(controlled)
         } else if leaderID == nil, !target.isDisjoint(with: controlled) {
             stopping.formUnion(controlled.subtracting(target))
-        } else {
-            // Rooms unchecked go quiet as they leave the group, unless they are not in it, or none of those checked now is.
-            let leaveTheMusic = moves == true || !target.isDisjoint(with: together)
-            stopping.formUnion(unchecked.intersection(controlled).subtracting(leaveTheMusic ? together : []))
+        } else if moves != true, target.isDisjoint(with: together) {
+            // Rooms unchecked go quiet as they leave the group, but none of those checked now is in it.
+            stopping.formUnion(unchecked.intersection(controlled))
         }
         let stopped = stopping.isEmpty ? true : await stopMusic(in: stopping)
         if moves == nil, stopped { notice = "Sonos did not say whether the music could move to the rooms you checked, so it was not moved." }
@@ -422,9 +426,7 @@ final class Remote {
             heirID = nil
             controlled = target
             together = target
-            if moves == true, let leaderID, (try? await speaker.canHandOver(musicOf: leaderID)) == false, !needsRegroup {
-                notice = "The music stopped as it moved to the rooms you checked. Start it again there."
-            }
+            if moves == true { await lookForMusic(with: speaker) }
             if !needsRegroup, let levels = presetVolumes {
                 presetVolumes = nil
                 for (id, level) in levels where target.contains(id) { setVolume(level, for: id) }
@@ -453,6 +455,16 @@ final class Remote {
               !trail.isDisjoint(with: together), together.isSubset(of: unchecked),
               let entry = rooms.first(where: { target.contains($0.id) }) else { return false }
         return try await speaker(for: entry).canHandOver(musicOf: source)
+    }
+
+    /// Tells the listener if music that was moved is not playing after about three seconds. A speaker may take a moment to go on
+    /// with it.
+    private func lookForMusic(with speaker: Speaker) async {
+        for look in 0..<5 {
+            if look > 0 { try? await Task.sleep(for: .milliseconds(400)) }
+            guard !needsRegroup, let leaderID, (try? await speaker.canHandOver(musicOf: leaderID)) == false else { return }
+        }
+        if !needsRegroup, !mayPlayOn { notice = "The music stopped as it moved to the rooms you checked. Start it again there." }
     }
 
     /// Stops the music in rooms that were cleared or unchecked, and reports whether it did. If not, the listener is told.
@@ -514,10 +526,8 @@ final class Remote {
     /// not, it is the network.
     private func silence(_ stopping: Set<String>) async throws -> [String] {
         guard rooms.contains(where: { stopping.contains($0.id) }) else { return [] }
-        // A room chosen instead comes first, since the others may be off.
-        let next = rooms.first { selection.contains($0.id) && !stopping.contains($0.id) }
-        let others = rooms.filter { $0.id != leaderID && $0.id != next?.id }
-        let asked = [next, leader].compactMap { $0 } + others.filter { stopping.contains($0.id) } + others.filter { !stopping.contains($0.id) }
+        let others = rooms.filter { $0.id != leaderID }
+        let asked = [leader].compactMap { $0 } + others.filter { stopping.contains($0.id) } + others.filter { !stopping.contains($0.id) }
         var failure: Error?
         for room in asked.prefix(3) {
             do {

@@ -249,7 +249,7 @@ final class FixturePlayer {
         let now = ProcessInfo.processInfo.systemUptime
         let header = request.value(forHTTPHeaderField: "SOAPACTION") ?? ""
         let action = String(header.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).split(separator: "#").last ?? "")
-        arrived.insert(action)
+        arrived.insert(action.isEmpty ? "describe" : action)
         let own = delays[action] ?? 0
         guard own > 0 || busyUntil > now else { return 0 }
         // The extra millisecond keeps requests that waited for the same one in order.

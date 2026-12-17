@@ -291,14 +291,18 @@ extension Speaker {
     }
 
     /// Whether the group that `room` is in plays music that other rooms can take over from it. The sound of a TV stays with its
-    /// speaker. Nil when the group's leader does not say. Any speaker in the household can be asked.
+    /// speaker. Nil when Sonos or the group's leader does not say. Any speaker in the household can be asked.
     public func canHandOver(musicOf room: String) async throws -> Bool? {
         func leader(in household: [RoomGroup]) -> RoomMember? {
             household.first { $0.members.contains { $0.id == room } }?.coordinator
         }
         let reading = try await Self.retrying { try await household() }
         var found = leader(in: reading.groups)
-        if found == nil, !reading.complete { found = leader(in: try await waitForHousehold { _ in true }) }
+        if found == nil, !reading.complete {
+            // Sonos is still regrouping the rooms.
+            guard let settled = try? await waitForHousehold({ _ in true }) else { return nil }
+            found = leader(in: settled)
+        }
         guard let found else { return false }
         do {
             guard let coordinator = try await Self.retrying({ try await members([found]) })[found.id] else { return nil }
