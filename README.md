@@ -7,7 +7,7 @@ The app talks to the speakers directly over Wi-Fi. The speakers stream the music
 ## Use it
 
 1. Connect the iPhone to the speakers' Wi-Fi and allow Local Network access.
-2. Under **Rooms**, check the rooms to play in. Checked rooms play together. Checking a room adds it to what is playing, and unchecking a room stops the music there.
+2. Under **Rooms**, check the rooms to play in. Checked rooms play together. Checking a room adds it to what is playing, and unchecking a room stops the music there. **Clear** unchecks them all and stops their music.
 3. Tap **Save as Preset** to keep the checked rooms under a name, with or without their volumes. Tap a preset to choose its rooms again. Touch and hold a preset to rename or delete it.
 4. Under **Music**, tap **Add from Apple Music** and allow access. Tap your playlists, recently played items or search results to save them.
 5. Tap a saved playlist or station to play it in the checked rooms. Tap **⋯** next to a playlist to play it in reverse or shuffled; swiping it right offers the same. Swipe left to remove an item, and tap **Edit** to reorder the list.

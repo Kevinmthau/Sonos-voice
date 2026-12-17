@@ -16,6 +16,8 @@ final class FixtureHousehold {
     var unplayableSongs: Set<String> = []
     /// Station IDs Apple Music lacks. Sonos accepts their address and refuses to play them, as real speakers do.
     var missingStations: Set<String> = []
+    /// Player IDs of rooms that are off, which Sonos does not list. They stand alone.
+    var hidden: Set<String> = []
     /// Player IDs of each group. The first one coordinates.
     private var groups: [[String]]
     fileprivate let lock = NSRecursiveLock()
@@ -74,7 +76,7 @@ final class FixtureHousehold {
     var topology: String {
         let incomplete = completeReadingsFirst == 0 && incompleteReadings > 0
         if completeReadingsFirst > 0 { completeReadingsFirst -= 1 } else if incomplete { incompleteReadings -= 1 }
-        let xml = groups.map { group in
+        let xml = groups.filter { hidden.isDisjoint(with: $0) }.map { group in
             let members = group.map { id in
                 "<ZoneGroupMember UUID=\"\(id)\" ZoneName=\"\(name(id))\" Location=\"\(player(id).location)\"/>"
             }.joined()
@@ -190,6 +192,8 @@ final class FixturePlayer {
     var faulting: Set<String> = []
     /// Actions this player answers with a fault the first time only.
     var faultingOnce: Set<String> = []
+    /// How many more times this player answers each action with a fault.
+    var faultsLeft: [String: Int] = [:]
     /// Sonos adds a playlist but its answer never arrives, as when the request runs out of time.
     var losesPlaylistReply = false
     /// Sonos fails to add a playlist, and answers with no SOAP fault.
@@ -302,6 +306,10 @@ final class FixturePlayer {
         }
         if faulting.contains(action) { return Self.fault(701) }
         if faultingOnce.remove(action) != nil { return Self.fault(701) }
+        if let count = faultsLeft[action], count > 0 {
+            faultsLeft[action] = count - 1
+            return Self.fault(701)
+        }
         var output: [(String, String)] = []
         switch action {
         case "GetZoneGroupState": output = [("ZoneGroupState", household.topology)]
@@ -443,6 +451,7 @@ final class FixturePlayer {
                 throw URLError(.networkConnectionLost)
             }
         case "Pause": state = "PAUSED_PLAYBACK"; log.append(action)
+        case "Stop": state = "STOPPED"; log.append(action)
         case "Next": track += 1; log.append(action)
         case "Previous": track -= 1; log.append(action)
         case "GetVolume": output = [("CurrentVolume", String(volume))]
