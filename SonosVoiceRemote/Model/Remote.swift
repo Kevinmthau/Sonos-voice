@@ -31,8 +31,13 @@ final class Remote {
     private(set) var createdStation: SavedItem?
     /// A message for the listener, shown as an alert.
     var notice: String?
-    /// An address to find the speakers by when the network search finds none.
-    var speakerAddress: String { didSet { defaults.set(speakerAddress, forKey: Key.address) } }
+    /// An address to find the speakers by when the network search finds none. Empty when the listener entered none.
+    private(set) var speakerAddress: String { didSet { defaults.set(speakerAddress, forKey: Key.address) } }
+    /// Whether the listener may want a Sonos system other than the one the app controls: two have answered at once, or the app
+    /// has moved from one to another. It stays so, as a search can miss a system that is off for the moment.
+    private(set) var hasOtherSystem: Bool { didSet { defaults.set(hasOtherSystem, forKey: Key.otherSystem) } }
+    /// Whether the speakers are being looked for because the listener asked.
+    var isTryingAgain: Bool { retries > 0 }
 
     /// Whether the chosen rooms are still being grouped.
     var roomsBusy: Bool { needsRegroup || regroupWork != nil }
@@ -65,9 +70,17 @@ final class Remote {
     /// The coordinator of the rooms last cleared, which still has their queue.
     @ObservationIgnored private var lastLeaderID: String?
     @ObservationIgnored private var speakers: [String: Speaker] = [:]
+    /// Readings in a row that failed, for whatever reason.
     @ObservationIgnored private var failures = 0
-    /// The newest reading of the speakers, while anyone waits for it.
-    @ObservationIgnored private var reading: Task<Void, Never>?
+    /// Readings since the speakers last answered in which only another Sonos system did.
+    @ObservationIgnored private var otherAnswers = 0
+    /// Whether the next reading may take another system, because the listener tried again when theirs did not answer.
+    @ObservationIgnored private var mayMove = false
+    /// Whether the listener entered the address and it has not led to speakers yet. It then says which system they want.
+    @ObservationIgnored private var isAddressNew = false
+    private var retries = 0
+    /// The newest reading of the speakers, while anyone waits for it. Its value is false if it was given up.
+    @ObservationIgnored private var reading: Task<Bool, Never>?
     @ObservationIgnored private var polling: Task<Void, Never>?
     // Observed, because the screen shows `roomsBusy`.
     private var needsRegroup = false
@@ -104,6 +117,7 @@ final class Remote {
     private enum Key {
         static let presets = "remote.presets", saved = "remote.saved", leader = "remote.leader", lastLeader = "remote.lastLeader"
         static let chosenPreset = "remote.chosenPreset", selection = "remote.selection", rooms = "remote.rooms", address = "remote.address"
+        static let otherSystem = "remote.otherSystem"
         static let groupVolume = "group"
         /// How many songs each playlist had when the earlier version of the app last played it.
         static let earlierLengths = "remote.playlistLengths"
@@ -138,7 +152,8 @@ final class Remote {
         // Only an app that has not stored a choice yet goes by the earlier version's. A stored choice can lack a leader.
         leaderID = defaults.string(forKey: Key.leader) ?? (selected == nil ? defaults.string(forKey: "localSonos.lastCoordinator") : nil)
         lastLeaderID = defaults.string(forKey: Key.lastLeader)
-        speakerAddress = defaults.string(forKey: Key.address) ?? defaults.string(forKey: "localSonos.seed") ?? ""
+        speakerAddress = (defaults.string(forKey: Key.address) ?? defaults.string(forKey: "localSonos.seed") ?? "").trimmingCharacters(in: .whitespaces)
+        hasOtherSystem = defaults.bool(forKey: Key.otherSystem)
         rooms = stored([RoomMember].self, Key.rooms) ?? []
     }
 
@@ -202,10 +217,25 @@ final class Remote {
         backgroundTime = .invalid
     }
 
+    /// Looks for the speakers because the listener asked. If theirs were not answering, they may have moved, so this takes
+    /// another Sonos system if only that answers.
     func retry() async {
-        phase = rooms.isEmpty ? .searching : phase
+        if case .unreachable = phase { mayMove = true }
+        if rooms.isEmpty { phase = .searching }
+        // Who asks is told at once when the speakers do not answer.
         failures = 2
+        retries += 1
+        defer { retries -= 1 }
         await refresh()
+    }
+
+    /// Looks for the speakers by the address the listener entered, or without one if it is empty.
+    func retry(at address: String) async {
+        let address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Trying again with the address that was there before is no wish for another system, unless the speakers answer anyway.
+        isAddressNew = !address.isEmpty && (isAddressNew || address != speakerAddress || phase == .ready)
+        speakerAddress = address
+        await retry()
     }
 
     /// Reads the speakers anew, and returns once the newest reading is over. An earlier one still under way is given up: it
@@ -213,75 +243,135 @@ final class Remote {
     func refresh() async {
         guard live else { return }
         reading?.cancel()
-        let own = Task { [weak self] in
-            guard let self else { return }
-            await self.read()
-        }
+        let own = Task { [weak self] in await self?.read() ?? false }
         reading = own
         await withTaskCancellationHandler {
-            await newestReading()
+            _ = await newestReading()
         } onCancel: {
             own.cancel()
         }
     }
 
     /// Reads the speakers again, unless they are being read. The listener may have asked for that reading, and starting it over
-    /// would only keep them waiting.
+    /// would only keep them waiting. If it is given up, as when the screen stops waiting for it, this takes its place.
     func poll() async {
-        if reading == nil { await refresh() } else { await newestReading() }
+        while reading != nil {
+            let isDone = await newestReading()
+            if isDone || Task.isCancelled { return }
+        }
+        await refresh()
     }
 
-    private func newestReading() async {
+    /// Returns once no reading is under way, and whether the last one was carried through.
+    private func newestReading() async -> Bool {
+        var isDone = false
         while !Task.isCancelled, let newest = reading {
-            await newest.value
+            isDone = await newest.value
             if reading == newest { reading = nil }
         }
+        return isDone
     }
 
-    private func read() async {
+    /// Reads the speakers, and returns false if it was given up before it was over.
+    private func read() async -> Bool {
         let generation = regroups
         do {
-            let found = try await topology()
+            let (found, addressProblem) = try await topology()
             // A reading that was given up says nothing about the speakers, whatever came of it.
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return false }
+            if isAddressNew, let addressProblem {
+                notice = "\(addressProblem.localizedDescription) The app goes on with the speakers it found."
+            }
             adopt(found, current: generation == regroups)
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return false }
             speakers = [:]
             failures += 1
-            // One missed reply is not worth a warning. Keep showing the rooms and ask again.
-            if phase != .ready || failures > 2 { phase = .unreachable(error.localizedDescription) }
-            return
+            mayMove = false
+            let isElsewhere = error is OnlyAnotherSystem
+            if isElsewhere { otherAnswers += 1 }
+            // One missed reply is not worth a warning. Keep showing the rooms and ask again. But if another system answers, the
+            // listener may have moved, and has to be able to say so.
+            if phase != .ready || failures > 2 || isElsewhere { phase = .unreachable(error.localizedDescription) }
+            return true
         }
         failures = 0
+        otherAnswers = 0
+        mayMove = false
+        isAddressNew = false
         phase = .ready
         await refreshPlayback()
+        return !Task.isCancelled
     }
 
-    /// Any speaker reports the whole household, so ask one already known before searching the network.
-    private func topology() async throws -> [RoomGroup] {
+    /// Another Sonos system answered, and the one the app controls did not.
+    private struct OnlyAnotherSystem: LocalizedError { let errorDescription: String? }
+
+    /// The groups of the system to control, and what is wrong with the address if it did not lead to them.
+    ///
+    /// Any speaker reports the whole household, so one already known is asked before the network is searched. An address just
+    /// entered comes first, as the listener may want another system than the one that answers.
+    private func topology() async throws -> (groups: [RoomGroup], addressProblem: Error?) {
+        var addressProblem: Error?
+        if isAddressNew {
+            do {
+                return (try await system(at: speakerAddress), nil)
+            } catch {
+                try Task.checkCancellation()
+                addressProblem = error
+            }
+        }
         let known = rooms.first { $0.id == leaderID } ?? rooms.first
-        if let known, let found = try? await speaker(for: known).groups(), !found.isEmpty { return found }
+        if let known, let found = try? await speaker(for: known).groups(), !found.isEmpty { return (found, addressProblem) }
         try Task.checkCancellation()
         speakers = [:]
-        let address = speakerAddress.trimmingCharacters(in: .whitespaces)
-        guard !address.isEmpty else {
-            let found = household(among: try await discover(nil))
-            // Another system may answer while this one restarts. It is taken once this one has been missed twice before, or when
-            // the listener tries again, as they may have moved.
-            guard isKnown(found) || failures > 1 else { throw SonosError("Your speakers are not answering.") }
-            return found
+        // The router may have given the address to a speaker of another system since.
+        var atAddress: [RoomGroup]?
+        if !speakerAddress.isEmpty, addressProblem == nil {
+            do {
+                let found = try await system(at: speakerAddress)
+                if isKnown(found) { return (found, nil) }
+                atAddress = found
+            } catch {
+                try Task.checkCancellation()
+                addressProblem = error
+            }
         }
+        let search: Result<[RoomGroup], Error>
+        do { search = .success(household(among: try await discover(nil))) } catch { search = .failure(error) }
+        try Task.checkCancellation()
+        if case .success(let found) = search, isKnown(found) { return (found, addressProblem) }
+        // With an address, the app never moves to another system by itself, as the listener chose this one by it.
+        if let atAddress {
+            guard mayMove else {
+                throw OnlyAnotherSystem(errorDescription: "The speaker at \(speakerAddress) belongs to another Sonos system. To control that one, tap Try Again.")
+            }
+            return (atAddress, nil)
+        }
+        switch (search, addressProblem) {
+        case (.success(let found), nil):
+            // All speakers of a system can be gone for a while, as when they restart for an update. So another is taken only
+            // once it has answered in their place twice before, or when the listener tries again.
+            guard mayMove || otherAnswers > 1 else {
+                throw OnlyAnotherSystem(errorDescription: "Another Sonos system answers on this network. To control that one, tap Try Again.")
+            }
+            return (found, nil)
+        case (.success, let problem?):
+            throw OnlyAnotherSystem(errorDescription: "\(problem.localizedDescription) Another Sonos system does answer. To control that one, clear the address and tap Try Again.")
+        case (.failure(let error), nil):
+            throw error
+        case (.failure, let problem?):
+            // Without Local Network access no address works, and only this says so.
+            throw SonosError("\(problem.localizedDescription) A search of the network found no speakers either. Check Wi-Fi, and that this app has Local Network access in Settings.")
+        }
+    }
+
+    /// The system that the speaker at `address` belongs to.
+    private func system(at address: String) async throws -> [RoomGroup] {
         do {
             return household(among: try await discover(Discovery.address(address)))
-        } catch {
-            try Task.checkCancellation()
-            // The speaker may have been given another address since. If the search finds none either, the address is the news. So it
-            // is if only another system answers, as the listener chose this one by its address.
-            guard let found = try? await discover(nil) else { throw error }
-            let system = household(among: found)
-            guard isKnown(system) else { throw error }
-            return system
+        } catch is URLError {
+            throw SonosError("No speaker answers at \(address).")
         }
     }
 
@@ -293,6 +383,7 @@ final class Remote {
     /// Two Sonos systems can share a network. Rooms of one cannot play with rooms of the other, and a speaker lists only
     /// those of its own, so the app keeps to one system: the one it has been controlling, or else the one with the most rooms.
     private func household(among found: [[RoomGroup]]) -> [RoomGroup] {
+        if !hasOtherSystem, found.count > 1 || found.contains(where: { !isKnown($0) }) { hasOtherSystem = true }
         let known = Set(rooms.map(\.id))
         func rank(_ household: [RoomGroup]) -> (Int, Int, Int) {
             let ids = household.flatMap(\.rooms).map(\.id)
@@ -927,11 +1018,7 @@ final class Remote {
                     if key == Key.groupVolume {
                         guard let leader else { break }
                         let coordinator = try await speaker(for: leader)
-                        // Sonos goes by the balance it last noted, so it has to note the one of now before the first level.
-                        if isBalanceDue {
-                            isBalanceDue = false
-                            try? await coordinator.snapshotGroupVolume()
-                        }
+                        if isBalanceDue { try await noteBalance(on: coordinator) }
                         try await coordinator.setGroupVolume(next)
                     } else {
                         guard let room = rooms.first(where: { $0.id == key }) else { break }
@@ -944,6 +1031,25 @@ final class Remote {
             volumeSenders[key] = nil
             // The group volume moves every room's own volume.
             if key == Key.groupVolume { await refreshPlayback() }
+        }
+    }
+
+    /// Has Sonos note how loud each room is now, as it goes by the balance it last noted. Throws when the request got lost twice:
+    /// the level is then not sent, and the next one asks again.
+    private func noteBalance(on coordinator: Speaker) async throws {
+        // Cleared first, since the listener may take hold of the slider again in the meantime.
+        isBalanceDue = false
+        do {
+            do {
+                try await coordinator.snapshotGroupVolume()
+            } catch let error as URLError where error.code != .timedOut {
+                try await coordinator.snapshotGroupVolume()
+            }
+        } catch let error as URLError {
+            isBalanceDue = true
+            throw error
+        } catch {
+            // A speaker that refuses would do so again, and the volume matters more than the balance.
         }
     }
 }

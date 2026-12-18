@@ -113,7 +113,7 @@ final class PlaybackTests: XCTestCase {
                 if regrouping {
                     XCTAssertEqual(error.localizedDescription, "Sonos is still regrouping rooms. Try again in a moment.")
                 } else {
-                    XCTAssertEqual((error as? URLError)?.code, .networkConnectionLost)
+                    XCTAssertEqual(error.localizedDescription, "Sonos did not answer, so “Jazz” was not added. Try playing it again.")
                 }
             }
             XCTAssertFalse(kitchen.wasAsked)

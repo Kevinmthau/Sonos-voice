@@ -2162,11 +2162,18 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen"])
     }
 
+    /// Without Local Network access no address works, so what is wrong with the address is not all there is to say.
     func testSaysWhatIsWrongWithAnAddressWhenNoSpeakerIsFoundEither() async {
-        let remote = remote(FixtureHousehold([["Kitchen"]])) { _ in throw SonosError("No Sonos speakers replied.") }
-        remote.speakerAddress = "kitchen"
-        await remote.refresh()
-        XCTAssertEqual(remote.phase, .unreachable("Enter a speaker's IPv4 address or .local hostname."))
+        let remote = remote(FixtureHousehold([["Kitchen"]])) { address in
+            throw address == nil ? SonosError("Bonjour discovery failed.") : URLError(.notConnectedToInternet)
+        }
+        let advice = "A search of the network found no speakers either. Check Wi-Fi, and that this app has Local Network access in Settings."
+        await remote.retry(at: "kitchen")
+        XCTAssertEqual(remote.phase, .unreachable("Enter a speaker's IPv4 address or .local hostname. " + advice))
+        await remote.retry(at: " 10.0.0.9 ")
+        XCTAssertEqual(remote.phase, .unreachable("No speaker answers at 10.0.0.9. " + advice))
+        // The address is kept, without the spaces.
+        XCTAssertEqual(defaults.string(forKey: "remote.address"), "10.0.0.9")
     }
 
     /// iOS makes the app inactive while it asks for Local Network access, which ends the search that made it ask.
@@ -2180,21 +2187,36 @@ final class RemoteTests: XCTestCase {
     }
 
     func testTryAgainDoesNotWaitForTheSearchBeforeIt() async {
-        // A network search takes its time even when nobody waits for it anymore.
+        // A network search takes its time even when nobody waits for it anymore. This one ends when the test says so, or at
+        // last by itself, so that the test fails if Try Again waits for it.
+        var events: [String] = []
+        var search: CheckedContinuation<Void, Never>?
+        func endSearch() {
+            search?.resume()
+            search = nil
+        }
         let remote = remote(FixtureHousehold([["Kitchen"]])) { address in
             guard address == nil else { return }
-            await withCheckedContinuation { done in DispatchQueue.main.asyncAfter(deadline: .now() + 1) { done.resume() } }
+            await withCheckedContinuation { search = $0 }
+            events.append("the search ended")
             throw SonosError("No Sonos speakers replied.")
         }
-        let search = Task { await remote.refresh() }
-        try? await Task.sleep(for: .milliseconds(50))
-        remote.speakerAddress = "10.0.0.2"
-        let started = ContinuousClock.now
-        await remote.retry()
+        let first = Task { await remote.refresh() }
+        while search == nil { await Task.yield() }
+        let limit = Task {
+            try await Task.sleep(for: .seconds(20))
+            endSearch()
+        }
+        await remote.retry(at: "10.0.0.2")
+        events.append("the address was tried")
+        limit.cancel()
         XCTAssertEqual(remote.phase, .ready)
-        XCTAssertLessThan(ContinuousClock.now - started, .milliseconds(800))
-        await search.value
-        try? await Task.sleep(for: .seconds(1))
+
+        endSearch()
+        await first.value
+        while events.count < 2 { await Task.yield() }
+        XCTAssertEqual(events, ["the address was tried", "the search ended"])
+        // What became of the search no longer matters.
         XCTAssertEqual(remote.phase, .ready)
         XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen"])
     }
@@ -2226,37 +2248,231 @@ final class RemoteTests: XCTestCase {
         }
     }
 
+    /// Two Sonos systems on one network, and which of their speakers answer.
+    @MainActor private final class TwoSystems {
+        let controlled = FixtureHousehold([["Kitchen"], ["Office"]]), other = FixtureHousehold([["Attic"]], first: 11)
+        /// Whether the speakers of `controlled` are off, as when they restart for an update.
+        var isControlledOff = false {
+            didSet { for player in controlled.players { player.update { $0.losesRequests = isControlledOff ? ["GetZoneGroupState": 1000] : [:] } } }
+        }
+        var isOtherOff = false
+        /// Which system the speaker at an address belongs to. Nothing answers at any other.
+        var addresses: [String: FixtureHousehold] = [:]
+        /// What was looked for: the address, or "network".
+        var searches: [String] = []
+
+        func discover(_ address: URL?) async throws -> [[RoomGroup]] {
+            searches.append(address?.host ?? "network")
+            let homes = address.map { [addresses[$0.host!]].compactMap { $0 } } ?? [controlled, other]
+            var found: [[RoomGroup]] = []
+            for home in homes where !(home === controlled ? isControlledOff : isOtherOff) {
+                found.append(try await Speaker.connect(home.players[0].location, session: home.session()).groups())
+            }
+            if found.isEmpty { throw URLError(.cannotConnectToHost) }
+            return found
+        }
+    }
+
+    private func remote(_ systems: TwoSystems) -> Remote {
+        Remote(defaults: defaults, session: systems.controlled.session(), lists: SongLists(file: songFile)) { try await systems.discover($0) }
+    }
+
+    /// A remote that controls the Office of the first system.
+    private func controllingOffice(_ systems: TwoSystems) async -> Remote {
+        let remote = remote(systems)
+        await remote.refresh()
+        remote.toggle(room("Office", remote))
+        await remote.settle()
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        return remote
+    }
+
     /// All speakers of a system can be gone for a while, as when they restart for an update.
     func testAnotherSystemIsNotTakenForSpeakersThatMissOneReading() async {
-        let controlled = FixtureHousehold([["Kitchen"], ["Office"]]), other = FixtureHousehold([["Attic"]], first: 11)
-        for address in ["", "10.0.0.2"] {
-            startAfresh()
-            defaults.set(address, forKey: "remote.address")
-            var isGone = false
-            let remote = Remote(defaults: defaults, session: controlled.session(), lists: SongLists(file: songFile)) { address in
-                if isGone, address != nil { throw SonosError("The speaker description is unavailable.") }
-                let home = isGone ? other : controlled
-                return [try await Speaker.connect(home.players[0].location, session: home.session()).groups()]
-            }
+        let systems = TwoSystems()
+        let remote = await controllingOffice(systems)
+        systems.isControlledOff = true
+        // Someone who has moved to another home can say so at once, and the rooms are kept until then.
+        for _ in 0..<2 {
             await remote.refresh()
-            remote.toggle(room("Office", remote))
-            await remote.settle()
-
-            isGone = true
-            for player in controlled.players { player.update { $0.losesRequests["GetZoneGroupState"] = 100 } }
-            await remote.refresh()
-            XCTAssertEqual(remote.phase, .ready, address)
-            XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen", "Office"], address)
-            XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"], address)
-
-            // The listener may have moved, but an address they entered says which system they want.
-            await remote.retry()
-            XCTAssertEqual(remote.rooms.map(\.name), address.isEmpty ? ["Attic"] : ["Kitchen", "Office"], address)
-            remote.speakerAddress = ""
-            await remote.retry()
-            XCTAssertEqual(remote.rooms.map(\.name), ["Attic"], address)
-            for player in controlled.players { player.update { $0.losesRequests = [:] } }
+            XCTAssertEqual(remote.phase, .unreachable("Another Sonos system answers on this network. To control that one, tap Try Again."))
+            XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen", "Office"])
+            XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
         }
+        systems.isControlledOff = false
+        await remote.refresh()
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+
+        // The speakers have answered since, so the count starts over.
+        systems.isControlledOff = true
+        for _ in 0..<2 {
+            await remote.refresh()
+            XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen", "Office"])
+        }
+        await remote.refresh()
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(remote.rooms.map(\.name), ["Attic"])
+    }
+
+    func testTryAgainTakesAnotherSystemOnlyOnceTheSpeakersAreSeenNotToAnswer() async {
+        let systems = TwoSystems()
+        let remote = await controllingOffice(systems)
+        systems.isControlledOff = true
+        // The list is pulled down while all seems well, which is no wish for another system.
+        await remote.retry()
+        guard case .unreachable = remote.phase else { return XCTFail("\(remote.phase)") }
+        XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen", "Office"])
+        await remote.retry()
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(remote.rooms.map(\.name), ["Attic"])
+    }
+
+    func testReadingsWithoutANetworkDoNotCountTowardsAnotherSystem() async {
+        let systems = TwoSystems()
+        let remote = await controllingOffice(systems)
+        systems.isControlledOff = true
+        systems.isOtherOff = true
+        for missed in 1...4 {
+            await remote.refresh()
+            // One or two missed readings are not worth a warning.
+            if missed < 3 { XCTAssertEqual(remote.phase, .ready) } else { XCTAssertNotEqual(remote.phase, .ready) }
+        }
+        // Trying again without a network does not say what to do once there is one.
+        await remote.retry()
+        systems.isOtherOff = false
+        for _ in 0..<2 {
+            await remote.refresh()
+            XCTAssertEqual(remote.phase, .unreachable("Another Sonos system answers on this network. To control that one, tap Try Again."))
+            XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen", "Office"])
+        }
+    }
+
+    func testAnAddressLeadsToTheOtherSystemAndBack() async {
+        let systems = TwoSystems()
+        systems.addresses = ["10.0.0.2": systems.controlled, "10.0.0.11": systems.other]
+        systems.isOtherOff = true
+        let remote = await controllingOffice(systems)
+        XCTAssertFalse(remote.hasOtherSystem)
+
+        // The app moves to the other system while the speakers are off. They are on again, but the app asks only the other's.
+        systems.isOtherOff = false
+        systems.isControlledOff = true
+        for _ in 0..<3 { await remote.refresh() }
+        XCTAssertEqual(remote.rooms.map(\.name), ["Attic"])
+        systems.isControlledOff = false
+        await remote.refresh()
+        XCTAssertEqual(remote.rooms.map(\.name), ["Attic"])
+        XCTAssertTrue(remote.hasOtherSystem)
+        XCTAssertTrue(self.remote(systems).hasOtherSystem, "The way back is gone once the app has been closed")
+
+        await remote.retry(at: "10.0.0.2")
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen", "Office"])
+        XCTAssertTrue(remote.selection.isEmpty)
+        await remote.retry(at: "10.0.0.11")
+        XCTAssertEqual(remote.rooms.map(\.name), ["Attic"])
+        XCTAssertNil(remote.notice)
+
+        // Once the address has led to its speakers, they are asked directly.
+        systems.searches = []
+        await remote.refresh()
+        XCTAssertEqual(systems.searches, [])
+        XCTAssertEqual(remote.rooms.map(\.name), ["Attic"])
+    }
+
+    func testTwoSystemsFoundAtOnceCanBothBeReached() async {
+        let systems = TwoSystems()
+        let remote = remote(systems)
+        await remote.refresh()
+        XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen", "Office"])
+        XCTAssertTrue(remote.hasOtherSystem)
+    }
+
+    func testAnAddressThatDoesNotWorkLeavesTheRoomsAndSaysWhy() async {
+        let systems = TwoSystems()
+        let remote = await controllingOffice(systems)
+        for (address, problem) in [("attic", "Enter a speaker's IPv4 address or .local hostname."), ("10.0.0.11", "No speaker answers at 10.0.0.11.")] {
+            await remote.retry(at: address)
+            XCTAssertEqual(remote.phase, .ready)
+            XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+            XCTAssertEqual(remote.notice, problem + " The app goes on with the speakers it found.")
+            // That is said once, and the address is not tried again while the speakers answer.
+            remote.notice = nil
+            systems.searches = []
+            await remote.refresh()
+            XCTAssertNil(remote.notice)
+            XCTAssertEqual(systems.searches, [])
+        }
+        // The listener can try the same address again.
+        systems.addresses = ["10.0.0.11": systems.other]
+        await remote.retry(at: "10.0.0.11")
+        XCTAssertEqual(remote.rooms.map(\.name), ["Attic"])
+    }
+
+    func testAnAddressEnteredWhileNothingAnswersIsTriedUntilItWorks() async {
+        let systems = TwoSystems()
+        let remote = await controllingOffice(systems)
+        systems.isControlledOff = true
+        systems.isOtherOff = true
+        for _ in 0..<3 { await remote.refresh() }
+        systems.addresses = ["10.0.0.11": systems.other]
+        await remote.retry(at: "10.0.0.11")
+        XCTAssertNotEqual(remote.phase, .ready)
+        XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen", "Office"])
+
+        // Both systems answer again, and the address says which one is wanted.
+        systems.isControlledOff = false
+        systems.isOtherOff = false
+        await remote.refresh()
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(remote.rooms.map(\.name), ["Attic"])
+    }
+
+    /// A router can give a speaker's address to another one.
+    func testAStoredAddressThatLeadsToAnotherSystemIsNotFollowed() async {
+        let systems = TwoSystems()
+        defaults.set("10.0.0.2", forKey: "remote.address")
+        systems.addresses = ["10.0.0.2": systems.controlled]
+        let remote = await controllingOffice(systems)
+        systems.addresses = ["10.0.0.2": systems.other]
+        systems.isControlledOff = true
+        for _ in 0..<4 {
+            await remote.refresh()
+            XCTAssertEqual(remote.phase, .unreachable("The speaker at 10.0.0.2 belongs to another Sonos system. To control that one, tap Try Again."))
+            XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+        }
+        // Speakers that have other addresses now are still found, also when the listener tries again without a new one.
+        systems.isControlledOff = false
+        systems.controlled["Office"].update { $0.losesRequests = ["GetZoneGroupState": 1] }
+        systems.searches = []
+        await remote.retry(at: "10.0.0.2")
+        XCTAssertEqual(systems.searches, ["10.0.0.2", "network"])
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(remote.selectedRooms.map(\.name), ["Office"])
+
+        systems.isControlledOff = true
+        await remote.refresh()
+        await remote.retry(at: "10.0.0.2")
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(remote.rooms.map(\.name), ["Attic"])
+    }
+
+    func testAnAddressThatNoLongerAnswersKeepsTheAppToItsSystem() async {
+        let systems = TwoSystems()
+        defaults.set("10.0.0.2", forKey: "remote.address")
+        systems.addresses = ["10.0.0.2": systems.controlled]
+        let remote = await controllingOffice(systems)
+        systems.isControlledOff = true
+        // The listener chose the system by its address, so it is for them to clear it.
+        for _ in 0..<4 {
+            await remote.retry()
+            XCTAssertEqual(remote.phase, .unreachable("No speaker answers at 10.0.0.2. Another Sonos system does answer. "
+                + "To control that one, clear the address and tap Try Again."))
+            XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen", "Office"])
+        }
+        await remote.retry(at: "")
+        XCTAssertEqual(remote.rooms.map(\.name), ["Attic"])
     }
 
     func testPollingLeavesASearchTheListenerAskedForAlone() async {
@@ -2268,15 +2484,36 @@ final class RemoteTests: XCTestCase {
         }
         let search = Task { await remote.retry() }
         while searches == 0 { await Task.yield() }
+        XCTAssertTrue(remote.isTryingAgain)
         await remote.poll()
         XCTAssertEqual(remote.phase, .ready)
         XCTAssertEqual(searches, 1)
         await search.value
+        XCTAssertFalse(remote.isTryingAgain)
 
         // With none under way it reads the speakers itself.
         let before = home.requests.count
         await remote.poll()
         XCTAssertGreaterThan(home.requests.count, before)
+    }
+
+    /// The list gives up what it was pulled down for when it is drawn anew.
+    func testPollingReadsTheSpeakersWhenTheReadingItWaitedForIsGivenUp() async {
+        var searches = 0
+        let remote = remote(FixtureHousehold([["Kitchen"]])) { _ in
+            searches += 1
+            if searches == 1 { try await Task.sleep(for: .seconds(20)) }
+        }
+        let search = Task { await remote.retry() }
+        while searches == 0 { await Task.yield() }
+        let polling = Task { await remote.poll() }
+        // Until it waits for that reading too.
+        for _ in 0..<20 { await Task.yield() }
+        search.cancel()
+        await polling.value
+        XCTAssertEqual(searches, 2)
+        XCTAssertEqual(remote.phase, .ready)
+        XCTAssertEqual(remote.rooms.map(\.name), ["Kitchen"])
     }
 
     func testAnItemThisVersionCannotReadCostsNoOther() async {
@@ -2305,5 +2542,39 @@ final class RemoteTests: XCTestCase {
         await remote.settle()
         XCTAssertEqual(home["Kitchen"].log, ["SnapshotGroupVolume", "SetGroupVolume"])
         XCTAssertEqual(home["Kitchen"].groupVolume, 35)
+    }
+
+    func testTheGroupVolumeDoesNotMoveByAnOldBalance() async {
+        let (home, remote) = await playingDownstairs()
+        let kitchen = home["Kitchen"]
+        func move(to level: Int) async {
+            kitchen.update { $0.log = [] }
+            remote.setGroupVolume(level)
+            await remote.settle()
+        }
+        // One lost request is sent again.
+        kitchen.update { $0.losesRequests["SnapshotGroupVolume"] = 1 }
+        remote.beginGroupVolume()
+        await move(to: 30)
+        XCTAssertEqual(kitchen.log, ["SnapshotGroupVolume", "SetGroupVolume"])
+        XCTAssertEqual(kitchen.groupVolume, 30)
+
+        // After two, the volume stays as it is, and the next level asks for the balance first.
+        kitchen.update { $0.losesRequests["SnapshotGroupVolume"] = 2 }
+        remote.beginGroupVolume()
+        await move(to: 35)
+        XCTAssertEqual(kitchen.log, [])
+        XCTAssertEqual(remote.groupVolume, 30)
+        await move(to: 40)
+        XCTAssertEqual(kitchen.log, ["SnapshotGroupVolume", "SetGroupVolume"])
+        await move(to: 45)
+        XCTAssertEqual(kitchen.log, ["SetGroupVolume"])
+
+        // A speaker that refuses to note the balance still changes its volume.
+        kitchen.update { $0.faulting = ["SnapshotGroupVolume"] }
+        remote.beginGroupVolume()
+        await move(to: 50)
+        XCTAssertEqual(kitchen.log, ["SetGroupVolume"])
+        XCTAssertEqual(kitchen.groupVolume, 50)
     }
 }

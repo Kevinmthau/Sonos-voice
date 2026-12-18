@@ -670,7 +670,11 @@ extension Speaker {
         var rejected = "Sonos found no songs in “\(title)”."
         for id in ids {
             let resource = try context.playlist(id, title: title)
-            try await confirmPlaybackRooms(expectedRooms)
+            do {
+                try await confirmPlaybackRooms(expectedRooms)
+            } catch let error as URLError where !Task.isCancelled {
+                throw Self.notAdded(title, error)
+            }
             // The request waits for any earlier one at this speaker, then notes the queue's length and adds the playlist.
             let request = await QueueAdds.shared.add(on: self.id) { await self.attempt(resource, expectedRooms: expectedRooms) }
             guard let attempt = try await request.result()?.get() else { continue }
@@ -678,7 +682,7 @@ extension Speaker {
             case .added(let added):
                 if added.count > 0 { return (added, "") }
             case .notSent(let error):
-                throw error
+                throw Self.notAdded(title, error)
             case .failed(let fault as SOAPFault, _, _):
                 rejected = "Sonos could not open “\(title)” (error \(fault.code))."
             case .failed(let error, let landed, let unknown):
@@ -718,6 +722,11 @@ extension Speaker {
             }
             return .failed(error, landed: Added(first: before + 1, count: length - before), unknown: false)
         }
+    }
+
+    /// What to tell when the rooms could not be confirmed. A request that got no answer says nothing about the playlist.
+    private static func notAdded(_ title: String, _ error: Error) -> Error {
+        error is URLError ? SonosError("Sonos did not answer, so “\(title)” was not added. Try playing it again.") : error
     }
 
     private static func unfinished(_ error: Error) -> Bool {

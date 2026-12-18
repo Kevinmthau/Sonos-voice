@@ -56,7 +56,8 @@ struct AddMusicView: View {
         let term = query.trimmingCharacters(in: .whitespaces)
         let mine = term.isEmpty ? browser.playlists : browser.playlists.filter { $0.item.title.localizedCaseInsensitiveContains(term) }
         return List {
-            if let problem = term.isEmpty ? browser.loadProblem : browser.searchProblem {
+            // A search looks through the listener's own playlists too, so it matters there as well that they could not be loaded.
+            ForEach([browser.loadProblem, term.isEmpty ? nil : browser.searchProblem].compactMap { $0 }, id: \.self) { problem in
                 Label(problem, systemImage: "exclamationmark.triangle").font(.subheadline).foregroundStyle(.secondary)
             }
             if term.isEmpty, !browser.recent.isEmpty {

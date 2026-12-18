@@ -8,6 +8,8 @@ struct RoomsSection: View {
     @State private var renaming: Preset?
     @State private var name = ""
     @State private var showingAll = false
+    /// The address as far as it is typed. It counts only once the listener submits it.
+    @State private var address: String?
 
     var body: some View {
         Section {
@@ -20,16 +22,15 @@ struct RoomsSection: View {
                     }
                 case .unreachable(let reason):
                     Label(reason, systemImage: "wifi.exclamationmark")
-                    addressEntry
+                    addressEntry(action: "Try Again")
                 case .ready:
                     Text("Sonos reported no rooms.").foregroundStyle(.secondary)
                 }
             } else {
-                if case .unreachable = remote.phase {
-                    Label("Your speakers are not answering. Check that this iPhone is on their Wi-Fi."
-                        + (remote.speakerAddress.isEmpty ? "" : " To look for other speakers, clear the address."), systemImage: "wifi.exclamationmark")
+                if case .unreachable(let reason) = remote.phase {
+                    Label("Your speakers are not answering. \(reason)", systemImage: "wifi.exclamationmark")
                         .font(.subheadline).foregroundStyle(.secondary)
-                    addressEntry
+                    addressEntry(action: "Try Again")
                 }
                 presets
                 // A long list of rooms pushes the music off the screen, so it opens showing the checked rooms.
@@ -52,6 +53,15 @@ struct RoomsSection: View {
                     }
                 }
             }
+            // While the speakers answer, the app looks for no others. This is the way to another system, and to an address to
+            // correct or clear.
+            if remote.phase == .ready, remote.hasOtherSystem || !remote.speakerAddress.isEmpty {
+                DisclosureGroup(remote.hasOtherSystem ? "Use Another Sonos System" : "Speaker Address") {
+                    Text("Enter the IP address of a speaker of the system to control. The Sonos app lists it under Settings → System → About My System.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    addressEntry(action: "Use This Address")
+                }
+            }
         } header: {
             HStack(spacing: 6) {
                 Text("Rooms")
@@ -70,6 +80,10 @@ struct RoomsSection: View {
         .onChange(of: remote.selection.isEmpty, initial: true) { _, empty in
             if empty { showingAll = true }
         }
+        // An address left half typed is not what to try when the speakers stop answering another time.
+        .onChange(of: remote.phase) { _, phase in
+            if phase == .ready { address = nil }
+        }
         .alert("New Preset", isPresented: $naming) {
             TextField("Name", text: $name)
             Button("Save Rooms") { remote.savePreset(named: name, keepingVolumes: false) }
@@ -86,11 +100,25 @@ struct RoomsSection: View {
     }
 
     /// For a network that keeps the speakers from being found, or has given them other addresses.
-    @ViewBuilder private var addressEntry: some View {
-        @Bindable var remote = remote
-        TextField("Speaker IP address (optional)", text: $remote.speakerAddress)
+    @ViewBuilder private func addressEntry(action: String) -> some View {
+        TextField("Speaker IP address (optional)", text: Binding(get: { address ?? remote.speakerAddress }, set: { address = $0 }))
             .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.numbersAndPunctuation)
-        Button("Try Again") { Task { await remote.retry() } }
+            .submitLabel(.go).onSubmit(useAddress)
+        Button(action: useAddress) {
+            HStack {
+                Text(action)
+                Spacer()
+                if remote.isTryingAgain { ProgressView() }
+            }
+        }
+        // With speakers that answer and no address to use or to clear, there is nothing to try.
+        .disabled(remote.phase == .ready && remote.speakerAddress.isEmpty && (address ?? "").isEmpty)
+    }
+
+    private func useAddress() {
+        let entered = address ?? remote.speakerAddress
+        address = nil
+        Task { await remote.retry(at: entered) }
     }
 
     private var presets: some View {
