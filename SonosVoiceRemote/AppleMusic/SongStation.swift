@@ -7,6 +7,7 @@ struct SongChoice: Identifiable {
     let item: SavedItem
     /// Nil for a song the listener added from elsewhere, which Apple Music can make no station from.
     let catalogID: String?
+    let artist: String
     let artwork: Artwork?
     var id: String { item.id }
 
@@ -17,6 +18,7 @@ struct SongChoice: Identifiable {
         guard let item = Self.item(identifiers: ids, title: song.title, artist: song.artistName, artwork: MusicChoice.address(song.artwork)) else { return nil }
         self.item = item
         catalogID = PlaylistSongs.catalogID(among: ids)
+        artist = song.artistName
         artwork = song.artwork
     }
 
@@ -47,6 +49,27 @@ enum SongStation {
                          subtitle: artist.isEmpty ? "Station" : "Station · \(artist)", artwork: artwork)
     }
 
+    /// Apple Music could not be asked about a song: it gave this app no developer token, or could not be reached.
+    /// It has not said that the song or its station is gone.
+    struct Unanswered: LocalizedError {
+        /// The catalog ID of the song, which names its station.
+        let songID: String
+        let cause: Error
+        var errorDescription: String? { cause.localizedDescription }
+    }
+
+    /// The station of a catalog song Apple Music could not be asked about, under the name it gives such stations.
+    /// Nothing confirms that it exists, so it is only for playing: Sonos refuses a station Apple Music does not have.
+    static func unconfirmed(songID: String, title: String, artist: String) throws -> SavedItem {
+        try item(stationID: stationID(forSong: songID), songID: songID, name: title.isEmpty ? "" : "\(title) Station",
+                 artist: artist, artwork: nil)
+    }
+
+    private static func unanswered(_ error: Error, songID: String) -> Error {
+        error is CancellationError ? error : Unanswered(songID: songID, cause: error)
+    }
+
+    /// Throws `Unanswered` when Apple Music gives no answer about a song whose catalog ID is known.
     static func item(for song: AppleSongReference) async throws -> SavedItem {
         guard MusicAuthorization.currentStatus == .authorized else {
             throw SonosError("This iPhone has no access to Apple Music. Allow it in Settings, then try again.")
@@ -58,14 +81,18 @@ enum SongStation {
         }
         var request = MusicCatalogResourceRequest<Song>(matching: \.id, equalTo: MusicItemID(catalogID))
         request.properties = [.station]
-        guard let found = try await request.response().items.first else {
+        let songs: MusicCatalogResourceResponse<Song>
+        do { songs = try await request.response() } catch { throw unanswered(error, songID: catalogID) }
+        guard let found = songs.items.first else {
             throw SonosError("Apple Music no longer has this song.")
         }
         let expected = stationID(forSong: found.id.rawValue)
         var station = found.station.flatMap { $0.id.rawValue == expected ? $0 : nil }
         if station == nil {
             // The song's station can be missing from the song itself, so ask for it by name.
-            station = try await MusicCatalogResourceRequest<Station>(matching: \.id, equalTo: MusicItemID(expected)).response().items.first
+            do {
+                station = try await MusicCatalogResourceRequest<Station>(matching: \.id, equalTo: MusicItemID(expected)).response().items.first
+            } catch { throw unanswered(error, songID: found.id.rawValue) }
         }
         guard let station else { throw SonosError("Apple Music has no station for “\(found.title)”.") }
         let item = try item(stationID: station.id.rawValue, songID: found.id.rawValue, name: station.name, artist: found.artistName,

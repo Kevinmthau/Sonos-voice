@@ -837,8 +837,8 @@ final class Remote {
     }
 
     /// Plays the station Apple Music makes from a catalog song in the chosen rooms, as Create Station does.
-    func playStation(ofSong catalogID: String, title: String) {
-        playStation(title: title) { .catalog(catalogID) }
+    func playStation(ofSong catalogID: String, title: String, artist: String = "") {
+        playStation(title: title, artist: artist) { .catalog(catalogID) }
     }
 
     /// Whether the song playing now is from Apple Music, so a station can be made from it.
@@ -847,7 +847,7 @@ final class Remote {
     func playStationOfCurrentSong() {
         guard live, let leader, let playing = nowPlaying, playing.appleSong != nil else { return }
         // The song shown at the tap, even if the next one has started by the time the speaker answers.
-        playStation(title: playing.title) { [weak self] in
+        playStation(title: playing.title, artist: playing.artist) { [weak self] in
             guard let self, let song = try await self.speaker(for: leader).appleSong(trackURI: playing.track) else {
                 throw SonosError("The song playing now is not from Apple Music.")
             }
@@ -856,8 +856,9 @@ final class Remote {
     }
 
     /// The station is found first, then started on the rooms chosen at the tap, through the same checks as saved music.
-    /// Changing rooms while the station is being found cancels it.
-    private func playStation(title: String, song: @escaping () async throws -> AppleSongReference) {
+    /// Changing rooms while the station is being found cancels it. When Apple Music gives no answer about a catalog song,
+    /// Sonos is asked for the station by the ID that follows from the song's, under the song's name.
+    private func playStation(title: String, artist: String, song: @escaping () async throws -> AppleSongReference) {
         guard !selection.isEmpty else {
             notice = "Choose a room to play in first."
             return
@@ -873,7 +874,11 @@ final class Remote {
         playTask = Task { [weak self] in
             let item: SavedItem
             do {
-                item = try await resolve(song())
+                do {
+                    item = try await resolve(song())
+                } catch let lookup as SongStation.Unanswered {
+                    item = try SongStation.unconfirmed(songID: lookup.songID, title: title, artist: artist)
+                }
             } catch {
                 guard let self, !Task.isCancelled, self.starting == pending else { return }
                 self.notice = error.localizedDescription

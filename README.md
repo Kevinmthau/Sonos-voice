@@ -47,6 +47,8 @@ An album is opened by its Apple Music ID in one request, as a short playlist is.
 
 Apple Music browsing and search use MusicKit. Enable the MusicKit App Service on the App ID `com.kevinthau.SonosVoiceRemote`. [Apple developer token setup](https://developer.apple.com/documentation/musickit/using-automatic-token-generation-for-apple-music-api)
 
+Without that service, Apple Music answers the app with “Failed to request developer token”. Search and what you played lately then find nothing, and a station cannot be saved without playing it. Your own playlists, albums and songs still load, and **Create Station** still plays: the app asks Sonos for the station by the ID that follows from the song's, and names it after the song.
+
 ## Code
 
 | Path | Contents |

@@ -2239,6 +2239,87 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.creatingStation)
     }
 
+    /// Apple Music gives the app no developer token, so it has no answer about any song.
+    private let noAnswer: @Sendable (AppleSongReference) async throws -> SavedItem = { song in
+        guard case .catalog(let id) = song else { throw SonosError("Not in the catalog") }
+        throw SongStation.Unanswered(songID: id, cause: SonosError("Failed to request developer token"))
+    }
+
+    func testCreateStationPlaysTheStationByItsIDWhenAppleMusicGivesNoAnswer() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home["Kitchen"].queue = ["1", "2"]
+        let remote = remote(home)
+        remote.songStation = noAnswer
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.playStation(ofSong: "268443131", title: "Blue In Green", artist: "Miles Davis")
+        await remote.finishStarting()
+
+        // The station has the song's name, and no artwork, as only Apple Music has that.
+        let station = SavedItem(id: "ra.268443131", kind: .station, appleIDs: ["ra.268443131"], title: "Blue In Green Station",
+                                subtitle: "Station · Miles Davis", artwork: nil)
+        XCTAssertEqual(home["Kitchen"].source, "x-sonosapi-radio:radio%3ara.268443131?sid=204&flags=8300")
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertEqual(home["Kitchen"].queue, ["1", "2"])
+        XCTAssertNil(remote.notice)
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.creatingStation)
+        XCTAssertEqual(remote.createdStation, station)
+        XCTAssertEqual(remote.stationToSave, station)
+        remote.toggleSaved(station)
+        XCTAssertTrue(remote.isStationSaved(ofSong: "268443131"))
+    }
+
+    func testAStationNobodyConfirmedIsReportedWhenSonosRefusesIt() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.missingStations = ["ra.268443131"]
+        home["Kitchen"].source = home["Kitchen"].queueURI
+        let remote = remote(home)
+        remote.songStation = noAnswer
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+
+        XCTAssertTrue(remote.notice?.hasPrefix("Sonos could not play “Blue In Green Station” (error 701).") == true, remote.notice ?? "")
+        XCTAssertEqual(home["Kitchen"].source, home["Kitchen"].queueURI)
+        XCTAssertNil(remote.createdStation)
+        XCTAssertNil(remote.stationToSave)
+        XCTAssertNil(remote.creatingStation)
+    }
+
+    func testCreateStationFromTheSongPlayingNowWhenAppleMusicGivesNoAnswer() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        kitchen.state = "PLAYING"
+        kitchen.streamTrack = "x-sonos-http:song%3a1440950520.mp4?sid=204&flags=8232&sn=18"
+        kitchen.streamMetadata = "<DIDL-Lite xmlns:dc=\"urn:dc\"><item><dc:title>Down On the Corner</dc:title><dc:creator>Creedence Clearwater Revival</dc:creator></item></DIDL-Lite>"
+        let remote = remote(home)
+        remote.songStation = noAnswer
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+
+        remote.playStationOfCurrentSong()
+        await remote.finishStarting()
+
+        XCTAssertTrue(kitchen.source.hasPrefix("x-sonosapi-radio:radio%3ara.1440950520?"), kitchen.source)
+        XCTAssertEqual(remote.createdStation, SavedItem(id: "ra.1440950520", kind: .station, appleIDs: ["ra.1440950520"],
+                                                        title: "Down On the Corner Station",
+                                                        subtitle: "Station · Creedence Clearwater Revival", artwork: nil))
+        XCTAssertNil(remote.notice)
+    }
+
+    func testAStationIsNotSavedUnplayedWhenAppleMusicGivesNoAnswer() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let remote = remote(home)
+        remote.songStation = noAnswer
+        await remote.toggleStation(ofSong: "268443131")
+        XCTAssertEqual(remote.notice, "Failed to request developer token")
+        XCTAssertTrue(remote.saved.isEmpty)
+        XCTAssertTrue(home["Kitchen"].log.isEmpty)
+    }
+
     func testCreateStationFromTheSongPlayingNow() async {
         let home = FixtureHousehold([["Kitchen"]])
         let kitchen = home["Kitchen"]
