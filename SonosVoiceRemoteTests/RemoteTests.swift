@@ -1582,6 +1582,15 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(numbered, ["i.AbC"])
     }
 
+    func testACatalogSongThatDoesNotStreamHasNoIDForSonos() throws {
+        func ids(_ parameters: String) throws -> Set<String> {
+            let json = #"{"id":"268443131","type":"songs","attributes":{"name":"Blue in Green","artistName":"Miles Davis","url":"https://music.apple.com/us/album/blue-in-green/268443092?i=268443131"\#(parameters)}}"#
+            return PlaylistSongs.identifiers(ofCatalogSong: try JSONDecoder().decode(Song.self, from: Data(json.utf8)))
+        }
+        XCTAssertEqual(try ids(#","playParams":{"id":"268443131","kind":"song"}"#), ["268443131"])
+        XCTAssertEqual(try ids(""), [])
+    }
+
     func testReadsTheSongsOfAnAlbumFromTheMostCompleteList() async throws {
         let item = SavedItem(id: "268443092", kind: .album, appleIDs: ["268443092", "l.AbC", "library-album:-42"], title: "Mine", subtitle: "Album", artwork: nil)
         let one = ApplePlaylistTrack(identifiers: ["1"], title: "One"), two = ApplePlaylistTrack(identifiers: ["2"], title: "Two")
@@ -1598,6 +1607,9 @@ final class RemoteTests: XCTestCase {
         // A list whose songs Sonos cannot be asked for is of no use while another ID is left.
         let named = try await titles(["268443092": [unknown], "library-album:-42": [two]])
         XCTAssertEqual(named, ["Two"])
+        // Most of the album has left the catalog, but not the library.
+        let kept = try await titles(["268443092": [one, unknown, unknown], "library-album:-42": [two, one]])
+        XCTAssertEqual(kept, ["Two", "One"])
         let unnamed = try await titles(["library-album:-42": [unknown]])
         XCTAssertEqual(unnamed, ["One"])
         do {

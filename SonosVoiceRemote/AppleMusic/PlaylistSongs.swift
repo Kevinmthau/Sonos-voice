@@ -55,23 +55,24 @@ enum PlaylistSongs {
         throw failure
     }
 
-    /// The songs of an album by the first of its IDs that `read` finds songs for. The catalog comes first, as Sonos is asked
-    /// for that album first, and the library may have only some of its songs.
+    /// The songs of an album by the ID under which `read` finds the most songs Sonos can be asked for, or the first of these.
+    /// The library may have only some of the album, and the catalog may have lost songs the library keeps.
     static func albumTracks(_ item: SavedItem, read: (String) async throws -> [ApplePlaylistTrack]? = albumTracks(id:)) async throws -> [ApplePlaylistTrack] {
         var failure: Error = SonosError("Apple Music no longer has this album.")
-        var unnamed: [ApplePlaylistTrack]?
+        var best: (songs: [ApplePlaylistTrack], named: Int)?
         for id in item.appleIDs {
             do {
                 guard let found = try await read(id) else { continue }
-                // Songs Sonos cannot be asked for are of no use while another ID may name them.
-                if found.contains(where: { song in catalogID(among: song.identifiers) != nil || song.identifiers.contains { $0.hasPrefix("i.") } }) { return found }
-                if !found.isEmpty { unnamed = found }
+                let named = found.filter { song in catalogID(among: song.identifiers) != nil || song.identifiers.contains { $0.hasPrefix("i.") } }.count
+                if !found.isEmpty, named > best?.named ?? -1 { best = (found, named) }
+                // A list without gaps needs no other.
+                if named > 0, named == found.count { break }
             } catch {
                 try Task.checkCancellation()
                 failure = error
             }
         }
-        if let unnamed { return unnamed }
+        if let best { return best.songs }
         throw failure
     }
 
@@ -93,7 +94,7 @@ enum PlaylistSongs {
         guard let found else { return nil }
         let songs = try await all(found.with([.tracks], preferredSource: isLocal ? .library : .catalog).tracks)
         return await tracks(songs.map { track in
-            if case .song(let song) = track { return (isLocal ? identifiers(ofLibrarySong: song) : identifiers(song), song, song.title) }
+            if case .song(let song) = track { return (isLocal ? identifiers(ofLibrarySong: song) : identifiers(ofCatalogSong: song), song, song.title) }
             return (identifiers(track), nil, track.title)
         }, inLibrary: isLocal)
     }
@@ -220,6 +221,11 @@ enum PlaylistSongs {
     static func catalogID(among identifiers: Set<String>) -> String? {
         let catalog = identifiers.filter { $0.first != "0" && !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
         return catalog.count == 1 ? catalog.first : nil
+    }
+
+    /// The IDs of a song of a catalog album. Apple Music still lists songs that no longer stream.
+    static func identifiers(ofCatalogSong song: Song) -> Set<String> {
+        song.playParameters == nil ? [] : identifiers(song)
     }
 
     /// Every ID each of `songs`, from the library on this iPhone, is known by.
