@@ -97,8 +97,9 @@ final class MusicBrowser {
         } catch {
             loadProblem = "Apple Music could not load your playlists. Check that you are signed in to Music, then try again."
         }
-        recent = await recents
-        recentSongs = await songs
+        // Coming back from the library loads them again. Without an answer, those shown still hold.
+        if let recents = await recents { recent = recents }
+        if let songs = await songs { recentSongs = songs }
     }
 
     func search(_ text: String) async {
@@ -150,18 +151,18 @@ final class MusicBrowser {
         }
     }
 
-    private static func recentlyPlayedSongs() async -> [SongChoice] {
+    private static func recentlyPlayedSongs() async -> [SongChoice]? {
         var request = MusicRecentlyPlayedRequest<Song>()
         request.limit = 10
-        guard let songs = try? await request.response().items else { return [] }
+        guard let songs = try? await request.response().items else { return nil }
         var seen: Set<String> = []
         return songs.compactMap { SongChoice($0) }.filter { seen.insert($0.id).inserted }
     }
 
-    private static func recentlyPlayed() async -> [MusicChoice] {
+    private static func recentlyPlayed() async -> [MusicChoice]? {
         var request = MusicRecentlyPlayedContainerRequest()
         request.limit = 30
-        guard let items = try? await request.response().items else { return [] }
+        guard let items = try? await request.response().items else { return nil }
         var seen: Set<String> = []
         return items.compactMap { item in
             switch item {

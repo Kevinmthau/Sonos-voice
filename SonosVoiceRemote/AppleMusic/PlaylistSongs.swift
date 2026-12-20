@@ -93,9 +93,9 @@ enum PlaylistSongs {
         guard let found else { return nil }
         let songs = try await all(found.with([.tracks], preferredSource: isLocal ? .library : .catalog).tracks)
         return await tracks(songs.map { track in
-            if case .song(let song) = track { return (identifiers(song), song, song.title) }
+            if case .song(let song) = track { return (isLocal ? identifiers(ofLibrarySong: song) : identifiers(song), song, song.title) }
             return (identifiers(track), nil, track.title)
-        })
+        }, inLibrary: isLocal)
     }
 
     static func libraryPages<T>(_ base: MusicLibraryRequest<T>) async throws -> [T] where T: MusicLibraryRequestable {
@@ -222,9 +222,15 @@ enum PlaylistSongs {
         return catalog.count == 1 ? catalog.first : nil
     }
 
-    /// Every ID each of `songs` is known by.
+    /// Every ID each of `songs`, from the library on this iPhone, is known by.
     static func identifiers(of songs: [Song]) async -> [Set<String>] {
-        await tracks(songs.map { (identifiers($0), $0, $0.title) }).map(\.identifiers)
+        await tracks(songs.map { (identifiers(ofLibrarySong: $0), $0, $0.title) }, inLibrary: true).map(\.identifiers)
+    }
+
+    /// The IDs of a song from the library on this iPhone, without the number it has only there.
+    private static func identifiers(ofLibrarySong song: Song) -> Set<String> {
+        let number = persistentID(song.id.rawValue)
+        return identifiers(song).filter { number == nil || persistentID($0) != number }
     }
 
     static func identifiers(_ song: Song) -> Set<String> {
@@ -245,10 +251,11 @@ enum PlaylistSongs {
         })
     }
 
-    private static func tracks(_ found: [(ids: Set<String>, song: Song?, title: String)]) async -> [ApplePlaylistTrack] {
+    /// Pass `inLibrary` for songs known to be from the library, which their play parameters need not say.
+    private static func tracks(_ found: [(ids: Set<String>, song: Song?, title: String)], inLibrary: Bool = false) async -> [ApplePlaylistTrack] {
         // A song stored on this iPhone can carry only a local number. MediaPlayer knows its catalog ID.
         let localIDs: [UInt64?] = found.map { ids, song, _ in
-            guard ids.isEmpty, let song, PlaybackParameters(song.playParameters)?.isLibrary == true else { return nil }
+            guard ids.isEmpty, let song, inLibrary || PlaybackParameters(song.playParameters)?.isLibrary == true else { return nil }
             return persistentID(song.id.rawValue)
         }
         let needed = Set(localIDs.compactMap { $0 })

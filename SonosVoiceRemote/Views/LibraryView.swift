@@ -33,7 +33,10 @@ struct LibraryView: View {
         }
         .overlay {
             if library.isComplete, isEmpty, library.problem == nil {
-                if library.term.isEmpty {
+                if library.items.count > 0 {
+                    ContentUnavailableView("Nothing Sonos Can Play", systemImage: "music.note.list",
+                                           description: Text("The songs found here are not from Apple Music, so Sonos cannot be asked for them."))
+                } else if library.term.isEmpty {
                     ContentUnavailableView(library.kind == .albums ? "No Albums in Your Library" : "No Songs in Your Library", systemImage: "music.note.list",
                                            description: Text("What you add to your library in Apple Music appears here."))
                 } else {

@@ -1569,6 +1569,19 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(try albumIDs(album("4815162342", local), inLibrary: false), ["library-album:4815162342"])
     }
 
+    func testTheNumberOfALibrarySongIsNeverACatalogID() async throws {
+        func ids(_ parameters: String) async throws -> Set<String> {
+            let json = #"{"id":"4815162342","type":"library-songs","attributes":{"name":"Mine","artistName":"Me","playParams":\#(parameters)}}"#
+            return await PlaylistSongs.identifiers(of: [try JSONDecoder().decode(Song.self, from: Data(json.utf8))])[0]
+        }
+        let marked = try await ids(#"{"id":"4815162342","kind":"song","isLibrary":true,"catalogId":"268443131"}"#)
+        XCTAssertEqual(marked, ["268443131"])
+        let unmarked = try await ids(#"{"id":"4815162342","kind":"song"}"#)
+        XCTAssertEqual(unmarked, [])
+        let numbered = try await ids(#"{"id":"i.AbC","kind":"song","isLibrary":true,"libraryId":"4815162342"}"#)
+        XCTAssertEqual(numbered, ["i.AbC"])
+    }
+
     func testReadsTheSongsOfAnAlbumFromTheMostCompleteList() async throws {
         let item = SavedItem(id: "268443092", kind: .album, appleIDs: ["268443092", "l.AbC", "library-album:-42"], title: "Mine", subtitle: "Album", artwork: nil)
         let one = ApplePlaylistTrack(identifiers: ["1"], title: "One"), two = ApplePlaylistTrack(identifiers: ["2"], title: "Two")

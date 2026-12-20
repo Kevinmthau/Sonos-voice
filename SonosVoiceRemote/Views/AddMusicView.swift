@@ -65,6 +65,16 @@ struct AddMusicView: View {
                     NavigationLink { LibraryView(.songs) { dismiss() } } label: { Label("Songs", systemImage: "music.note") }
                 }
             }
+            if term.isEmpty, browser.playlists.isEmpty, browser.recent.isEmpty, browser.recentSongs.isEmpty {
+                if browser.loading {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Loading your music…").foregroundStyle(.secondary)
+                    }
+                } else if browser.loadProblem == nil {
+                    Text("You have no playlists yet. Search for a playlist, album, song or station.").foregroundStyle(.secondary)
+                }
+            }
             if term.isEmpty, !browser.recent.isEmpty {
                 Section("Recently Played") { ChoiceRows(choices: browser.recent) }
             }
@@ -116,13 +126,6 @@ struct AddMusicView: View {
             }
         }
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Playlists, albums, songs and stations")
-        .overlay {
-            if browser.loading, browser.playlists.isEmpty, browser.recent.isEmpty, browser.recentSongs.isEmpty, term.isEmpty {
-                ProgressView("Loading your music…")
-            } else if !browser.loading, mine.isEmpty, browser.recent.isEmpty, browser.recentSongs.isEmpty, term.isEmpty, browser.loadProblem == nil {
-                ContentUnavailableView("No Playlists Yet", systemImage: "music.note.list", description: Text("Search for a playlist, album, song or station."))
-            }
-        }
         .task { await browser.load() }
         .task(id: query) {
             // Wait for a pause in typing before asking Apple Music.
