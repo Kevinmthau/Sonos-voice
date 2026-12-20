@@ -23,6 +23,16 @@ public struct DirectoryItem: Hashable, Sendable {
         return nil
     }
 
+    /// Whether this Sonos favorite points to `collection`.
+    func isFavorite(of collection: AppleCollectionID) -> Bool {
+        switch collection {
+        case .playlist(let id): return applePlaylistID == id.value
+        case .album(let id):
+            let parts = URLComponents(string: uri)
+            return parts?.scheme == "x-rincon-cpcontainer" && parts?.path == id.objectID.removingPercentEncoding
+        }
+    }
+
     init(_ item: Element) {
         id = item.attributes["id"] ?? ""
         title = item.child("title")?.text ?? ""
@@ -62,7 +72,7 @@ public struct NowPlaying: Equatable, Sendable {
     public var appleSong: AppleSongReference? { AppleSongReference(trackURI: track) }
 }
 
-/// The order a playlist plays in.
+/// The order a playlist or album plays in.
 public enum PlaylistOrder: Sendable {
     /// As Apple Music lists it.
     case original
@@ -71,7 +81,7 @@ public enum PlaylistOrder: Sendable {
     case shuffled
 }
 
-/// What a playlist load put in the queue.
+/// What loading a playlist or album put in the queue.
 public struct PlaylistResult: Equatable, Sendable {
     public let added: Int
     /// Titles of songs left out: Apple Music could not identify them, or Sonos refused them.
@@ -257,6 +267,50 @@ extension Speaker {
                                   songs: (@Sendable () async throws -> [ApplePlaylistTrack])? = nil,
                                   progress: PlaylistProgress? = nil) async throws -> PlaylistResult {
         guard !ids.isEmpty else { throw SonosError("“\(title)” has no Apple Music playlist ID.") }
+        return try await playCollection(ids.map(AppleCollectionID.playlist), noun: "playlist", title: title, order: order,
+                                        expectedRooms: expectedRooms, expectedLength: expectedLength, songs: songs, progress: progress)
+    }
+
+    /// Replaces the group's queue with an Apple Music album and plays it, as `playApplePlaylist` does. Ask the group's
+    /// coordinator.
+    ///
+    /// `ids` can be empty, as for an album in the listener's library that Apple Music names no ID for. Its `songs` are
+    /// then added one at a time. Otherwise they are read only if Sonos refuses every ID, as hardly any album is long
+    /// enough to keep the speaker busy.
+    @discardableResult
+    public func playAppleAlbum(_ ids: [AppleAlbumID], title: String, order: PlaylistOrder = .original, expectedRooms: Set<String>? = nil,
+                               songs: (@Sendable () async throws -> [ApplePlaylistTrack])? = nil,
+                               progress: PlaylistProgress? = nil) async throws -> PlaylistResult {
+        guard !ids.isEmpty || songs != nil else { throw SonosError("“\(title)” has no Apple Music album ID.") }
+        return try await playCollection(ids.map(AppleCollectionID.album), noun: "album", title: title, order: order,
+                                        expectedRooms: expectedRooms, expectedLength: 0, songs: songs, progress: progress)
+    }
+
+    /// Replaces the group's queue with one Apple Music song and plays it. Ask the group's coordinator. The previous queue is
+    /// left as it was if Sonos refuses the song. It may know the song by its library ID when the catalog no longer has it.
+    public func playAppleSong(_ song: ApplePlaylistTrack, expectedRooms: Set<String>? = nil) async throws {
+        await QueueAdds.shared.finish(on: id)
+        let inLibrary = ApplePlaylistTrack(identifiers: song.identifiers.filter { $0.hasPrefix("i.") }, title: song.title)
+        var ways: [ServiceResource] = []
+        for way in try await appleContext().context.songs([song, inLibrary]).resources where !ways.contains(where: { $0.uri == way.uri }) { ways.append(way) }
+        guard !ways.isEmpty else { throw SonosError("“\(song.title)” has no Apple Music song ID.") }
+        var refusal = ""
+        for way in ways {
+            do {
+                _ = try await playSongs([way], leftOut: [], order: .original, title: song.title, expectedRooms: expectedRooms, progress: nil)
+                return
+            } catch let refused as SongsRefused {
+                refusal = refused.code
+            }
+        }
+        throw SonosError("Sonos could not open “\(song.title)” (error \(refusal)). Check that the song plays in the Sonos app.")
+    }
+
+    /// Plays a playlist or an album, which messages call `noun`.
+    private func playCollection(_ ids: [AppleCollectionID], noun: String, title: String, order: PlaylistOrder,
+                                expectedRooms: Set<String>?, expectedLength: Int?,
+                                songs: (@Sendable () async throws -> [ApplePlaylistTrack])?,
+                                progress: PlaylistProgress?) async throws -> PlaylistResult {
         let mayBeLong = expectedLength.map { $0 > Self.wholePlaylistLimit } ?? true
         var listing = mayBeLong ? songs.map { read in Task { try await read() } } : nil
         defer { listing?.cancel() }
@@ -303,10 +357,10 @@ extension Speaker {
         }
 
         if let refusedSongs {
-            throw SonosError("\(rejected) It also refused the playlist's songs one at a time (error \(refusedSongs)). Check that Apple Music plays in the Sonos app.")
+            throw SonosError("\(rejected) It also refused the \(noun)'s songs one at a time (error \(refusedSongs)). Check that Apple Music plays in the Sonos app.")
         }
         if listing == nil { listing = songs.map { read in Task { try await read() } } }
-        guard let listing else { throw SonosError("\(rejected) Check that the playlist plays in the Sonos app.") }
+        guard let listing else { throw SonosError("\(rejected) Check that the \(noun) plays in the Sonos app.") }
         let entries: [ApplePlaylistTrack]
         do {
             entries = try await listing.result()?.get() ?? []
@@ -423,7 +477,7 @@ extension Speaker {
             opening.note(state)
             guard state == "STOPPED" else { return }
             guard try await playNext(&opening, added: added, title: title, expectedRooms: expectedRooms) else {
-                throw opening.failure ?? Self.unplayable(title)
+                throw opening.failure ?? Self.unplayable(title, added: added)
             }
         }
     }
@@ -433,7 +487,7 @@ extension Speaker {
     private func playNext(_ opening: inout Opening, added: Int, title: String, expectedRooms: Set<String>?) async throws -> Bool {
         let isUnanswered = opening.failure is URLError
         guard isUnanswered || opening.track < added else { return false }
-        guard opening.attempts < 5 else { throw Self.unplayable(title) }
+        guard opening.attempts < 5 else { throw Self.unplayable(title, added: added) }
         opening.attempts += 1
         if !isUnanswered { opening.track += 1 }
         opening.stops = 0
@@ -466,8 +520,8 @@ extension Speaker {
         }
     }
 
-    private static func unplayable(_ title: String) -> SonosError {
-        SonosError("Sonos added “\(title)” to the queue but could not play its first songs. Check that Apple Music plays in the Sonos app.")
+    private static func unplayable(_ title: String, added: Int) -> SonosError {
+        SonosError("Sonos added “\(title)” to the queue but could not play \(added == 1 ? "it" : "its first songs"). Check that Apple Music plays in the Sonos app.")
     }
 
     /// How the music has started while the first songs are added one at a time.
@@ -661,15 +715,15 @@ extension Speaker {
     /// Seconds to wait before asking again for a song Sonos refused.
     @TaskLocal static var songRetryDelay = 2.0
 
-    // MARK: Adding a playlist whole
+    // MARK: Adding a playlist or album whole
 
-    /// Has Sonos add the playlist to the end of the queue by the first of its IDs that works. When none does,
+    /// Has Sonos add the playlist or album to the end of the queue by the first of its IDs that works. When none does,
     /// `rejected` says why.
-    private func addWhole(_ ids: [ApplePlaylistID], context: AppleContext, title: String,
+    private func addWhole(_ ids: [AppleCollectionID], context: AppleContext, title: String,
                           expectedRooms: Set<String>?) async throws -> (added: Added?, rejected: String) {
-        var rejected = "Sonos found no songs in “\(title)”."
+        var rejected = ids.isEmpty ? "Apple Music names no ID for “\(title)”." : "Sonos found no songs in “\(title)”."
         for id in ids {
-            let resource = try context.playlist(id, title: title)
+            let resource = try context.collection(id, title: title)
             do {
                 try await confirmPlaybackRooms(expectedRooms)
             } catch let error as URLError where !Task.isCancelled {

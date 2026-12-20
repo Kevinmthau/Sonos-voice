@@ -1,3 +1,4 @@
+import MusicKit
 import XCTest
 @testable import SonosLAN
 @testable import SonosVoiceRemote
@@ -1455,6 +1456,267 @@ final class RemoteTests: XCTestCase {
         XCTAssertTrue(home.players.allSatisfy { $0.requested.isEmpty })
     }
 
+    // MARK: Albums and songs
+
+    private let album = SavedItem(id: "268443092", kind: .album, appleIDs: ["268443092", "library-album:-42"], title: "Kind of Blue",
+                                  subtitle: "Album · Miles Davis", artwork: nil)
+    private let song = SavedItem(id: "268443131", kind: .song, appleIDs: ["268443131", "i.AbC"], title: "Blue in Green",
+                                 subtitle: "Song · Miles Davis", artwork: nil)
+
+    func testPlaysASavedAlbumAndSongInTheCheckedRooms() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        home.playlists["268443092"] = ["1", "2", "3"]
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.toggle(room("Office", remote))
+        remote.play(album)
+        await remote.finishStarting()
+        XCTAssertEqual(home.layout, [["Kitchen", "Office"]])
+        XCTAssertEqual(home["Kitchen"].queue, ["1", "2", "3"])
+        // The number the album has on this iPhone is not for Sonos.
+        XCTAssertEqual(home["Kitchen"].requested.map(\.uri), ["x-rincon-cpcontainer:1004206calbum%3a268443092"])
+        XCTAssertEqual(remote.nowPlaying?.title, "Song 1")
+
+        remote.play(album, order: .reversed)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].queue, ["3", "2", "1"])
+
+        remote.play(song)
+        XCTAssertEqual(remote.starting, song.id)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].queue, ["268443131"])
+        XCTAssertEqual(remote.nowPlaying?.title, "Song 268443131")
+        XCTAssertEqual(remote.nowPlaying?.isPlaying, true)
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.notice)
+    }
+
+    func testPlaysAnAlbumOnlyThisIPhoneKnowsByItsSongs() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let mine = SavedItem(id: "library-album:-42", kind: .album, appleIDs: ["library-album:-42"], title: "Mine", subtitle: "Album", artwork: nil)
+        let remote = remote(home)
+        remote.songs = { item in
+            XCTAssertEqual(item.id, "library-album:-42")
+            return [ApplePlaylistTrack(identifiers: ["10"], title: "One"), ApplePlaylistTrack(identifiers: [], title: "Two"),
+                    ApplePlaylistTrack(identifiers: ["i.12"], title: "Three")]
+        }
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.play(mine)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].queue, ["10", "i.12"])
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertEqual(remote.notice, "2 songs are playing. 1 song was left out because Sonos or Apple Music could not find it: “Two”.")
+    }
+
+    func testReportsASongSonosCannotPlay() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.refusedSongs = ["268443131", "i.AbC"]
+        home["Kitchen"].queue = ["1"]
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.play(song)
+        await remote.finishStarting()
+        XCTAssertEqual(remote.notice, "Sonos could not open “Blue in Green” (error 800). Check that the song plays in the Sonos app.")
+        XCTAssertNil(remote.starting)
+        XCTAssertEqual(home["Kitchen"].queue, ["1"])
+    }
+
+    func testRemembersSavedAlbumsAndSongs() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let first = remote(home)
+        first.toggleSaved(album)
+        first.toggleSaved(song)
+        XCTAssertEqual(remote(home).saved, [album, song])
+
+        // The same album found in the catalog is the one saved from the library. The song's station is not the song.
+        let found = SavedItem(id: "268443092", kind: .album, appleIDs: ["268443092"], title: "Kind of Blue", subtitle: "", artwork: nil)
+        XCTAssertTrue(first.isSaved(found))
+        XCTAssertFalse(first.isStationSaved(ofSong: "268443131"))
+        XCTAssertFalse(first.isSaved(SavedItem(id: "268443092", kind: .song, appleIDs: ["268443092"], title: "", subtitle: "", artwork: nil)))
+        first.toggleSaved(found)
+        XCTAssertEqual(first.saved, [song])
+    }
+
+    func testTellsTheIDsOfAnAlbumApart() {
+        XCTAssertEqual(PlaylistSongs.albumIDs([], own: "268443092", inLibrary: false), ["268443092"])
+        XCTAssertEqual(PlaylistSongs.albumIDs(["268443092"], own: "l.AbC", inLibrary: false), ["268443092", "l.AbC"])
+        // The number of an album on this iPhone is no catalog ID, whichever way it is written.
+        XCTAssertEqual(PlaylistSongs.albumIDs(["-42", "18446744073709551574"], own: "-42", inLibrary: true), ["library-album:-42"])
+        XCTAssertEqual(PlaylistSongs.albumIDs(["l.AbC", "268443092", "4815162342"], own: "4815162342", inLibrary: true),
+                       ["268443092", "l.AbC", "library-album:4815162342"])
+        XCTAssertEqual(PlaylistSongs.albumIDs([], own: "l.AbC", inLibrary: true), ["l.AbC"])
+    }
+
+    /// Albums as Apple Music's API describes them, read by MusicKit.
+    private func albumIDs(_ json: String, inLibrary: Bool) throws -> [String] {
+        PlaylistSongs.identifiers(try JSONDecoder().decode(Album.self, from: Data(json.utf8)), inLibrary: inLibrary)
+    }
+
+    func testANumberOnlyThisIPhoneKnowsIsNeverACatalogID() throws {
+        func album(_ id: String, _ parameters: String) -> String {
+            #"{"id":"\#(id)","type":"library-albums","attributes":{"name":"Mine","artistName":"Me","trackCount":1,"playParams":\#(parameters)}}"#
+        }
+        let catalog = #"{"id":"268443092","kind":"album"}"#
+        XCTAssertEqual(try albumIDs(album("268443092", catalog), inLibrary: false), ["268443092"])
+        let library = #"{"id":"l.AbC","kind":"album","isLibrary":true,"catalogId":"268443092"}"#
+        XCTAssertEqual(try albumIDs(album("l.AbC", library), inLibrary: false), ["268443092", "l.AbC"])
+        // The play parameters say it is from the library, wherever it was found, and can hold the number twice.
+        let local = #"{"id":"4815162342","kind":"album","isLibrary":true,"libraryId":"4815162343"}"#
+        XCTAssertEqual(try albumIDs(album("4815162342", local), inLibrary: true), ["library-album:4815162342"])
+        XCTAssertEqual(try albumIDs(album("4815162342", local), inLibrary: false), ["library-album:4815162342"])
+    }
+
+    func testTheNumberOfALibrarySongIsNeverACatalogID() async throws {
+        func ids(_ parameters: String) async throws -> Set<String> {
+            let json = #"{"id":"4815162342","type":"library-songs","attributes":{"name":"Mine","artistName":"Me","playParams":\#(parameters)}}"#
+            return await PlaylistSongs.identifiers(of: [try JSONDecoder().decode(Song.self, from: Data(json.utf8))])[0]
+        }
+        let marked = try await ids(#"{"id":"4815162342","kind":"song","isLibrary":true,"catalogId":"268443131"}"#)
+        XCTAssertEqual(marked, ["268443131"])
+        let unmarked = try await ids(#"{"id":"4815162342","kind":"song"}"#)
+        XCTAssertEqual(unmarked, [])
+        let numbered = try await ids(#"{"id":"i.AbC","kind":"song","isLibrary":true,"libraryId":"4815162342"}"#)
+        XCTAssertEqual(numbered, ["i.AbC"])
+    }
+
+    func testACatalogSongThatDoesNotStreamHasNoIDForSonos() throws {
+        func ids(_ parameters: String) throws -> Set<String> {
+            let json = #"{"id":"268443131","type":"songs","attributes":{"name":"Blue in Green","artistName":"Miles Davis","url":"https://music.apple.com/us/album/blue-in-green/268443092?i=268443131"\#(parameters)}}"#
+            return PlaylistSongs.identifiers(ofCatalogSong: try JSONDecoder().decode(Song.self, from: Data(json.utf8)))
+        }
+        XCTAssertEqual(try ids(#","playParams":{"id":"268443131","kind":"song"}"#), ["268443131"])
+        XCTAssertEqual(try ids(""), [])
+    }
+
+    func testReadsTheSongsOfAnAlbumFromTheMostCompleteList() async throws {
+        let item = SavedItem(id: "268443092", kind: .album, appleIDs: ["268443092", "l.AbC", "library-album:-42"], title: "Mine", subtitle: "Album", artwork: nil)
+        let one = ApplePlaylistTrack(identifiers: ["1"], title: "One"), two = ApplePlaylistTrack(identifiers: ["2"], title: "Two")
+        let unknown = ApplePlaylistTrack(identifiers: [], title: "One")
+        func titles(_ lists: [String: [ApplePlaylistTrack]]) async throws -> [String] {
+            try await PlaylistSongs.albumTracks(item) { id in
+                guard let list = lists[id] else { throw SonosError("Nothing for \(id)") }
+                return list
+            }.map(\.title)
+        }
+        // The library may have only some of the album's songs.
+        let whole = try await titles(["268443092": [one, two], "library-album:-42": [one]])
+        XCTAssertEqual(whole, ["One", "Two"])
+        // A list whose songs Sonos cannot be asked for is of no use while another ID is left.
+        let named = try await titles(["268443092": [unknown], "library-album:-42": [two]])
+        XCTAssertEqual(named, ["Two"])
+        // Most of the album has left the catalog, but not the library.
+        let kept = try await titles(["268443092": [one, unknown, unknown], "library-album:-42": [two, one]])
+        XCTAssertEqual(kept, ["Two", "One"])
+        let unnamed = try await titles(["library-album:-42": [unknown]])
+        XCTAssertEqual(unnamed, ["One"])
+        do {
+            _ = try await titles([:])
+            XCTFail("There was nothing to read")
+        } catch {}
+    }
+
+    // MARK: The library, a page at a time
+
+    /// Answers requests for pages of the library in the order a test chooses.
+    @MainActor private final class Pages {
+        private var waiting: [(key: String, answer: CheckedContinuation<LibraryMusic.Page, Error>)] = []
+
+        func read(_ term: String, _ start: Int) async throws -> LibraryMusic.Page {
+            try await withCheckedThrowingContinuation { waiting.append(("\(term) \(start)", $0)) }
+        }
+
+        func answer(_ term: String, _ start: Int, _ result: Result<LibraryMusic.Page, Error>) async throws {
+            let key = "\(term) \(start)"
+            for _ in 0..<500 where !waiting.contains(where: { $0.key == key }) { try await Task.sleep(for: .milliseconds(2)) }
+            let index = try XCTUnwrap(waiting.firstIndex { $0.key == key }, "Nobody asked for \(key)")
+            waiting.remove(at: index).answer.resume(with: result)
+        }
+    }
+
+    private func page(_ ids: Range<Int>) -> LibraryMusic.Page {
+        LibraryMusic.Page(songs: ids.compactMap { id in
+            try? JSONDecoder().decode(Song.self, from: Data(#"{"id":"\#(id)","type":"songs","attributes":{"name":"Song","artistName":"Me","playParams":{"id":"\#(id)","kind":"song"}}}"#.utf8))
+        }.compactMap { SongChoice($0) }, count: ids.count)
+    }
+
+    func testALibraryGoesOnAfterAPageThatFailed() async throws {
+        let pages = Pages()
+        let library = LibraryMusic(.songs) { try await pages.read($1, $2) }
+        async let first: Void = library.load(matching: "")
+        try await pages.answer("", 0, .success(page(1..<101)))
+        await first
+        XCTAssertEqual(library.items.songs.count, 100)
+
+        async let failing: Void = library.loadMore()
+        try await pages.answer("", 100, .failure(URLError(.notConnectedToInternet)))
+        await failing
+        XCTAssertNotNil(library.pageProblem)
+        XCTAssertNil(library.problem)
+        XCTAssertEqual(library.items.songs.count, 100)
+
+        async let again: Void = library.loadMore()
+        try await pages.answer("", 100, .success(page(101..<111)))
+        await again
+        XCTAssertNil(library.pageProblem)
+        XCTAssertTrue(library.isComplete)
+        XCTAssertEqual(library.items.songs.map(\.id), (1..<111).map(String.init))
+    }
+
+    func testAListThatCouldNotBeReadAgainIsKeptButNotForAnotherSearch() async throws {
+        let pages = Pages()
+        let library = LibraryMusic(.songs) { try await pages.read($1, $2) }
+        async let first: Void = library.load(matching: "")
+        try await pages.answer("", 0, .success(page(1..<101)))
+        await first
+        async let refresh: Void = library.load(matching: "")
+        try await pages.answer("", 0, .failure(URLError(.notConnectedToInternet)))
+        await refresh
+        XCTAssertNotNil(library.problem)
+        XCTAssertEqual(library.items.songs.count, 100)
+
+        async let search: Void = library.load(matching: "blue")
+        try await pages.answer("blue", 0, .failure(URLError(.notConnectedToInternet)))
+        await search
+        XCTAssertNotNil(library.problem)
+        XCTAssertEqual(library.items.count, 0)
+        XCTAssertEqual(library.term, "blue")
+
+        async let again: Void = library.load(matching: "blue")
+        try await pages.answer("blue", 0, .success(page(1..<3)))
+        await again
+        XCTAssertNil(library.problem)
+        XCTAssertEqual(library.items.songs.count, 2)
+    }
+
+    func testALateAnswerDoesNotReplaceANewerSearch() async throws {
+        let pages = Pages()
+        let library = LibraryMusic(.songs) { try await pages.read($1, $2) }
+        async let refresh: Void = library.load(matching: "")
+        try await Task.sleep(for: .milliseconds(20))
+        async let search: Void = library.load(matching: "blue")
+        try await pages.answer("blue", 0, .success(page(1..<3)))
+        await search
+        try await pages.answer("", 0, .success(page(1..<101)))
+        await refresh
+        XCTAssertEqual(library.term, "blue")
+        XCTAssertEqual(library.items.songs.count, 2)
+        XCTAssertTrue(library.isComplete)
+    }
+
+    func testASongIsSavedByTheIDsSonosKnows() {
+        func ids(_ identifiers: Set<String>) -> [String]? {
+            SongChoice.item(identifiers: identifiers, title: "Blue in Green", artist: "Miles Davis", artwork: nil)?.appleIDs
+        }
+        XCTAssertEqual(ids(["i.AbC", "268443131"]), ["268443131", "i.AbC"])
+        XCTAssertEqual(ids(["i.AbC"]), ["i.AbC"])
+        XCTAssertNil(ids([]))
+        XCTAssertNil(ids(["268443131", "300865222"]))
+        XCTAssertEqual(SongChoice.item(identifiers: ["1"], title: "Blue", artist: "", artwork: nil)?.subtitle, "Song")
+    }
+
     func testAddsSongsItselfWhenSonosRefusesThePlaylist() async {
         let home = FixtureHousehold([["Kitchen"]])
         home.refusedSongs = ["12"]
@@ -2517,7 +2779,7 @@ final class RemoteTests: XCTestCase {
     }
 
     func testAnItemThisVersionCannotReadCostsNoOther() async {
-        let music = Data(#"[{"id":"pl.jazz","kind":"playlist","appleIDs":["pl.jazz"],"title":"Jazz","subtitle":"Playlist"},{"id":"l.1","kind":"album","appleIDs":["l.1"],"title":"Blue","subtitle":"Album"}]"#.utf8)
+        let music = Data(#"[{"id":"pl.jazz","kind":"playlist","appleIDs":["pl.jazz"],"title":"Jazz","subtitle":"Playlist"},{"id":"r.1","kind":"artist","appleIDs":["r.1"],"title":"Blue","subtitle":"Artist"}]"#.utf8)
         let presets = Data(#"[{"id":"0E5B2F0C-4F0B-4C3E-9B0B-2D6C7C0A1F11","name":"Desk","rooms":["RINCON_A"]},{"name":"Later"}]"#.utf8)
         defaults.set(music, forKey: "remote.saved")
         defaults.set(presets, forKey: "remote.presets")

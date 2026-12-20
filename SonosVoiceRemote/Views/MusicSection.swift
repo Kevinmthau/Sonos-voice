@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// The saved playlists and stations. Tapping one plays it in the chosen rooms. A playlist's menu plays it in another order.
+/// The saved playlists, albums, songs and stations. Tapping one plays it in the chosen rooms. The menu of a playlist or album
+/// plays it in another order.
 struct MusicSection: View {
     @Environment(Remote.self) private var remote
     @Environment(\.editMode) private var editMode
@@ -11,7 +12,7 @@ struct MusicSection: View {
             ForEach(remote.saved) { item in
                 HStack(spacing: 8) {
                     Button { remote.play(item) } label: { row(item) }.buttonStyle(.plain)
-                    if item.kind == .playlist, editMode?.wrappedValue.isEditing != true {
+                    if item.isCollection, editMode?.wrappedValue.isEditing != true {
                         Menu { playButtons(item) } label: {
                             Image(systemName: "ellipsis").foregroundStyle(Color.secondary).frame(width: 32, height: 48).contentShape(Rectangle())
                         }
@@ -19,7 +20,7 @@ struct MusicSection: View {
                     }
                 }
                 .swipeActions(edge: .leading) {
-                    if item.kind == .playlist {
+                    if item.isCollection {
                         Button("Shuffle", systemImage: "shuffle") { remote.play(item, order: .shuffled) }.tint(.indigo)
                         Button("Reverse", systemImage: "arrow.up") { remote.play(item, order: .reversed) }.tint(.teal)
                     }
@@ -42,7 +43,7 @@ struct MusicSection: View {
             }
         } footer: {
             if remote.saved.isEmpty {
-                Text("Save playlists and stations here, then tap one to play it in the rooms you chose.")
+                Text("Save playlists, albums, songs and stations here, then tap one to play it in the rooms you chose.")
             }
         }
     }
@@ -65,18 +66,26 @@ struct MusicSection: View {
 
     @ViewBuilder private func playButtons(_ item: SavedItem) -> some View {
         Button("Play", systemImage: "play") { remote.play(item) }
-        if item.kind == .playlist {
+        if item.isCollection {
             Button("Play in Reverse", systemImage: "arrow.up") { remote.play(item, order: .reversed) }
             Button("Shuffle", systemImage: "shuffle") { remote.play(item, order: .shuffled) }
         }
     }
 }
 
-/// Square artwork, or a plain tile that tells a playlist from a station when there is none.
+/// Square artwork, or a plain tile that tells an album and a station from other music when there is none.
 struct ArtworkTile: View {
     var kind: SavedItem.Kind?
     let address: URL?
     let size: CGFloat
+
+    private var symbol: String {
+        switch kind {
+        case .station: "dot.radiowaves.left.and.right"
+        case .album: "square.stack"
+        case .playlist, .song, nil: "music.note"
+        }
+    }
 
     var body: some View {
         AsyncImage(url: address) { image in
@@ -84,7 +93,7 @@ struct ArtworkTile: View {
         } placeholder: {
             ZStack {
                 Rectangle().fill(kind == .station ? AnyShapeStyle(.orange.gradient) : AnyShapeStyle(.gray.gradient))
-                Image(systemName: kind == .station ? "dot.radiowaves.left.and.right" : "music.note")
+                Image(systemName: symbol)
                     .font(.system(size: size * 0.4, weight: .medium))
                     .foregroundStyle(.white)
             }
