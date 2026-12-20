@@ -38,22 +38,39 @@ final class LibraryMusic {
     private(set) var items = Page()
     private(set) var term = ""
     private(set) var isComplete = false
+    /// The text last asked for, whose items may still be on their way.
+    @ObservationIgnored private var requested = ""
+    /// Why the items asked for last could not be read.
     private(set) var problem: String?
+    /// Why the next page could not be read.
+    private(set) var pageProblem: String?
 
-    init(_ kind: Kind) { self.kind = kind }
+    typealias Reader = @Sendable (_ kind: Kind, _ term: String, _ start: Int) async throws -> Page
+    @ObservationIgnored private let read: Reader
+
+    init(_ kind: Kind, read: @escaping Reader = { try await LibraryMusic.page($0, matching: $1, from: $2) }) {
+        self.kind = kind
+        self.read = read
+    }
 
     /// Starts over with the items that match `text`, or with all of them when it is empty.
     func load(matching text: String) async {
         let wanted = text.trimmingCharacters(in: .whitespaces)
+        requested = wanted
         do {
-            let page = try await Self.page(kind, matching: wanted)
-            guard !Task.isCancelled else { return }
+            let page = try await read(kind, wanted, 0)
+            // A pull to refresh goes on while the listener types another search.
+            guard !Task.isCancelled, wanted == requested else { return }
             items = page
             term = wanted
             isComplete = page.count < Self.pageSize
             problem = nil
+            pageProblem = nil
         } catch {
-            if !Task.isCancelled { problem = Self.unreadable }
+            guard !Task.isCancelled, wanted == requested else { return }
+            problem = Self.unreadable
+            // What another search found is no answer to this one. After a refresh that failed, the list still holds.
+            if wanted != term { (items, term, isComplete, pageProblem) = (Page(), wanted, false, nil) }
         }
     }
 
@@ -62,13 +79,14 @@ final class LibraryMusic {
         guard items.count > 0, !isComplete else { return }
         let term = term, start = items.count
         do {
-            let page = try await Self.page(kind, matching: term, from: start)
+            let page = try await read(kind, term, start)
             // The listener may have started another search meanwhile.
             guard !Task.isCancelled, term == self.term, start == items.count else { return }
             items.append(page)
             isComplete = page.count < Self.pageSize
+            pageProblem = nil
         } catch {
-            if !Task.isCancelled, term == self.term { problem = Self.unreadable }
+            if !Task.isCancelled, term == self.term, start == items.count { pageProblem = Self.unreadable }
         }
     }
 

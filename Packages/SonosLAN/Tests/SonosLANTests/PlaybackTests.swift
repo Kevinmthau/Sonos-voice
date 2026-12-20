@@ -1371,6 +1371,18 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(kitchen.requested[0].uri, "x-sonos-http:song%3a268443131.mp4?sid=204&flags=8232")
     }
 
+    func testASongGoneFromTheCatalogPlaysFromTheLibrary() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.refusedSongs = ["268443131"]
+        let kitchen = home["Kitchen"]
+        kitchen.queue = ["1"]
+        try await Speaker.$songRetryDelay.withValue(0) {
+            try await home.speaker("Kitchen").playAppleSong(ApplePlaylistTrack(identifiers: ["268443131", "i.AbC"], title: "Blue in Green"))
+        }
+        XCTAssertEqual(kitchen.queue, ["i.AbC"])
+        XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
     func testSaysWhyASongDoesNotPlay() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         home.refusedSongs = ["100"]

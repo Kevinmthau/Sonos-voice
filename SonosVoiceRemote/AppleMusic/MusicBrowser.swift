@@ -59,6 +59,7 @@ final class MusicBrowser {
     private(set) var foundAlbums: [MusicChoice] = []
     private(set) var foundSongs: [SongChoice] = []
     private(set) var loading = false
+    @ObservationIgnored private var reading: Task<Void, Never>?
     private(set) var searching = false
     /// Why the listener's own music, or the last search, could not be loaded.
     private(set) var loadProblem: String?
@@ -69,9 +70,19 @@ final class MusicBrowser {
         await load()
     }
 
+    /// Loads the listener's own music, or waits for the loading under way. It goes on when the view that asked for it is
+    /// covered by the library, which cancels the view's task.
     func load() async {
         authorization = MusicAuthorization.currentStatus
-        guard authorization == .authorized, !loading else { return }
+        guard authorization == .authorized else { return }
+        if let reading { return await reading.value }
+        let reading = Task { await read() }
+        self.reading = reading
+        await reading.value
+    }
+
+    private func read() async {
+        defer { reading = nil }
         loading = true
         defer { loading = false }
         async let recents = Self.recentlyPlayed()
@@ -151,6 +162,7 @@ final class MusicBrowser {
         var request = MusicRecentlyPlayedContainerRequest()
         request.limit = 30
         guard let items = try? await request.response().items else { return [] }
+        var seen: Set<String> = []
         return items.compactMap { item in
             switch item {
             case .playlist(let playlist): return MusicChoice(playlist)
@@ -158,6 +170,6 @@ final class MusicBrowser {
             case .album(let album): return MusicChoice(album)
             @unknown default: return nil
             }
-        }
+        }.filter { seen.insert($0.id).inserted }
     }
 }

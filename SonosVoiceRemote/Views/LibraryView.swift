@@ -18,10 +18,12 @@ struct LibraryView: View {
 
     var body: some View {
         List {
-            if let problem = library.problem { ProblemLabel(problem) }
+            if let problem = library.problem { retry(problem) { await library.load(matching: query) } }
             ChoiceRows(choices: library.items.albums)
             SongRows(songs: library.items.songs, close: close)
-            if !library.isComplete, library.problem == nil {
+            if let problem = library.pageProblem {
+                retry(problem) { await library.loadMore() }
+            } else if !library.isComplete, library.problem == nil || library.items.count > 0 {
                 // Coming into view, this reads the next page. It is a new row for each, so that it does so again.
                 ProgressView()
                     .frame(maxWidth: .infinity)
@@ -50,6 +52,13 @@ struct LibraryView: View {
             // Wait for a pause in typing. The first time there is nothing to wait for.
             if library.items.count > 0 || library.isComplete { try? await Task.sleep(for: .milliseconds(350)) }
             if !Task.isCancelled { await library.load(matching: query) }
+        }
+    }
+
+    private func retry(_ problem: String, _ action: @escaping () async -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ProblemLabel(problem)
+            Button("Try Again") { Task { await action() } }
         }
     }
 }

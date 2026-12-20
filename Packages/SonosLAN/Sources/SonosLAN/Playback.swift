@@ -283,16 +283,23 @@ extension Speaker {
     }
 
     /// Replaces the group's queue with one Apple Music song and plays it. Ask the group's coordinator. The previous queue is
-    /// left as it was if Sonos refuses the song.
+    /// left as it was if Sonos refuses the song. It may know the song by its library ID when the catalog no longer has it.
     public func playAppleSong(_ song: ApplePlaylistTrack, expectedRooms: Set<String>? = nil) async throws {
         await QueueAdds.shared.finish(on: id)
-        let found = try await appleContext().context.songs([song])
-        guard !found.resources.isEmpty else { throw SonosError("“\(song.title)” has no Apple Music song ID.") }
-        do {
-            _ = try await playSongs(found.resources, leftOut: [], order: .original, title: song.title, expectedRooms: expectedRooms, progress: nil)
-        } catch let refusal as SongsRefused {
-            throw SonosError("Sonos could not open “\(song.title)” (error \(refusal.code)). Check that the song plays in the Sonos app.")
+        let inLibrary = ApplePlaylistTrack(identifiers: song.identifiers.filter { $0.hasPrefix("i.") }, title: song.title)
+        var ways: [ServiceResource] = []
+        for way in try await appleContext().context.songs([song, inLibrary]).resources where !ways.contains(where: { $0.uri == way.uri }) { ways.append(way) }
+        guard !ways.isEmpty else { throw SonosError("“\(song.title)” has no Apple Music song ID.") }
+        var refusal = ""
+        for way in ways {
+            do {
+                _ = try await playSongs([way], leftOut: [], order: .original, title: song.title, expectedRooms: expectedRooms, progress: nil)
+                return
+            } catch let refused as SongsRefused {
+                refusal = refused.code
+            }
         }
+        throw SonosError("Sonos could not open “\(song.title)” (error \(refusal)). Check that the song plays in the Sonos app.")
     }
 
     /// Plays a playlist or an album, which messages call `noun`.

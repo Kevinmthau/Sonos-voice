@@ -55,37 +55,47 @@ enum PlaylistSongs {
         throw failure
     }
 
-    private static func albumTracks(_ item: SavedItem) async throws -> [ApplePlaylistTrack] {
+    /// The songs of an album by the first of its IDs that `read` finds songs for. The catalog comes first, as Sonos is asked
+    /// for that album first, and the library may have only some of its songs.
+    static func albumTracks(_ item: SavedItem, read: (String) async throws -> [ApplePlaylistTrack]? = albumTracks(id:)) async throws -> [ApplePlaylistTrack] {
         var failure: Error = SonosError("Apple Music no longer has this album.")
-        // The library comes first: it needs no network, and has the songs the listener keeps.
-        for id in item.appleIDs.reversed() {
+        var unnamed: [ApplePlaylistTrack]?
+        for id in item.appleIDs {
             do {
-                if id.hasPrefix("l.") {
-                    // As with a personal playlist, only when this iPhone and Sonos use the same account.
-                    return try await cloudLibraryTracks("albums/\(id)").map { ApplePlaylistTrack(identifiers: identifiers($0), title: $0.title) }
-                }
-                let isLocal = id.hasPrefix(localAlbum)
-                let found: Album?
-                if isLocal {
-                    var request = MusicLibraryRequest<Album>()
-                    request.filter(matching: \.id, equalTo: MusicItemID(String(id.dropFirst(localAlbum.count))))
-                    found = try await request.response().items.first
-                } else {
-                    found = try await MusicCatalogResourceRequest<Album>(matching: \.id, equalTo: MusicItemID(id)).response().items.first
-                }
-                if let found {
-                    let songs = try await all(found.with([.tracks], preferredSource: isLocal ? .library : .catalog).tracks)
-                    return await tracks(songs.map { track in
-                        if case .song(let song) = track { return (identifiers(song), song, song.title) }
-                        return (identifiers(track), nil, track.title)
-                    })
-                }
+                guard let found = try await read(id) else { continue }
+                // Songs Sonos cannot be asked for are of no use while another ID may name them.
+                if found.contains(where: { song in catalogID(among: song.identifiers) != nil || song.identifiers.contains { $0.hasPrefix("i.") } }) { return found }
+                if !found.isEmpty { unnamed = found }
             } catch {
                 try Task.checkCancellation()
                 failure = error
             }
         }
+        if let unnamed { return unnamed }
         throw failure
+    }
+
+    /// The songs Apple Music lists for one ID of an album. Nil when it has no such album.
+    private static func albumTracks(id: String) async throws -> [ApplePlaylistTrack]? {
+        if id.hasPrefix("l.") {
+            // As with a personal playlist, only when this iPhone and Sonos use the same account.
+            return try await cloudLibraryTracks("albums/\(id)").map { ApplePlaylistTrack(identifiers: identifiers($0), title: $0.title) }
+        }
+        let isLocal = id.hasPrefix(localAlbum)
+        let found: Album?
+        if isLocal {
+            var request = MusicLibraryRequest<Album>()
+            request.filter(matching: \.id, equalTo: MusicItemID(String(id.dropFirst(localAlbum.count))))
+            found = try await request.response().items.first
+        } else {
+            found = try await MusicCatalogResourceRequest<Album>(matching: \.id, equalTo: MusicItemID(id)).response().items.first
+        }
+        guard let found else { return nil }
+        let songs = try await all(found.with([.tracks], preferredSource: isLocal ? .library : .catalog).tracks)
+        return await tracks(songs.map { track in
+            if case .song(let song) = track { return (identifiers(song), song, song.title) }
+            return (identifiers(track), nil, track.title)
+        })
     }
 
     static func libraryPages<T>(_ base: MusicLibraryRequest<T>) async throws -> [T] where T: MusicLibraryRequestable {
@@ -167,11 +177,12 @@ enum PlaylistSongs {
     /// Every ID an album is known by, in the order to ask Sonos for them. Pass `inLibrary` for an album from the library on
     /// this iPhone, whose own ID is a number that could be taken for a catalog ID.
     static func identifiers(_ album: Album, inLibrary: Bool) -> [String] {
-        var ids = PlaybackParameters(album.playParameters)?.serviceIDs(kind: "album") ?? []
+        let parameters = PlaybackParameters(album.playParameters)
+        var ids = parameters?.serviceIDs(kind: "album") ?? []
         if let url = album.url, url.host?.lowercased() == "music.apple.com", url.pathComponents.contains("album") {
             ids.insert(url.lastPathComponent)
         }
-        return albumIDs(ids, own: album.id.rawValue, inLibrary: inLibrary)
+        return albumIDs(ids, own: album.id.rawValue, inLibrary: inLibrary || parameters?.isLibrary == true)
     }
 
     /// Sorts out the IDs of an album whose `own` ID is this one. The catalog ID comes first, as it also works when Sonos uses
@@ -295,7 +306,8 @@ private struct PlaybackParameters: Decodable {
 
     func serviceIDs(kind expected: String) -> Set<String> {
         guard kind == expected else { return [] }
-        var values = [libraryId, catalogId]
+        // A library ID that is only a number is the one the item has on this iPhone.
+        var values = [libraryId.flatMap { Int($0) == nil && UInt64($0) == nil ? $0 : nil }, catalogId]
         if kind == "playlist" { values.append(globalId) }
         if let id, isLibrary != true || id.hasPrefix("i.") || id.hasPrefix("l.") || ApplePlaylistID(id) != nil {
             values.append(id)

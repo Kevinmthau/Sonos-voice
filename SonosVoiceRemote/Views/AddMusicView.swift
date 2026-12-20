@@ -76,7 +76,7 @@ struct AddMusicView: View {
             }
             if !term.isEmpty {
                 let limit = MusicBrowser.ownMatchLimit
-                if !browser.ownAlbums.albums.isEmpty {
+                if !browser.ownAlbums.albums.isEmpty || browser.ownAlbums.count > limit {
                     Section("Your Albums") {
                         ChoiceRows(choices: Array(browser.ownAlbums.albums.prefix(limit)))
                         if browser.ownAlbums.count > limit {
@@ -84,7 +84,8 @@ struct AddMusicView: View {
                         }
                     }
                 }
-                if !browser.ownSongs.songs.isEmpty {
+                // The first few may all be songs Sonos cannot be asked for, with others behind them.
+                if !browser.ownSongs.songs.isEmpty || browser.ownSongs.count > limit {
                     Section("Your Songs") {
                         SongRows(songs: Array(browser.ownSongs.songs.prefix(limit))) { dismiss() }
                         if browser.ownSongs.count > limit {
