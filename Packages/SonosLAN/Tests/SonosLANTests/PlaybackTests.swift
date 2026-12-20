@@ -1274,6 +1274,17 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(kitchen.state, "STOPPED")
     }
 
+    func testAFavoriteIsKnownByItsPlaylistHoweverSonosAddressesIt() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["pl.u-abc"] = ["10"]
+        let saved = "<DIDL-Lite xmlns:upnp=\"urn:upnp\"><item><desc>SA_RINCON52231_X_#Svc52231-9f8e-Token</desc></item></DIDL-Lite>"
+        let address = "x-rincon-cpcontainer:1006206clibraryplaylist%3apl.u-abc?sid=204&flags=8300&sn=7"
+        home.favorites = [("Mine", address, saved)]
+        try await home.speaker("Kitchen").playApplePlaylist([ApplePlaylistID("pl.u-abc")!], title: "Mine")
+        XCTAssertEqual(home["Kitchen"].requested.last?.uri, address)
+        XCTAssertEqual(home["Kitchen"].requested.last?.metadata, saved)
+    }
+
     // MARK: Albums and single songs
 
     func testAlbumReplacesTheQueueAndPlays() async throws {

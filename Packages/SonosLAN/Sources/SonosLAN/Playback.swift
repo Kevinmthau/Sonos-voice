@@ -25,8 +25,12 @@ public struct DirectoryItem: Hashable, Sendable {
 
     /// Whether this Sonos favorite points to `collection`.
     func isFavorite(of collection: AppleCollectionID) -> Bool {
-        let parts = URLComponents(string: uri)
-        return parts?.scheme == "x-rincon-cpcontainer" && parts?.path == collection.objectID.removingPercentEncoding
+        switch collection {
+        case .playlist(let id): return applePlaylistID == id.value
+        case .album(let id):
+            let parts = URLComponents(string: uri)
+            return parts?.scheme == "x-rincon-cpcontainer" && parts?.path == id.objectID.removingPercentEncoding
+        }
     }
 
     init(_ item: Element) {
