@@ -56,8 +56,8 @@ final class Remote {
     @ObservationIgnored private let session: URLSession
     /// Finds the Sonos systems on the network, or the one the speaker at an address belongs to.
     @ObservationIgnored private let discover: (URL?) async throws -> [[RoomGroup]]
-    /// Reads a playlist's songs from Apple Music: for a long playlist, which the app adds song by song, and for when
-    /// Sonos will not open the playlist itself.
+    /// Reads the songs of a playlist or album from Apple Music: for a long playlist, which the app adds song by song, and for
+    /// when Sonos will not open the playlist or album itself.
     @ObservationIgnored var songs: SongLists.Reader = { try await PlaylistSongs.tracks(for: $0) }
     @ObservationIgnored private let lists: SongLists
     /// Finds the station Apple Music makes from a song.
@@ -754,13 +754,11 @@ final class Remote {
 
     // MARK: Saved music
 
-    func isSaved(_ item: SavedItem) -> Bool {
-        saved.contains { !Set($0.appleIDs).isDisjoint(with: item.appleIDs) }
-    }
+    func isSaved(_ item: SavedItem) -> Bool { saved.contains { $0.isSame(as: item) } }
 
     func toggleSaved(_ item: SavedItem) {
         if isSaved(item) {
-            saved.removeAll { !Set($0.appleIDs).isDisjoint(with: item.appleIDs) }
+            saved.removeAll { $0.isSame(as: item) }
         } else {
             saved.append(item)
             if item.kind == .playlist { readSongs() }
@@ -816,7 +814,8 @@ final class Remote {
 
     // MARK: Playing
 
-    /// Plays a saved item in the chosen rooms. A playlist replaces their queue, and plays in `order`.
+    /// Plays a saved item in the chosen rooms. Anything but a station replaces their queue. A playlist or album plays in
+    /// `order`.
     func play(_ item: SavedItem, order: PlaylistOrder = .original) {
         guard !selection.isEmpty else {
             notice = "Choose a room to play in first."
@@ -920,10 +919,14 @@ final class Remote {
                                                                      songs: { [lists, songs] in try await lists.songs(of: item, read: songs) },
                                                                      progress: { [weak self] ready, total in await self?.report(item, ready, total) })
                 await lists.note(result.added + result.skipped.count, of: item)
-                // Over the years a long playlist loses a few songs to Apple Music. One or two in a hundred are no news,
-                // and would come long after the music started.
-                let isNews = result.added <= Speaker.wholePlaylistLimit || result.skipped.count * 50 > result.added
-                if !result.skipped.isEmpty, isNews, !Task.isCancelled { notice = Self.skippedMessage(result) }
+                sayWhatWasLeftOut(result)
+            case .album:
+                let result = try await coordinator.playAppleAlbum(item.appleIDs.compactMap(AppleAlbumID.init), title: item.title, order: order,
+                                                                  expectedRooms: target, songs: { [songs] in try await songs(item) },
+                                                                  progress: { [weak self] ready, total in await self?.report(item, ready, total) })
+                sayWhatWasLeftOut(result)
+            case .song:
+                try await coordinator.playAppleSong(ApplePlaylistTrack(identifiers: Set(item.appleIDs), title: item.title), expectedRooms: target)
             }
             await refreshPlayback()
             return true
@@ -936,6 +939,13 @@ final class Remote {
             if !Task.isCancelled { notice = error.localizedDescription }
             return false
         }
+    }
+
+    private func sayWhatWasLeftOut(_ result: PlaylistResult) {
+        // Over the years a long playlist loses a few songs to Apple Music. One or two in a hundred are no news, and would
+        // come long after the music started.
+        let isNews = result.added <= Speaker.wholePlaylistLimit || result.skipped.count * 50 > result.added
+        if !result.skipped.isEmpty, isNews, !Task.isCancelled { notice = Self.skippedMessage(result) }
     }
 
     private func stopLoading(quietly: Bool = false) {
@@ -1076,8 +1086,8 @@ extension Remote {
         remote.saved = [
             SavedItem(id: "pl.sample1", kind: .playlist, appleIDs: ["pl.sample1"], title: "Sunday Morning", subtitle: "Playlist · 42 songs", artwork: nil),
             SavedItem(id: "ra.sample1", kind: .station, appleIDs: ["ra.sample1"], title: "Jazz Station", subtitle: "Station", artwork: nil),
-            SavedItem(id: "p.sample2", kind: .playlist, appleIDs: ["p.sample2"], title: "Dinner Party", subtitle: "Playlist", artwork: nil),
-            SavedItem(id: "ra.sample2", kind: .station, appleIDs: ["ra.sample2"], title: "Apple Music Chill", subtitle: "Station", artwork: nil)
+            SavedItem(id: "268443092", kind: .album, appleIDs: ["268443092"], title: "Kind of Blue", subtitle: "Album · Miles Davis", artwork: nil),
+            SavedItem(id: "268443131", kind: .song, appleIDs: ["268443131"], title: "Blue in Green", subtitle: "Song · Miles Davis", artwork: nil)
         ]
         remote.nowPlaying = NowPlaying(state: "PLAYING", source: "x-rincon-queue:RINCON_SAMPLE2#0", title: "Blue in Green", artist: "Miles Davis", artwork: nil,
                                        track: "x-sonos-http:song%3a268443131.mp4?sid=204&flags=8232")

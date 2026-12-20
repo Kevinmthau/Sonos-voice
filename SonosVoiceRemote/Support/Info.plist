@@ -23,7 +23,7 @@
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
     <key>NSAppleMusicUsageDescription</key>
-    <string>Find your Apple Music playlists and stations so you can save them and play them on Sonos.</string>
+    <string>Find your Apple Music playlists, albums, songs and stations so you can save them and play them on Sonos.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Find your Sonos rooms and control them directly over your local network.</string>
     <key>NSBonjourServices</key>

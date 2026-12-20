@@ -1274,6 +1274,128 @@ final class PlaybackTests: XCTestCase {
         XCTAssertEqual(kitchen.state, "STOPPED")
     }
 
+    // MARK: Albums and single songs
+
+    func testAlbumReplacesTheQueueAndPlays() async throws {
+        // Verified on a real speaker: Sonos adds a catalog album by this address, in order. The library album's is not verified.
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["268443092"] = ["10", "11", "12"]
+        home.playlists["l.AbC12"] = ["20", "21"]
+        let kitchen = home["Kitchen"]
+        kitchen.queue = ["1", "2"]
+
+        let result = try await home.speaker("Kitchen").playAppleAlbum([AppleAlbumID("268443092")!], title: "Kind of Blue", songs: {
+            XCTFail("The songs of an album Sonos can open are not needed")
+            return []
+        })
+
+        XCTAssertEqual(result, PlaylistResult(added: 3, skipped: []))
+        XCTAssertEqual(kitchen.queue, ["10", "11", "12"])
+        XCTAssertEqual(kitchen.state, "PLAYING")
+        XCTAssertEqual(kitchen.track, 1)
+        XCTAssertEqual(kitchen.requested[0].uri, "x-rincon-cpcontainer:1004206calbum%3a268443092")
+        let didl = try Element.parse(kitchen.requested[0].metadata)
+        XCTAssertEqual(didl.descendants("class").first?.text, "object.container.album.musicAlbum")
+        XCTAssertEqual(didl.descendants("item").first?.attributes["id"], "1004206calbum%3a268443092")
+
+        try await home.speaker("Kitchen").playAppleAlbum([AppleAlbumID("l.AbC12")!], title: "Mine", order: .reversed)
+        XCTAssertEqual(kitchen.requested[1].uri, "x-rincon-cpcontainer:1004206clibraryalbum%3al.AbC12")
+        XCTAssertEqual(kitchen.queue, ["21", "20"])
+    }
+
+    func testAlbumSavedAsAFavoriteIsAskedForAsTheFavoriteNamesIt() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["268443092"] = ["10"]
+        home.playlists["300865222"] = ["20"]
+        let saved = "<DIDL-Lite xmlns:upnp=\"urn:upnp\"><item><upnp:class>object.container.album.musicAlbum</upnp:class><desc>SA_RINCON52231_X_#Svc52231-9f8e-Token</desc></item></DIDL-Lite>"
+        home.favorites = [("Kind of Blue", "x-rincon-cpcontainer:1004206calbum%3a268443092?sid=204&flags=108&sn=7", saved)]
+        let kitchen = home["Kitchen"]
+
+        try await home.speaker("Kitchen").playAppleAlbum([AppleAlbumID("268443092")!], title: "Kind of Blue")
+        XCTAssertEqual(kitchen.requested.last?.uri, "x-rincon-cpcontainer:1004206calbum%3a268443092?sid=204&flags=108&sn=7")
+        XCTAssertEqual(kitchen.requested.last?.metadata, saved)
+
+        // Another album borrows its account.
+        try await home.speaker("Kitchen").playAppleAlbum([AppleAlbumID("300865222")!], title: "Blue Train")
+        XCTAssertEqual(kitchen.requested.last?.uri, "x-rincon-cpcontainer:1004206calbum%3a300865222?sid=204&sn=7")
+        XCTAssertEqual(try Element.parse(kitchen.requested.last!.metadata).descendants("desc").first?.text, "SA_RINCON52231_X_#Svc52231-9f8e-Token")
+    }
+
+    func testAnAlbumSonosCannotOpenPlaysSongBySong() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        let ids = (100..<104).map(String.init)
+
+        // Apple Music can name no ID for an album in the library. Its songs have one.
+        let unnamed = try await home.speaker("Kitchen").playAppleAlbum([], title: "Mine", songs: songs(ids))
+        XCTAssertEqual(unnamed, PlaylistResult(added: 4, skipped: []))
+        XCTAssertEqual(kitchen.queue, ids)
+        XCTAssertFalse(kitchen.log.contains("AddURIToQueue"))
+
+        kitchen.queue = ["1"]
+        let refused = try await home.speaker("Kitchen").playAppleAlbum([AppleAlbumID("268443092")!], title: "Mine", order: .reversed, songs: songs(ids))
+        XCTAssertEqual(refused.added, 4)
+        XCTAssertEqual(kitchen.queue, ids.reversed())
+        XCTAssertEqual(kitchen.state, "PLAYING")
+    }
+
+    func testSaysWhyAnAlbumDoesNotPlay() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        kitchen.queue = ["1", "2"]
+        func message(_ ids: [AppleAlbumID], _ songs: (@Sendable () async throws -> [ApplePlaylistTrack])?) async -> String {
+            do {
+                _ = try await home.speaker("Kitchen").playAppleAlbum(ids, title: "Mine", songs: songs)
+                return "played"
+            } catch { return error.localizedDescription }
+        }
+        let alone = await message([AppleAlbumID("268443092")!], nil)
+        XCTAssertEqual(alone, "Sonos could not open “Mine” (error 800). Check that the album plays in the Sonos app.")
+        let unreadable = await message([]) { throw SonosError("Apple Music no longer has this album.") }
+        XCTAssertEqual(unreadable, "Apple Music names no ID for “Mine”. The app then tried to add its songs one at a time, which also failed: Apple Music no longer has this album.")
+        let nothing = await message([], nil)
+        XCTAssertEqual(nothing, "“Mine” has no Apple Music album ID.")
+        XCTAssertEqual(kitchen.queue, ["1", "2"])
+    }
+
+    func testASongReplacesTheQueueAndPlays() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let kitchen = home["Kitchen"]
+        kitchen.queue = ["1", "2"]
+        kitchen.playMode = "SHUFFLE"
+        try await home.speaker("Kitchen").playAppleSong(ApplePlaylistTrack(identifiers: ["268443131", "i.AbC"], title: "Blue in Green"), expectedRooms: [kitchen.id])
+        XCTAssertEqual(kitchen.queue, ["268443131"])
+        XCTAssertEqual(kitchen.state, "PLAYING")
+        XCTAssertEqual(kitchen.track, 1)
+        XCTAssertEqual(kitchen.playMode, "NORMAL")
+        XCTAssertEqual(kitchen.requested[0].uri, "x-sonos-http:song%3a268443131.mp4?sid=204&flags=8232")
+    }
+
+    func testSaysWhyASongDoesNotPlay() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.refusedSongs = ["100"]
+        home.unplayableSongs = ["101"]
+        let kitchen = home["Kitchen"]
+        kitchen.queue = ["1", "2"]
+        func message(_ ids: Set<String>) async -> String {
+            do {
+                try await Speaker.$songRetryDelay.withValue(0) {
+                    try await Speaker.$playCheckInterval.withValue(.milliseconds(1)) {
+                        try await home.speaker("Kitchen").playAppleSong(ApplePlaylistTrack(identifiers: ids, title: "Mine"))
+                    }
+                }
+                return "played"
+            } catch { return error.localizedDescription }
+        }
+        let refused = await message(["100"])
+        XCTAssertEqual(refused, "Sonos could not open “Mine” (error 800). Check that the song plays in the Sonos app.")
+        let unnamed = await message([])
+        XCTAssertEqual(unnamed, "“Mine” has no Apple Music song ID.")
+        XCTAssertEqual(kitchen.queue, ["1", "2"])
+        let unplayable = await message(["101"])
+        XCTAssertEqual(unplayable, "Sonos added “Mine” to the queue but could not play it. Check that Apple Music plays in the Sonos app.")
+    }
+
     func testStationReplacesWhatPlays() async throws {
         let home = FixtureHousehold([["Kitchen"]])
         let kitchen = home["Kitchen"]
@@ -1454,6 +1576,13 @@ final class PlaybackTests: XCTestCase {
         XCTAssertNil(ApplePlaylistID("p."))
         XCTAssertNil(ApplePlaylistID("pl.abc?sid=1"))
         XCTAssertNil(ApplePlaylistID("1234"))
+        XCTAssertNotNil(AppleAlbumID("268443092"))
+        XCTAssertNotNil(AppleAlbumID("l.AbC-1_2"))
+        XCTAssertNil(AppleAlbumID("l."))
+        XCTAssertNil(AppleAlbumID("0"))
+        XCTAssertNil(AppleAlbumID("-42"))
+        XCTAssertNil(AppleAlbumID("pl.abc"))
+        XCTAssertNil(AppleAlbumID("library:123"))
         XCTAssertNotNil(AppleStationID("ra.u-abc"))
         XCTAssertNil(AppleStationID("pl.abc"))
         XCTAssertEqual(ApplePlaylistTrack(identifiers: ["i.abc", "123"], title: "").sonosKey, "song%3a123")

@@ -1455,6 +1455,111 @@ final class RemoteTests: XCTestCase {
         XCTAssertTrue(home.players.allSatisfy { $0.requested.isEmpty })
     }
 
+    // MARK: Albums and songs
+
+    private let album = SavedItem(id: "268443092", kind: .album, appleIDs: ["268443092", "library-album:-42"], title: "Kind of Blue",
+                                  subtitle: "Album · Miles Davis", artwork: nil)
+    private let song = SavedItem(id: "268443131", kind: .song, appleIDs: ["268443131", "i.AbC"], title: "Blue in Green",
+                                 subtitle: "Song · Miles Davis", artwork: nil)
+
+    func testPlaysASavedAlbumAndSongInTheCheckedRooms() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        home.playlists["268443092"] = ["1", "2", "3"]
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.toggle(room("Office", remote))
+        remote.play(album)
+        await remote.finishStarting()
+        XCTAssertEqual(home.layout, [["Kitchen", "Office"]])
+        XCTAssertEqual(home["Kitchen"].queue, ["1", "2", "3"])
+        // The number the album has on this iPhone is not for Sonos.
+        XCTAssertEqual(home["Kitchen"].requested.map(\.uri), ["x-rincon-cpcontainer:1004206calbum%3a268443092"])
+        XCTAssertEqual(remote.nowPlaying?.title, "Song 1")
+
+        remote.play(album, order: .reversed)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].queue, ["3", "2", "1"])
+
+        remote.play(song)
+        XCTAssertEqual(remote.starting, song.id)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].queue, ["268443131"])
+        XCTAssertEqual(remote.nowPlaying?.title, "Song 268443131")
+        XCTAssertEqual(remote.nowPlaying?.isPlaying, true)
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.notice)
+    }
+
+    func testPlaysAnAlbumOnlyThisIPhoneKnowsByItsSongs() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let mine = SavedItem(id: "library-album:-42", kind: .album, appleIDs: ["library-album:-42"], title: "Mine", subtitle: "Album", artwork: nil)
+        let remote = remote(home)
+        remote.songs = { item in
+            XCTAssertEqual(item.id, "library-album:-42")
+            return [ApplePlaylistTrack(identifiers: ["10"], title: "One"), ApplePlaylistTrack(identifiers: [], title: "Two"),
+                    ApplePlaylistTrack(identifiers: ["i.12"], title: "Three")]
+        }
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.play(mine)
+        await remote.finishStarting()
+        XCTAssertEqual(home["Kitchen"].queue, ["10", "i.12"])
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertEqual(remote.notice, "2 songs are playing. 1 song was left out because Sonos or Apple Music could not find it: “Two”.")
+    }
+
+    func testReportsASongSonosCannotPlay() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.refusedSongs = ["268443131"]
+        home["Kitchen"].queue = ["1"]
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.play(song)
+        await remote.finishStarting()
+        XCTAssertEqual(remote.notice, "Sonos could not open “Blue in Green” (error 800). Check that the song plays in the Sonos app.")
+        XCTAssertNil(remote.starting)
+        XCTAssertEqual(home["Kitchen"].queue, ["1"])
+    }
+
+    func testRemembersSavedAlbumsAndSongs() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let first = remote(home)
+        first.toggleSaved(album)
+        first.toggleSaved(song)
+        XCTAssertEqual(remote(home).saved, [album, song])
+
+        // The same album found in the catalog is the one saved from the library. The song's station is not the song.
+        let found = SavedItem(id: "268443092", kind: .album, appleIDs: ["268443092"], title: "Kind of Blue", subtitle: "", artwork: nil)
+        XCTAssertTrue(first.isSaved(found))
+        XCTAssertFalse(first.isStationSaved(ofSong: "268443131"))
+        XCTAssertFalse(first.isSaved(SavedItem(id: "268443092", kind: .song, appleIDs: ["268443092"], title: "", subtitle: "", artwork: nil)))
+        first.toggleSaved(found)
+        XCTAssertEqual(first.saved, [song])
+    }
+
+    func testTellsTheIDsOfAnAlbumApart() {
+        XCTAssertEqual(PlaylistSongs.albumIDs([], own: "268443092", inLibrary: false), ["268443092"])
+        XCTAssertEqual(PlaylistSongs.albumIDs(["268443092"], own: "l.AbC", inLibrary: false), ["268443092", "l.AbC"])
+        // The number of an album on this iPhone is no catalog ID, whichever way it is written.
+        XCTAssertEqual(PlaylistSongs.albumIDs(["-42", "18446744073709551574"], own: "-42", inLibrary: true), ["library-album:-42"])
+        XCTAssertEqual(PlaylistSongs.albumIDs(["l.AbC", "268443092", "4815162342"], own: "4815162342", inLibrary: true),
+                       ["268443092", "l.AbC", "library-album:4815162342"])
+        XCTAssertEqual(PlaylistSongs.albumIDs([], own: "l.AbC", inLibrary: true), ["l.AbC"])
+    }
+
+    func testASongIsSavedByTheIDsSonosKnows() {
+        func ids(_ identifiers: Set<String>) -> [String]? {
+            SongChoice.item(identifiers: identifiers, title: "Blue in Green", artist: "Miles Davis", artwork: nil)?.appleIDs
+        }
+        XCTAssertEqual(ids(["i.AbC", "268443131"]), ["268443131", "i.AbC"])
+        XCTAssertEqual(ids(["i.AbC"]), ["i.AbC"])
+        XCTAssertNil(ids([]))
+        XCTAssertNil(ids(["268443131", "300865222"]))
+        XCTAssertEqual(SongChoice.item(identifiers: ["1"], title: "Blue", artist: "", artwork: nil)?.subtitle, "Song")
+    }
+
     func testAddsSongsItselfWhenSonosRefusesThePlaylist() async {
         let home = FixtureHousehold([["Kitchen"]])
         home.refusedSongs = ["12"]
@@ -2517,7 +2622,7 @@ final class RemoteTests: XCTestCase {
     }
 
     func testAnItemThisVersionCannotReadCostsNoOther() async {
-        let music = Data(#"[{"id":"pl.jazz","kind":"playlist","appleIDs":["pl.jazz"],"title":"Jazz","subtitle":"Playlist"},{"id":"l.1","kind":"album","appleIDs":["l.1"],"title":"Blue","subtitle":"Album"}]"#.utf8)
+        let music = Data(#"[{"id":"pl.jazz","kind":"playlist","appleIDs":["pl.jazz"],"title":"Jazz","subtitle":"Playlist"},{"id":"r.1","kind":"artist","appleIDs":["r.1"],"title":"Blue","subtitle":"Artist"}]"#.utf8)
         let presets = Data(#"[{"id":"0E5B2F0C-4F0B-4C3E-9B0B-2D6C7C0A1F11","name":"Desk","rooms":["RINCON_A"]},{"name":"Later"}]"#.utf8)
         defaults.set(music, forKey: "remote.saved")
         defaults.set(presets, forKey: "remote.presets")

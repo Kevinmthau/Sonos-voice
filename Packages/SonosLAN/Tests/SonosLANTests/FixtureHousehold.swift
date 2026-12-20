@@ -8,7 +8,7 @@ final class FixtureHousehold {
     let serviceID = "204"
     /// Sonos favorites, as `FV:2` lists them.
     var favorites: [(title: String, uri: String, metadata: String)] = []
-    /// The songs Apple Music playlists expand to, by playlist ID.
+    /// The songs Apple Music playlists and albums expand to, by their ID.
     var playlists: [String: [String]] = [:]
     /// Song IDs Sonos refuses to add.
     var refusedSongs: Set<String> = []

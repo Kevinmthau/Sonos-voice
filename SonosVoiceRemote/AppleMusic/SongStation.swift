@@ -2,20 +2,30 @@ import Foundation
 import MusicKit
 import SonosLAN
 
-/// A song found in Apple Music, which Apple Music can make a station from.
+/// A song found in Apple Music, to save by itself or to make a station from.
 struct SongChoice: Identifiable {
-    let catalogID: String
-    let title: String
-    let artist: String
+    let item: SavedItem
+    /// Nil for a song the listener added from elsewhere, which Apple Music can make no station from.
+    let catalogID: String?
     let artwork: Artwork?
-    var id: String { catalogID }
+    var id: String { item.id }
 
-    init?(_ song: Song) {
-        guard let id = PlaylistSongs.catalogID(of: song) else { return nil }
-        catalogID = id
-        title = song.title
-        artist = song.artistName
+    /// Nil when Sonos cannot be asked for the song, as when it has left Apple Music. Pass `identifiers` from
+    /// `PlaylistSongs.identifiers(of:)` for songs of the library.
+    init?(_ song: Song, identifiers: Set<String>? = nil) {
+        let ids = identifiers ?? PlaylistSongs.identifiers(song)
+        guard let item = Self.item(identifiers: ids, title: song.title, artist: song.artistName, artwork: MusicChoice.address(song.artwork)) else { return nil }
+        self.item = item
+        catalogID = PlaylistSongs.catalogID(among: ids)
         artwork = song.artwork
+    }
+
+    /// The item to save for a song. Sonos is asked for the catalog ID first, as in a playlist.
+    static func item(identifiers: Set<String>, title: String, artist: String, artwork: URL?) -> SavedItem? {
+        let library = identifiers.filter { $0.hasPrefix("i.") }
+        let ids = [PlaylistSongs.catalogID(among: identifiers), library.count == 1 ? library.first : nil].compactMap { $0 }
+        guard let first = ids.first else { return nil }
+        return SavedItem(id: first, kind: .song, appleIDs: ids, title: title, subtitle: artist.isEmpty ? "Song" : "Song · \(artist)", artwork: artwork)
     }
 }
 

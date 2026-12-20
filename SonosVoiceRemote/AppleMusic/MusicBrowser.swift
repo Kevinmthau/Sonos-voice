@@ -3,7 +3,7 @@ import MusicKit
 import Observation
 import SonosLAN
 
-/// A playlist or station found in Apple Music, with the artwork MusicKit can draw for it.
+/// A playlist, station or album found in Apple Music, with the artwork MusicKit can draw for it.
 struct MusicChoice: Identifiable {
     let item: SavedItem
     let artwork: Artwork?
@@ -29,21 +29,34 @@ struct MusicChoice: Identifiable {
         artwork = station.artwork
     }
 
-    /// Artwork of a personal playlist has an address only MusicKit can load, so it is not kept.
+    /// Pass `inLibrary` for an album from the library on this iPhone.
+    init?(_ album: Album, inLibrary: Bool = false) {
+        let ids = PlaylistSongs.identifiers(album, inLibrary: inLibrary)
+        guard let first = ids.first else { return nil }
+        item = SavedItem(id: first, kind: .album, appleIDs: ids, title: album.title,
+                         subtitle: album.artistName.isEmpty ? "Album" : "Album · \(album.artistName)", artwork: Self.address(album.artwork))
+        artwork = album.artwork
+    }
+
+    /// Artwork of music in the library has an address only MusicKit can load, so it is not kept.
     static func address(_ artwork: Artwork?) -> URL? {
         artwork?.url(width: 240, height: 240).flatMap { $0.scheme == "https" ? $0 : nil }
     }
 }
 
-/// What the Add Music sheet offers: the listener's playlists, what they played lately, and a catalog search.
-/// Songs are offered for making a station from.
+/// What the Add Music sheet offers: the listener's playlists, what they played lately, and a search of their library and the
+/// catalog. `LibraryMusic` has all of their albums and songs.
 @MainActor @Observable
 final class MusicBrowser {
     private(set) var authorization = MusicAuthorization.currentStatus
     private(set) var playlists: [MusicChoice] = []
     private(set) var recent: [MusicChoice] = []
     private(set) var recentSongs: [SongChoice] = []
+    /// The first albums and songs of the library that match the search.
+    private(set) var ownAlbums = LibraryMusic.Page()
+    private(set) var ownSongs = LibraryMusic.Page()
     private(set) var found: [MusicChoice] = []
+    private(set) var foundAlbums: [MusicChoice] = []
     private(set) var foundSongs: [SongChoice] = []
     private(set) var loading = false
     private(set) var searching = false
@@ -80,25 +93,47 @@ final class MusicBrowser {
     func search(_ text: String) async {
         let term = text.trimmingCharacters(in: .whitespaces)
         guard authorization == .authorized, !term.isEmpty else {
+            ownAlbums = LibraryMusic.Page()
+            ownSongs = LibraryMusic.Page()
             found = []
+            foundAlbums = []
             foundSongs = []
             searchProblem = nil
             searching = false
             return
         }
+        async let own: Void = searchLibrary(term)
+        await searchCatalog(term)
+        await own
+    }
+
+    /// How many albums and songs of the library a search lists. `LibraryView` has the rest.
+    static let ownMatchLimit = 5
+
+    private func searchLibrary(_ term: String) async {
+        // One more than is listed tells whether there are others. Without an answer, the catalog still has its matches.
+        async let albums = try? LibraryMusic.page(.albums, matching: term, limit: Self.ownMatchLimit + 1)
+        async let songs = try? LibraryMusic.page(.songs, matching: term, limit: Self.ownMatchLimit + 1)
+        let found = await (albums ?? LibraryMusic.Page(), songs ?? LibraryMusic.Page())
+        if !Task.isCancelled { (ownAlbums, ownSongs) = found }
+    }
+
+    private func searchCatalog(_ term: String) async {
         searching = true
         defer { if !Task.isCancelled { searching = false } }
         do {
-            var request = MusicCatalogSearchRequest(term: term, types: [Playlist.self, Station.self, Song.self])
+            var request = MusicCatalogSearchRequest(term: term, types: [Playlist.self, Station.self, Album.self, Song.self])
             request.limit = 15
             let response = try await request.response()
             guard !Task.isCancelled else { return }
             found = response.stations.compactMap(MusicChoice.init) + response.playlists.compactMap { MusicChoice($0) }
-            foundSongs = response.songs.compactMap(SongChoice.init)
+            foundAlbums = response.albums.compactMap { MusicChoice($0) }
+            foundSongs = response.songs.compactMap { SongChoice($0) }
             searchProblem = nil
         } catch {
             guard !Task.isCancelled else { return }
             found = []
+            foundAlbums = []
             foundSongs = []
             searchProblem = "Apple Music search is not available right now. \(error.localizedDescription)"
         }
@@ -109,7 +144,7 @@ final class MusicBrowser {
         request.limit = 10
         guard let songs = try? await request.response().items else { return [] }
         var seen: Set<String> = []
-        return songs.compactMap(SongChoice.init).filter { seen.insert($0.id).inserted }
+        return songs.compactMap { SongChoice($0) }.filter { seen.insert($0.id).inserted }
     }
 
     private static func recentlyPlayed() async -> [MusicChoice] {
@@ -120,7 +155,8 @@ final class MusicBrowser {
             switch item {
             case .playlist(let playlist): return MusicChoice(playlist)
             case .station(let station): return MusicChoice(station)
-            default: return nil
+            case .album(let album): return MusicChoice(album)
+            @unknown default: return nil
             }
         }
     }

@@ -15,6 +15,9 @@ struct Probe {
                                               Replace the room's queue with an Apple Music playlist (p. or pl. ID). This Mac
                                               cannot read a playlist's songs, so to try how the app starts a long one, name a
                                               room whose group has it in the queue.
+      album --room NAME --id ID [--reverse | --shuffle]
+                                              Replace the room's queue with an Apple Music album (catalog or l. ID).
+      song --room NAME --id ID                Replace the room's queue with one Apple Music song (catalog or i. ID).
       station --room NAME --id ID             Play an Apple Music station (ra. ID).
       station-trial --room NAME --id ID       Mute the room's group, play an Apple Music station, report what Sonos
                                               plays, then pause and put back the source and mute setting. The room must not be playing.
@@ -55,6 +58,8 @@ struct Probe {
             return try await Speaker.connect(group.coordinator.location)
         }
 
+        let order: PlaylistOrder = arguments.contains("--reverse") ? .reversed : arguments.contains("--shuffle") ? .shuffled : .original
+
         switch command {
         case "rooms":
             for group in groups {
@@ -79,7 +84,6 @@ struct Probe {
         case "playlist":
             let raw = try required("--id")
             guard let id = ApplePlaylistID(raw) else { throw SonosError("“\(raw)” is not an Apple Music playlist ID.") }
-            let order: PlaylistOrder = arguments.contains("--reverse") ? .reversed : arguments.contains("--shuffle") ? .shuffled : .original
             var songs: (@Sendable () async throws -> [ApplePlaylistTrack])?
             if let name = option("--songs-from") {
                 let source = try await coordinator(of: name)
@@ -92,6 +96,15 @@ struct Probe {
                 }
             }
             print("Playing \(result.added) songs.\(result.skipped.isEmpty ? "" : " Left out: \(result.skipped.joined(separator: ", "))")")
+        case "album":
+            let raw = try required("--id")
+            guard let id = AppleAlbumID(raw) else { throw SonosError("“\(raw)” is not an Apple Music album ID.") }
+            let result = try await coordinator(of: required("--room")).playAppleAlbum([id], title: raw, order: order)
+            print("Playing \(result.added) songs.")
+        case "song":
+            let raw = try required("--id")
+            try await coordinator(of: required("--room")).playAppleSong(ApplePlaylistTrack(identifiers: [raw], title: raw))
+            print("Playing.")
         case "station":
             let raw = try required("--id")
             guard let id = AppleStationID(raw) else { throw SonosError("“\(raw)” is not an Apple Music station ID.") }

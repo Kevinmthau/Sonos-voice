@@ -19,6 +19,39 @@ public struct ApplePlaylistID: Equatable, Sendable {
     }
 }
 
+/// An Apple Music album identifier: a catalog ID, such as `268443092`, or a personal library ID (`l.`).
+public struct AppleAlbumID: Equatable, Sendable {
+    public let value: String
+
+    public init?(_ raw: String) {
+        let isCatalog = !raw.isEmpty && raw.first != "0" && raw.utf8.allSatisfy { (48...57).contains($0) }
+        let isLibrary = raw.hasPrefix("l.") && raw.count > 2 && raw.utf8.allSatisfy(ApplePlaylistID.allowed)
+        guard isCatalog || isLibrary else { return nil }
+        value = raw
+    }
+
+    var objectID: String { "1004206c" + (value.hasPrefix("l.") ? "libraryalbum" : "album") + "%3a" + value }
+}
+
+/// What Sonos adds to the queue in one request, and finds the songs of by itself.
+enum AppleCollectionID: Equatable, Sendable {
+    case playlist(ApplePlaylistID), album(AppleAlbumID)
+
+    var objectID: String {
+        switch self {
+        case .playlist(let id): id.objectID
+        case .album(let id): id.objectID
+        }
+    }
+
+    var upnpClass: String {
+        switch self {
+        case .playlist: "object.container.playlistContainer"
+        case .album: "object.container.album.musicAlbum"
+        }
+    }
+}
+
 /// An Apple Music station identifier, such as `ra.978194965`.
 public struct AppleStationID: Equatable, Sendable {
     public let value: String
@@ -67,7 +100,7 @@ public enum AppleSongReference: Hashable, Sendable {
     }
 }
 
-/// One song of a playlist, for adding the playlist to a speaker song by song.
+/// One song, for adding it to a speaker by itself, or a playlist or album song by song.
 /// Identifiers may hold both the personal library ID and the catalog ID of the same song.
 public struct ApplePlaylistTrack: Codable, Sendable {
     public let identifiers: Set<String>
@@ -162,29 +195,29 @@ struct AppleContext {
             .flatMap { URLComponents(string: $0.uri)?.queryItems?.first { $0.name == "flags" }?.value }
     }
 
-    /// The Sonos favorite of a playlist, which carries the exact reference this household uses.
-    private func favorite(of playlist: ApplePlaylistID) -> DirectoryItem? {
-        let exact = favorites.filter { $0.serviceID == serviceID && $0.applePlaylistID == playlist.value }
+    /// The Sonos favorite of a playlist or album, which carries the exact reference this household uses.
+    private func favorite(of collection: AppleCollectionID) -> DirectoryItem? {
+        let exact = favorites.filter { $0.serviceID == serviceID && $0.isFavorite(of: collection) }
         return exact.count == 1 ? exact[0] : nil
     }
 
-    /// When no account could be chosen, the one a Sonos favorite of the playlist names. Sonos plays the playlist with
-    /// that account, so it can be asked for the playlist's songs with it too.
-    func choosingAccount(for playlist: [ApplePlaylistID]) -> AppleContext {
-        let named = AppleAccount.saved(in: playlist.compactMap(favorite), serviceID: serviceID)
+    /// When no account could be chosen, the one a Sonos favorite of the playlist or album names. Sonos plays it with
+    /// that account, so it can be asked for its songs with it too. `ids` are those one playlist or album is known by.
+    func choosingAccount(for ids: [AppleCollectionID]) -> AppleContext {
+        let named = AppleAccount.saved(in: ids.compactMap(favorite), serviceID: serviceID)
         guard accountProblem != nil, named.count == 1 else { return self }
         return AppleContext(serviceID: serviceID, account: named.first, favorites: favorites)
     }
 
-    func playlist(_ playlist: ApplePlaylistID, title: String) throws -> ServiceResource {
-        if let favorite = favorite(of: playlist), let metadata = favorite.resourceMetadata {
+    func collection(_ collection: AppleCollectionID, title: String) throws -> ServiceResource {
+        if let favorite = favorite(of: collection), let metadata = favorite.resourceMetadata {
             return ServiceResource(uri: favorite.uri, metadata: metadata, title: title)
         }
         try requireAccount()
         let metadata = """
-        <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="\(playlist.objectID)" parentID="-1" restricted="true"><dc:title>\(Element.escaped(title))</dc:title><upnp:class>object.container.playlistContainer</upnp:class><desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">\(Element.escaped(descriptor))</desc></item></DIDL-Lite>
+        <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="\(collection.objectID)" parentID="-1" restricted="true"><dc:title>\(Element.escaped(title))</dc:title><upnp:class>\(collection.upnpClass)</upnp:class><desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">\(Element.escaped(descriptor))</desc></item></DIDL-Lite>
         """
-        var uri = "x-rincon-cpcontainer:" + playlist.objectID
+        var uri = "x-rincon-cpcontainer:" + collection.objectID
         if let serial = account?.serial {
             let flags = flags { $0.applePlaylistID != nil }.map { "&flags=\($0)" } ?? ""
             uri += "?sid=\(serviceID)\(flags)&sn=\(serial)"
