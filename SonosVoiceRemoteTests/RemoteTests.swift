@@ -2308,6 +2308,74 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.creatingStation)
     }
 
+    func testAStationThatPlaysIsKeptThoughTheFirstReadingIsLost() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home["Kitchen"].queue = ["1", "2"]
+        home["Kitchen"].source = home["Kitchen"].queueURI
+        let remote = remote(home)
+        remote.songStation = noAnswer
+        remote.stationPatience = .milliseconds(100)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        // The reading right after Play gets no reply, so the app still shows the queue.
+        home["Kitchen"].afterAction = { player, action in
+            if action == "Play" { player.losesRequests["GetMediaInfo"] = 1 }
+        }
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertNil(remote.notice)
+        XCTAssertEqual(remote.createdStation?.id, "ra.268443131")
+        XCTAssertEqual(remote.stationToSave?.id, "ra.268443131")
+    }
+
+    func testAStationStillStartingIsWaitedForAndKept() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let remote = remote(home)
+        remote.songStation = noAnswer
+        remote.stationPatience = .milliseconds(300)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        // The speaker goes on getting the station for longer than a stopped one is waited for.
+        var readings = 0
+        home["Kitchen"].afterAction = { player, action in
+            if action == "Play" { player.state = "TRANSITIONING" }
+            guard action == "GetTransportInfo", player.state == "TRANSITIONING" else { return }
+            readings += 1
+            if readings == 4 { player.state = "PLAYING" }
+        }
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertNil(remote.notice)
+        XCTAssertEqual(remote.createdStation?.id, "ra.268443131")
+    }
+
+    func testAStationPausedBeforeItIsHeardIsNotReported() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let remote = remote(home)
+        remote.songStation = noAnswer
+        remote.stationPatience = .milliseconds(100)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        home["Kitchen"].afterAction = { player, action in
+            if action == "Play" { player.state = "PAUSED_PLAYBACK" }
+        }
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+
+        // Nobody heard it play, so it is not kept. The pause is someone's choice, so nothing is said.
+        XCTAssertNil(remote.notice)
+        XCTAssertNil(remote.createdStation)
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.creatingStation)
+    }
+
     func testAStationAppleMusicConfirmedIsKeptWithoutWaitingToHearIt() async {
         let home = FixtureHousehold([["Kitchen"]])
         home.silentStations = ["ra.268443131"]

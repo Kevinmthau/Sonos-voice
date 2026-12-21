@@ -68,10 +68,11 @@ enum SongStation {
                  artist: artist, artwork: artwork)
     }
 
-    /// An error Apple Music answers with is an answer, and is reported. Only a request that did not reach it, as without
-    /// a developer token or a network, leaves the question open.
+    /// Apple Music saying that it has no such song or station is an answer, and is reported. Any other failure leaves
+    /// the question open: no developer token, one Apple Music rejects, too many requests, an outage, no network.
     private static func unanswered(_ error: Error, songID: String, station: SavedItem? = nil) -> Error {
-        error is CancellationError || error is MusicDataRequest.Error ? error : Unanswered(songID: songID, station: station, cause: error)
+        if error is CancellationError || (error as? MusicDataRequest.Error)?.status == 404 { return error }
+        return Unanswered(songID: songID, station: station, cause: error)
     }
 
     /// Apple Music can answer with the same song under another ID. The ID asked for is kept too, so the song's row shows

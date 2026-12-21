@@ -62,7 +62,8 @@ final class Remote {
     @ObservationIgnored private let lists: SongLists
     /// Finds the station Apple Music makes from a song.
     @ObservationIgnored var songStation: @Sendable (AppleSongReference) async throws -> SavedItem = { try await SongStation.item(for: $0) }
-    /// How long a station Apple Music did not confirm may take to be heard. A real speaker took 1.3 seconds.
+    /// How long a station Apple Music did not confirm may stay stopped before it is reported. A real speaker played
+    /// one 1.3 seconds after it was asked.
     @ObservationIgnored var stationPatience: Duration = .seconds(6)
     /// The coordinator of the chosen rooms' group.
     @ObservationIgnored private var leaderID: String?
@@ -913,22 +914,31 @@ final class Remote {
         }
     }
 
-    /// Whether the rooms play this station before `stationPatience` is over, and tells the listener when they do not.
-    /// After it accepts a station, a real speaker says TRANSITIONING for a second or so, then PLAYING.
+    /// Whether the rooms are heard playing this station. Tells the listener when it has stopped instead.
+    ///
+    /// The speaker that leads the rooms is read for this, as `nowPlaying` keeps what it had when a reading fails. After it
+    /// accepts a station, a real speaker says TRANSITIONING for a second or so, then PLAYING. A station still stopped when
+    /// `stationPatience` is over is reported. A failed reading says nothing. A station the speaker is still getting is
+    /// waited for ten times as long, and not reported. Other music, or a pause, is someone's choice.
     private func hears(_ station: SavedItem) async -> Bool {
         let address = "x-sonosapi-radio:radio%3a\(station.id.lowercased())?"
         let pause = Duration.milliseconds(400)
-        var waited = Duration.zero
-        while true {
-            // Other music there by now is someone's choice, and nothing to report.
-            guard !Task.isCancelled, let playing = nowPlaying, playing.source.lowercased().hasPrefix(address) else { return false }
-            if playing.state == "PLAYING" { return true }
-            guard waited < stationPatience else { break }
-            try? await Task.sleep(for: pause)
-            waited += pause
-            await refreshPlayback()
+        var idle = Duration.zero, opening = Duration.zero
+        var stopped = false
+        while idle <= stationPatience, opening <= stationPatience * 10 {
+            if idle + opening > .zero { try? await Task.sleep(for: pause) }
+            guard !Task.isCancelled, let leader else { return false }
+            let playing = try? await speaker(for: leader).nowPlaying()
+            guard !Task.isCancelled, leader.id == leaderID else { return false }
+            if let playing {
+                nowPlaying = playing
+                guard playing.source.lowercased().hasPrefix(address), playing.state != "PAUSED_PLAYBACK" else { return false }
+                if playing.state == "PLAYING" { return true }
+                stopped = playing.state == "STOPPED"
+            }
+            if playing?.state == "TRANSITIONING" { opening += pause } else { idle += pause }
         }
-        notice = "Sonos is not playing “\(station.title)”. Apple Music may have no station for this song."
+        if stopped { notice = "Sonos is not playing “\(station.title)”. Apple Music may have no station for this song." }
         return false
     }
 
