@@ -140,6 +140,16 @@ extension Speaker {
     }
 }
 
+/// Sonos would not open or play a station, as it will not play one Apple Music lacks. Other failures of starting a
+/// station, such as a group that changed, are not this.
+public struct StationRefused: LocalizedError {
+    public let errorDescription: String?
+
+    init(_ message: String) {
+        errorDescription = message
+    }
+}
+
 /// What a group's transport is set to, kept so that a trial can put it back.
 public struct TransportSource: Equatable, Sendable {
     public let uri: String
@@ -201,7 +211,8 @@ extension Speaker {
 
     /// Replaces what the group plays with an Apple Music station. Ask the group's coordinator.
     ///
-    /// Sonos accepts any station address and only refuses one that Apple Music lacks when asked to play it.
+    /// Sonos accepts any station address and only refuses one that Apple Music lacks when asked to play it. A refusal
+    /// throws `StationRefused`.
     /// The group's previous source is then put back where it was, and played again if it was playing, so the group is
     /// not left on a station that cannot play. Nothing is put back after other failures: the group may have
     /// changed by then, and setting a source on a speaker that joined another group would pull it out.
@@ -214,7 +225,7 @@ extension Speaker {
         do {
             _ = try await av("SetAVTransportURI", [("CurrentURI", resource.uri), ("CurrentURIMetaData", resource.metadata)])
         } catch let fault as SOAPFault {
-            throw SonosError("Sonos could not open “\(title)” (error \(fault.code)). Check that the station plays in the Sonos app.")
+            throw StationRefused("Sonos could not open “\(title)” (error \(fault.code)). Check that the station plays in the Sonos app.")
         }
         try await confirmPlaybackRooms(expectedRooms)
         do {
@@ -223,7 +234,7 @@ extension Speaker {
             if let previous, !previous.uri.isEmpty, (try? await restore(previous)) != nil, wasPlaying {
                 _ = try? await av("Play", [("Speed", "1")])
             }
-            throw SonosError("Sonos could not play “\(title)” (error \(fault.code)). Apple Music may not offer this station in your country, or the Apple Music account linked to Sonos cannot play it.")
+            throw StationRefused("Sonos could not play “\(title)” (error \(fault.code)). Apple Music may not offer this station in your country, or the Apple Music account linked to Sonos cannot play it.")
         }
     }
 

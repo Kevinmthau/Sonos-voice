@@ -16,6 +16,9 @@ final class FixtureHousehold {
     var unplayableSongs: Set<String> = []
     /// Station IDs Apple Music lacks. Sonos accepts their address and refuses to play them, as real speakers do.
     var missingStations: Set<String> = []
+    /// Station IDs Sonos accepts and then does not play. No real speaker was seen to do this: one refused a station
+    /// Apple Music lacks, and played every other. It is for what the app does with a station that is not heard.
+    var silentStations: Set<String> = []
     /// Player IDs of rooms that are off, which Sonos does not list. They stand alone.
     var hidden: Set<String> = []
     /// Player IDs of each group. The first one coordinates.
@@ -457,6 +460,10 @@ final class FixturePlayer {
             if lost != nil { losesPlayReplies!.count -= 1 }
             if lost?.lands == false { throw URLError(.networkConnectionLost) }
             if household.missingStations.contains(where: { source.contains("radio%3a\($0)?") }) { return Self.fault(701) }
+            if household.silentStations.contains(where: { source.contains("radio%3a\($0)?") }) {
+                log.append(action)
+                break
+            }
             state = "PLAYING"
             if source == queueURI {
                 let place = current, elapsed = played

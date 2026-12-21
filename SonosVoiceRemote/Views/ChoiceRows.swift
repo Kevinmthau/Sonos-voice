@@ -36,7 +36,7 @@ struct SongRows: View {
                 if let id = song.catalogID {
                     Section {
                         Button("Create Station", systemImage: "dot.radiowaves.left.and.right") {
-                            remote.playStation(ofSong: id, title: song.item.title)
+                            remote.playStation(ofSong: id, title: song.item.title, artist: song.artist)
                             if !remote.selection.isEmpty { close() }
                         }
                         Button(stationSaved ? "Remove Station from Music" : "Save Station to Music", systemImage: stationSaved ? "minus.circle" : "plus.circle") {

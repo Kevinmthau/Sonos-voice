@@ -7,6 +7,7 @@ struct SongChoice: Identifiable {
     let item: SavedItem
     /// Nil for a song the listener added from elsewhere, which Apple Music can make no station from.
     let catalogID: String?
+    let artist: String
     let artwork: Artwork?
     var id: String { item.id }
 
@@ -17,6 +18,7 @@ struct SongChoice: Identifiable {
         guard let item = Self.item(identifiers: ids, title: song.title, artist: song.artistName, artwork: MusicChoice.address(song.artwork)) else { return nil }
         self.item = item
         catalogID = PlaylistSongs.catalogID(among: ids)
+        artist = song.artistName
         artwork = song.artwork
     }
 
@@ -47,6 +49,41 @@ enum SongStation {
                          subtitle: artist.isEmpty ? "Station" : "Station · \(artist)", artwork: artwork)
     }
 
+    /// Apple Music could not be asked about a song: it gave this app no developer token, or could not be reached.
+    /// It has not said that the song or its station is gone.
+    struct Unanswered: LocalizedError {
+        /// The catalog ID of the song, which names its station.
+        let songID: String
+        /// The station as Apple Music described its song, when it got that far. Nothing confirms that it exists.
+        var station: SavedItem?
+        let cause: Error
+        var errorDescription: String? { cause.localizedDescription }
+    }
+
+    /// The station of a catalog song Apple Music could not be asked about, under the name it gives such stations.
+    /// Nothing confirms that it exists, so it is only for playing. A real speaker refuses a station Apple Music does not
+    /// have when asked to play it, and plays the station of any other ID, such as an album's: the ID must be a song's.
+    static func unconfirmed(songID: String, title: String, artist: String, artwork: URL? = nil) throws -> SavedItem {
+        try item(stationID: stationID(forSong: songID), songID: songID, name: title.isEmpty ? "" : "\(title) Station",
+                 artist: artist, artwork: artwork)
+    }
+
+    /// Apple Music saying that it has no such song or station is an answer, and is reported. Any other failure leaves
+    /// the question open: no developer token, one Apple Music rejects, too many requests, an outage, no network.
+    private static func unanswered(_ error: Error, songID: String, station: SavedItem? = nil) -> Error {
+        if error is CancellationError || (error as? MusicDataRequest.Error)?.status == 404 { return error }
+        return Unanswered(songID: songID, station: station, cause: error)
+    }
+
+    /// Apple Music can answer with the same song under another ID. The ID asked for is kept too, so the song's row shows
+    /// its station as saved.
+    private static func known(_ item: SavedItem, as asked: String) -> SavedItem {
+        guard !item.appleIDs.contains(asked) else { return item }
+        return SavedItem(id: item.id, kind: item.kind, appleIDs: item.appleIDs + [asked], title: item.title,
+                         subtitle: item.subtitle, artwork: item.artwork)
+    }
+
+    /// Throws `Unanswered` when Apple Music gives no answer about a song whose catalog ID is known.
     static func item(for song: AppleSongReference) async throws -> SavedItem {
         guard MusicAuthorization.currentStatus == .authorized else {
             throw SonosError("This iPhone has no access to Apple Music. Allow it in Settings, then try again.")
@@ -56,26 +93,31 @@ enum SongStation {
         case .catalog(let id): catalogID = id
         case .library(let id): catalogID = try await self.catalogID(ofLibrarySong: id)
         }
+        let asked = stationID(forSong: catalogID)
         var request = MusicCatalogResourceRequest<Song>(matching: \.id, equalTo: MusicItemID(catalogID))
         request.properties = [.station]
-        guard let found = try await request.response().items.first else {
+        let songs: MusicCatalogResourceResponse<Song>
+        do { songs = try await request.response() } catch { throw unanswered(error, songID: catalogID) }
+        guard let found = songs.items.first else {
             throw SonosError("Apple Music no longer has this song.")
         }
         let expected = stationID(forSong: found.id.rawValue)
         var station = found.station.flatMap { $0.id.rawValue == expected ? $0 : nil }
         if station == nil {
             // The song's station can be missing from the song itself, so ask for it by name.
-            station = try await MusicCatalogResourceRequest<Station>(matching: \.id, equalTo: MusicItemID(expected)).response().items.first
+            do {
+                station = try await MusicCatalogResourceRequest<Station>(matching: \.id, equalTo: MusicItemID(expected)).response().items.first
+            } catch {
+                // Apple Music did describe the song, so its station keeps the artist, the artwork and the ID asked for.
+                let described = try? unconfirmed(songID: found.id.rawValue, title: found.title, artist: found.artistName,
+                                                 artwork: MusicChoice.address(found.artwork))
+                throw unanswered(error, songID: found.id.rawValue, station: described.map { known($0, as: asked) })
+            }
         }
         guard let station else { throw SonosError("Apple Music has no station for “\(found.title)”.") }
         let item = try item(stationID: station.id.rawValue, songID: found.id.rawValue, name: station.name, artist: found.artistName,
                             artwork: MusicChoice.address(station.artwork) ?? MusicChoice.address(found.artwork))
-        // Apple Music can answer with the same song under another ID. Keep the ID asked for too, so the
-        // song's row shows its station as saved.
-        let asked = stationID(forSong: catalogID)
-        guard !item.appleIDs.contains(asked) else { return item }
-        return SavedItem(id: item.id, kind: item.kind, appleIDs: item.appleIDs + [asked], title: item.title,
-                         subtitle: item.subtitle, artwork: item.artwork)
+        return known(item, as: asked)
     }
 
     /// Sonos names a library song by its ID in the cloud library of the account linked to Sonos.
