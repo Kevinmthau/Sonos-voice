@@ -2288,6 +2288,83 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.creatingStation)
     }
 
+    func testAStationNobodyConfirmedIsNotKeptUnlessItIsHeard() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.silentStations = ["ra.268443131"]
+        let remote = remote(home)
+        remote.songStation = noAnswer
+        remote.stationPatience = .milliseconds(100)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+
+        // Sonos took the station and Play without a fault, and nothing plays.
+        XCTAssertEqual(home["Kitchen"].source, "x-sonosapi-radio:radio%3ara.268443131?sid=204&flags=8300")
+        XCTAssertEqual(remote.notice, "Sonos is not playing “Blue In Green Station”. Apple Music may have no station for this song.")
+        XCTAssertNil(remote.createdStation)
+        XCTAssertNil(remote.stationToSave)
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.creatingStation)
+    }
+
+    func testAStationAppleMusicConfirmedIsKeptWithoutWaitingToHearIt() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.silentStations = ["ra.268443131"]
+        let remote = remote(home)
+        remote.songStation = stationLookup(SongLookups())
+        remote.stationPatience = .milliseconds(100)
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+        XCTAssertNil(remote.notice)
+        XCTAssertEqual(remote.createdStation, songStation)
+    }
+
+    func testTheSavedStationIsPlayedWhenAppleMusicGivesNoAnswer() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        // Apple Music once answered for song 268443131 with the same song under another ID. Sonos has no station by the old one.
+        home.missingStations = ["ra.268443131"]
+        let kept = SavedItem(id: "ra.300865222", kind: .station, appleIDs: ["ra.300865222", "ra.268443131"], title: "Blue In Green Station",
+                             subtitle: "Station · Miles Davis", artwork: URL(string: "https://example.com/a.jpg"))
+        let remote = remote(home)
+        remote.toggleSaved(kept)
+        remote.songStation = noAnswer
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.playStation(ofSong: "268443131", title: "Blue In Green", artist: "Miles Davis")
+        await remote.finishStarting()
+
+        XCTAssertEqual(home["Kitchen"].source, "x-sonosapi-radio:radio%3ara.300865222?sid=204&flags=8300")
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertNil(remote.notice)
+        XCTAssertEqual(remote.saved, [kept])
+        XCTAssertNil(remote.stationToSave)
+    }
+
+    func testWhatAppleMusicSaidAboutTheSongIsKeptWhenItStopsAnswering() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        // Apple Music described the song, under another ID than the one asked for, and then gave no answer about its station.
+        let described = SavedItem(id: "ra.300865222", kind: .station, appleIDs: ["ra.300865222", "ra.268443131"], title: "Blue In Green Station",
+                                  subtitle: "Station · Miles Davis", artwork: URL(string: "https://example.com/a.jpg"))
+        let remote = remote(home)
+        remote.songStation = { _ in
+            throw SongStation.Unanswered(songID: "300865222", station: described, cause: URLError(.timedOut))
+        }
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.playStation(ofSong: "268443131", title: "Blue in Green (Remastered)")
+        await remote.finishStarting()
+
+        XCTAssertEqual(home["Kitchen"].source, "x-sonosapi-radio:radio%3ara.300865222?sid=204&flags=8300")
+        XCTAssertNil(remote.notice)
+        XCTAssertEqual(remote.createdStation, described)
+        remote.toggleSaved(described)
+        // The row of the song asked for shows its station as saved.
+        XCTAssertTrue(remote.isStationSaved(ofSong: "268443131"))
+    }
+
     func testCreateStationFromTheSongPlayingNowWhenAppleMusicGivesNoAnswer() async {
         let home = FixtureHousehold([["Kitchen"]])
         let kitchen = home["Kitchen"]

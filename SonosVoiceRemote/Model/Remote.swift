@@ -62,6 +62,8 @@ final class Remote {
     @ObservationIgnored private let lists: SongLists
     /// Finds the station Apple Music makes from a song.
     @ObservationIgnored var songStation: @Sendable (AppleSongReference) async throws -> SavedItem = { try await SongStation.item(for: $0) }
+    /// How long a station Apple Music did not confirm may take to be heard. A real speaker took 1.3 seconds.
+    @ObservationIgnored var stationPatience: Duration = .seconds(6)
     /// The coordinator of the chosen rooms' group.
     @ObservationIgnored private var leaderID: String?
     /// A room that was to stay when the leader was asked to leave. Until Sonos says whether the leader did, the music is in this
@@ -774,15 +776,16 @@ final class Remote {
     }
 
     /// Whether the station made from this catalog song is saved.
-    func isStationSaved(ofSong catalogID: String) -> Bool {
+    func isStationSaved(ofSong catalogID: String) -> Bool { savedStation(ofSong: catalogID) != nil }
+
+    private func savedStation(ofSong catalogID: String) -> SavedItem? {
         let id = SongStation.stationID(forSong: catalogID)
-        return saved.contains { $0.appleIDs.contains(id) }
+        return saved.first { $0.appleIDs.contains(id) }
     }
 
     /// Saves, or removes, the station made from a catalog song, without playing it.
     func toggleStation(ofSong catalogID: String) async {
-        let id = SongStation.stationID(forSong: catalogID)
-        if let existing = saved.first(where: { $0.appleIDs.contains(id) }) {
+        if let existing = savedStation(ofSong: catalogID) {
             toggleSaved(existing)
             return
         }
@@ -856,8 +859,11 @@ final class Remote {
     }
 
     /// The station is found first, then started on the rooms chosen at the tap, through the same checks as saved music.
-    /// Changing rooms while the station is being found cancels it. When Apple Music gives no answer about a catalog song,
-    /// Sonos is asked for the station by the ID that follows from the song's, under the song's name.
+    /// Changing rooms while the station is being found cancels it.
+    ///
+    /// When Apple Music gives no answer about a catalog song, the station is the saved one, which Apple Music confirmed
+    /// once, or else the one the song's ID names, under the song's name. That one is a guess, so it counts as made only
+    /// once the rooms are heard playing it.
     private func playStation(title: String, artist: String, song: @escaping () async throws -> AppleSongReference) {
         guard !selection.isEmpty else {
             notice = "Choose a room to play in first."
@@ -873,11 +879,18 @@ final class Remote {
         creatingStation = title
         playTask = Task { [weak self] in
             let item: SavedItem
+            var guessed = false
             do {
                 do {
                     item = try await resolve(song())
                 } catch let lookup as SongStation.Unanswered {
-                    item = try SongStation.unconfirmed(songID: lookup.songID, title: title, artist: artist)
+                    guard let self else { return }
+                    if let kept = self.savedStation(ofSong: lookup.songID) {
+                        item = kept
+                    } else {
+                        item = try lookup.station ?? SongStation.unconfirmed(songID: lookup.songID, title: title, artist: artist)
+                        guessed = true
+                    }
                 }
             } catch {
                 guard let self, !Task.isCancelled, self.starting == pending else { return }
@@ -889,14 +902,34 @@ final class Remote {
             }
             guard let self, !Task.isCancelled, self.starting == pending else { return }
             self.starting = item.id
-            let started = await self.start(item, target: target)
+            var made = await self.start(item, target: target)
+            if made, guessed { made = await self.hears(item) }
             guard self.starting == item.id, !Task.isCancelled else { return }
-            if started { self.createdStation = item }
+            if made { self.createdStation = item }
             self.starting = nil
             self.loading = nil
             self.creatingStation = nil
             self.finishBackgroundTime()
         }
+    }
+
+    /// Whether the rooms play this station before `stationPatience` is over, and tells the listener when they do not.
+    /// After it accepts a station, a real speaker says TRANSITIONING for a second or so, then PLAYING.
+    private func hears(_ station: SavedItem) async -> Bool {
+        let address = "x-sonosapi-radio:radio%3a\(station.id.lowercased())?"
+        let pause = Duration.milliseconds(400)
+        var waited = Duration.zero
+        while true {
+            // Other music there by now is someone's choice, and nothing to report.
+            guard !Task.isCancelled, let playing = nowPlaying, playing.source.lowercased().hasPrefix(address) else { return false }
+            if playing.state == "PLAYING" { return true }
+            guard waited < stationPatience else { break }
+            try? await Task.sleep(for: pause)
+            waited += pause
+            await refreshPlayback()
+        }
+        notice = "Sonos is not playing “\(station.title)”. Apple Music may have no station for this song."
+        return false
     }
 
     /// Returns once the item last asked for has started, with all of its songs, or failed.
