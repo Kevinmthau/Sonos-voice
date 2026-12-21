@@ -17,7 +17,7 @@ final class FixtureHousehold {
     /// Station IDs Apple Music lacks. Sonos accepts their address and refuses to play them, as real speakers do.
     var missingStations: Set<String> = []
     /// Station IDs Sonos accepts and then does not play. No real speaker was seen to do this: one refused a station
-    /// Apple Music lacks, and played every other. It is for the check that a station nobody confirmed is heard.
+    /// Apple Music lacks, and played every other. It is for what the app does with a station that is not heard.
     var silentStations: Set<String> = []
     /// Player IDs of rooms that are off, which Sonos does not list. They stand alone.
     var hidden: Set<String> = []

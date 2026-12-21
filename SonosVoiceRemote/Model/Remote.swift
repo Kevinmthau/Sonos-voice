@@ -29,6 +29,8 @@ final class Remote {
     private(set) var creatingStation: String?
     /// The station last made from a song and played, so it can be saved.
     private(set) var createdStation: SavedItem?
+    /// Whether that station is a guess that no reading of the speakers has shown playing yet.
+    private var createdStationIsUnheard = false
     /// A message for the listener, shown as an alert.
     var notice: String?
     /// An address to find the speakers by when the network search finds none. Empty when the listener entered none.
@@ -62,9 +64,6 @@ final class Remote {
     @ObservationIgnored private let lists: SongLists
     /// Finds the station Apple Music makes from a song.
     @ObservationIgnored var songStation: @Sendable (AppleSongReference) async throws -> SavedItem = { try await SongStation.item(for: $0) }
-    /// How long a station Apple Music did not confirm may stay stopped before it is reported. A real speaker played
-    /// one 1.3 seconds after it was asked.
-    @ObservationIgnored var stationPatience: Duration = .seconds(6)
     /// The coordinator of the chosen rooms' group.
     @ObservationIgnored private var leaderID: String?
     /// A room that was to stay when the leader was asked to leave. Until Sonos says whether the leader did, the music is in this
@@ -455,7 +454,10 @@ final class Remote {
         for (id, level) in levels where (volumeHold[id] ?? .distantPast) < now { volumes[id] = level }
         let (current, combined) = await (playing, together)
         guard !Task.isCancelled, leader.id == leaderID else { return }
-        if let current { nowPlaying = current }
+        if let current {
+            nowPlaying = current
+            if createdStationIsUnheard, let station = createdStation, Self.isHeard(station, in: current) { createdStationIsUnheard = false }
+        }
         if (volumeHold[Key.groupVolume] ?? .distantPast) < now { groupVolume = combined }
     }
 
@@ -798,12 +800,21 @@ final class Remote {
         }
     }
 
-    /// The station made from a song that is playing now and is not saved yet.
+    /// The station made from a song that is playing now and is not saved yet. A station Apple Music did not confirm is
+    /// offered once a reading of the speakers has shown it playing, as nothing else says that it exists.
     var stationToSave: SavedItem? {
-        guard let station = createdStation, !isSaved(station),
-              let source = nowPlaying?.source.lowercased(),
-              source.hasPrefix("x-sonosapi-radio:radio%3a\(station.id.lowercased())?") else { return nil }
+        guard let station = createdStation, !createdStationIsUnheard, !isSaved(station),
+              let playing = nowPlaying, Self.isSource(station, of: playing) else { return nil }
         return station
+    }
+
+    private static func isSource(_ station: SavedItem, of playing: NowPlaying) -> Bool {
+        playing.source.lowercased().hasPrefix("x-sonosapi-radio:radio%3a\(station.id.lowercased())?")
+    }
+
+    /// After it accepts a station, a real speaker says TRANSITIONING for a second or so, then PLAYING.
+    private static func isHeard(_ station: SavedItem, in playing: NowPlaying) -> Bool {
+        playing.state == "PLAYING" && isSource(station, of: playing)
     }
 
     func removeSaved(at offsets: IndexSet) {
@@ -863,8 +874,8 @@ final class Remote {
     /// Changing rooms while the station is being found cancels it.
     ///
     /// When Apple Music gives no answer about a catalog song, the station is the saved one, which Apple Music confirmed
-    /// once, or else the one the song's ID names, under the song's name. That one is a guess, so it counts as made only
-    /// once the rooms are heard playing it.
+    /// once, or else the one the song's ID names, under the song's name. That one is a guess. Sonos refuses a station
+    /// Apple Music lacks, and `stationToSave` offers a guess only once it was heard.
     private func playStation(title: String, artist: String, song: @escaping () async throws -> AppleSongReference) {
         guard !selection.isEmpty else {
             notice = "Choose a room to play in first."
@@ -903,43 +914,18 @@ final class Remote {
             }
             guard let self, !Task.isCancelled, self.starting == pending else { return }
             self.starting = item.id
-            var made = await self.start(item, target: target)
-            if made, guessed { made = await self.hears(item) }
+            let started = await self.start(item, target: target)
             guard self.starting == item.id, !Task.isCancelled else { return }
-            if made { self.createdStation = item }
+            if started {
+                self.createdStation = item
+                // The reading `start` ends with may already show it playing. Later readings look again.
+                self.createdStationIsUnheard = guessed && self.nowPlaying.map { Self.isHeard(item, in: $0) } != true
+            }
             self.starting = nil
             self.loading = nil
             self.creatingStation = nil
             self.finishBackgroundTime()
         }
-    }
-
-    /// Whether the rooms are heard playing this station. Tells the listener when it has stopped instead.
-    ///
-    /// The speaker that leads the rooms is read for this, as `nowPlaying` keeps what it had when a reading fails. After it
-    /// accepts a station, a real speaker says TRANSITIONING for a second or so, then PLAYING. A station still stopped when
-    /// `stationPatience` is over is reported. A failed reading says nothing. A station the speaker is still getting is
-    /// waited for ten times as long, and not reported. Other music, or a pause, is someone's choice.
-    private func hears(_ station: SavedItem) async -> Bool {
-        let address = "x-sonosapi-radio:radio%3a\(station.id.lowercased())?"
-        let pause = Duration.milliseconds(400)
-        var idle = Duration.zero, opening = Duration.zero
-        var stopped = false
-        while idle <= stationPatience, opening <= stationPatience * 10 {
-            if idle + opening > .zero { try? await Task.sleep(for: pause) }
-            guard !Task.isCancelled, let leader else { return false }
-            let playing = try? await speaker(for: leader).nowPlaying()
-            guard !Task.isCancelled, leader.id == leaderID else { return false }
-            if let playing {
-                nowPlaying = playing
-                guard playing.source.lowercased().hasPrefix(address), playing.state != "PAUSED_PLAYBACK" else { return false }
-                if playing.state == "PLAYING" { return true }
-                stopped = playing.state == "STOPPED"
-            }
-            if playing?.state == "TRANSITIONING" { opening += pause } else { idle += pause }
-        }
-        if stopped { notice = "Sonos is not playing “\(station.title)”. Apple Music may have no station for this song." }
-        return false
     }
 
     /// Returns once the item last asked for has started, with all of its songs, or failed.
