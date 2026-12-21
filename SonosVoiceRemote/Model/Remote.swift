@@ -891,7 +891,8 @@ final class Remote {
         creatingStation = title
         playTask = Task { [weak self] in
             let item: SavedItem
-            var guessed = false
+            // Why Apple Music could not be asked, when the station is a guess.
+            var unasked: String?
             do {
                 do {
                     item = try await resolve(song())
@@ -901,7 +902,7 @@ final class Remote {
                         item = kept
                     } else {
                         item = try lookup.station ?? SongStation.unconfirmed(songID: lookup.songID, title: title, artist: artist)
-                        guessed = true
+                        unasked = lookup.cause.localizedDescription
                     }
                 }
             } catch {
@@ -914,12 +915,12 @@ final class Remote {
             }
             guard let self, !Task.isCancelled, self.starting == pending else { return }
             self.starting = item.id
-            let started = await self.start(item, target: target)
+            let started = await self.start(item, target: target, unasked: unasked)
             guard self.starting == item.id, !Task.isCancelled else { return }
             if started {
                 self.createdStation = item
                 // The reading `start` ends with may already show it playing. Later readings look again.
-                self.createdStationIsUnheard = guessed && self.nowPlaying.map { Self.isHeard(item, in: $0) } != true
+                self.createdStationIsUnheard = unasked != nil && self.nowPlaying.map { Self.isHeard(item, in: $0) } != true
             }
             self.starting = nil
             self.loading = nil
@@ -931,9 +932,10 @@ final class Remote {
     /// Returns once the item last asked for has started, with all of its songs, or failed.
     func finishStarting() async { await playTask?.value }
 
-    /// Reports whether the item started.
+    /// Reports whether the item started. `unasked` is why Apple Music could not be asked about the song of a station that
+    /// is a guess. It is told along with a refusal by Sonos, which alone would blame the country or the account.
     @discardableResult
-    private func start(_ item: SavedItem, order: PlaylistOrder = .original, target: Set<String>) async -> Bool {
+    private func start(_ item: SavedItem, order: PlaylistOrder = .original, target: Set<String>, unasked: String? = nil) async -> Bool {
         guard !Task.isCancelled, selection == target else { return false }
         if leaderID == nil && !roomsBusy { needsRegroup = true }
         guard await settle(), !Task.isCancelled, selection == target, let leader else { return false }
@@ -968,6 +970,10 @@ final class Remote {
             // Someone has put other music in the queue, unless the listener has just unchecked the room that leads the
             // group: its queue empties as it leaves, which can show before the new group does.
             if !Task.isCancelled, roomsBusy, !selection.contains(leader.id) { sayTheRestWasNotAdded(item) }
+            return false
+        } catch let refusal as StationRefused {
+            let guess = unasked.map { " Apple Music could not be asked about this song (\($0)), so the station was a guess." } ?? ""
+            if !Task.isCancelled { notice = refusal.localizedDescription + guess }
             return false
         } catch {
             if !Task.isCancelled { notice = error.localizedDescription }

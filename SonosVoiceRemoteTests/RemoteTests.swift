@@ -2217,7 +2217,8 @@ final class RemoteTests: XCTestCase {
         remote.playStation(ofSong: "268443131", title: "Blue In Green")
         await remote.finishStarting()
 
-        XCTAssertTrue(remote.notice?.hasPrefix("Sonos could not play “Blue In Green Station” (error 701).") == true, remote.notice ?? "")
+        XCTAssertEqual(remote.notice, "Sonos could not play “Blue In Green Station” (error 701). Apple Music may not offer this station in your "
+                       + "country, or the Apple Music account linked to Sonos cannot play it.")
         XCTAssertEqual(home["Kitchen"].source, home["Kitchen"].queueURI)
         XCTAssertNil(remote.createdStation)
         XCTAssertNil(remote.stationToSave)
@@ -2281,7 +2282,10 @@ final class RemoteTests: XCTestCase {
         remote.playStation(ofSong: "268443131", title: "Blue In Green")
         await remote.finishStarting()
 
-        XCTAssertTrue(remote.notice?.hasPrefix("Sonos could not play “Blue In Green Station” (error 701).") == true, remote.notice ?? "")
+        // The refusal alone would blame the country or the account. Why the station was a guess is told too.
+        XCTAssertEqual(remote.notice, "Sonos could not play “Blue In Green Station” (error 701). Apple Music may not offer this station in your "
+                       + "country, or the Apple Music account linked to Sonos cannot play it. Apple Music could not be asked about this song "
+                       + "(Failed to request developer token), so the station was a guess.")
         XCTAssertEqual(home["Kitchen"].source, home["Kitchen"].queueURI)
         XCTAssertNil(remote.createdStation)
         XCTAssertNil(remote.stationToSave)
@@ -2475,6 +2479,28 @@ final class RemoteTests: XCTestCase {
         remote.toggleSaved(described)
         // The row of the song asked for shows its station as saved.
         XCTAssertTrue(remote.isStationSaved(ofSong: "268443131"))
+    }
+
+    func testAGuessedStationThatFailsForAnotherReasonSaysNothingOfTheGuess() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        let remote = remote(home)
+        await remote.refresh()
+        let kitchen = room("Kitchen", remote)
+        let office = room("Office", remote)
+        remote.toggle(kitchen)
+        await remote.settle()
+        let session = home.session()
+        let lookup = noAnswer
+        remote.songStation = { song in
+            try await Speaker.connect(office.location, session: session).join(coordinator: kitchen)
+            return try await lookup(song)
+        }
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        await remote.finishStarting()
+
+        XCTAssertEqual(remote.notice, "The Sonos group changed. Check the rooms and try again.")
+        XCTAssertFalse(home["Kitchen"].log.contains("Play"))
+        XCTAssertNil(remote.createdStation)
     }
 
     func testCreateStationFromTheSongPlayingNowWhenAppleMusicGivesNoAnswer() async {
