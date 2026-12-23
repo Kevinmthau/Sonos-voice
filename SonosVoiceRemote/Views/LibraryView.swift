@@ -4,12 +4,14 @@ import SwiftUI
 struct LibraryView: View {
     @State private var library: LibraryMusic
     @State private var query: String
+    private let createCustomStation: (SongChoice) -> Void
     private let close: () -> Void
 
     /// `query` is what to look for at first. `close` closes the Add Music sheet.
-    init(_ kind: LibraryMusic.Kind, matching query: String = "", close: @escaping () -> Void) {
+    init(_ kind: LibraryMusic.Kind, matching query: String = "", createCustomStation: @escaping (SongChoice) -> Void, close: @escaping () -> Void) {
         _library = State(initialValue: LibraryMusic(kind))
         _query = State(initialValue: query)
+        self.createCustomStation = createCustomStation
         self.close = close
     }
 
@@ -20,7 +22,7 @@ struct LibraryView: View {
         List {
             if let problem = library.problem { retry(problem) { await library.load(matching: query) } }
             ChoiceRows(choices: library.items.albums)
-            SongRows(songs: library.items.songs, close: close)
+            SongRows(songs: library.items.songs, createCustomStation: createCustomStation, close: close)
             if let problem = library.pageProblem {
                 retry(problem) { await library.loadMore() }
             } else if !library.isComplete, library.problem == nil || library.items.count > 0 {

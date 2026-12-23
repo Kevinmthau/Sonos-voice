@@ -20,6 +20,9 @@ final class Remote {
     private(set) var nowPlaying: NowPlaying?
     private(set) var presets: [Preset]
     private(set) var saved: [SavedItem]
+    let stations: StationPlayback
+    var stationToEdit: CustomStation?
+    @ObservationIgnored private var inBackground = false
     /// The saved item being started, and how many of its songs are in their place once it plays.
     private(set) var starting: SavedItem.ID?
     private(set) var loading: String?
@@ -135,6 +138,7 @@ final class Remote {
     init(defaults: UserDefaults = .standard, session: URLSession = LocalHTTP.session, lists: SongLists = SongLists(), live: Bool = true,
          discover: ((URL?) async throws -> [[RoomGroup]])? = nil) {
         self.defaults = defaults
+        stations = StationPlayback(defaults: defaults)
         self.session = session
         self.lists = lists
         self.live = live
@@ -185,8 +189,10 @@ final class Remote {
 
     /// Keeps the screen current while the app is in front.
     func activate() {
+        inBackground = false
         endBackgroundTime()
         guard live, polling == nil else { return }
+        stations.history.prune(at: stations.now())
         readSongs()
         // A reading begun before the app left the screen may be waiting for an answer that was lost.
         reading?.cancel()
@@ -200,12 +206,16 @@ final class Remote {
     }
 
     func deactivate() {
+        inBackground = true
         polling?.cancel()
         polling = nil
         // Songs may still be on their way to the speaker, or cleared rooms still playing. iOS lets the app go on for half a
         // minute or so.
         guard live, starting != nil || roomsBusy, backgroundTime == .invalid else { return }
-        backgroundTime = UIApplication.shared.beginBackgroundTask(withName: "Finishing with the speakers") { [weak self] in self?.endBackgroundTime() }
+        backgroundTime = UIApplication.shared.beginBackgroundTask(withName: "Finishing with the speakers") { [weak self] in
+            if self?.stations.busy == true { self?.stopLoading(quietly: true) }
+            self?.endBackgroundTime()
+        }
     }
 
     /// Gives the time back once there is nothing left to do with it.
@@ -399,6 +409,7 @@ final class Remote {
         rooms = found.flatMap(\.rooms).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         // While the listener's own choice is being applied, the speakers do not yet show it.
         guard current, !roomsBusy else { return }
+        let previous = selection, coordinator = leaderID
         func group(of rooms: Set<String>) -> RoomGroup? { found.first { $0.members.contains { rooms.contains($0.id) } } }
         let group = (heirID == nil ? nil : group(of: together)) ?? leaderID.flatMap { group(of: [$0]) }
         heirID = nil
@@ -412,6 +423,7 @@ final class Remote {
             selection.formIntersection(rooms.map(\.id))
             together = []
         }
+        if previous != selection || coordinator != leaderID { leaveCustomStation() }
         controlled = selection
         trail = selection
         unchecked = []
@@ -459,6 +471,11 @@ final class Remote {
             if createdStationIsUnheard, let station = createdStation, Self.isHeard(station, in: current) { createdStationIsUnheard = false }
         }
         if (volumeHold[Key.groupVolume] ?? .distantPast) < now { groupVolume = combined }
+        guard let current, !roomsBusy, selection == Set(chosen.map(\.id)) else { return }
+        let refill = await stations.reconcile(current, on: coordinator, rooms: selection, allowRefill: !inBackground && starting == nil)
+        if let refill, !Task.isCancelled, !inBackground, starting == nil, !roomsBusy, leader.id == leaderID {
+            startCustomStation(refill, action: .refill)
+        }
     }
 
     // MARK: Rooms
@@ -515,6 +532,7 @@ final class Remote {
 
     /// Waits a moment for further taps, then groups the chosen rooms.
     private func roomsChanged(after delay: Duration) {
+        leaveCustomStation()
         guard live else { return }
         // A pending play belongs to the selection at the tap, even if the listener changes back.
         // Once the first batch is playing, regroup() handles any coordinator handoff.
@@ -836,6 +854,7 @@ final class Remote {
             notice = "Choose a room to play in first."
             return
         }
+        leaveCustomStation()
         playTask?.cancel()
         let target = selection
         loadingOn = nil
@@ -881,6 +900,7 @@ final class Remote {
             notice = "Choose a room to play in first."
             return
         }
+        leaveCustomStation()
         playTask?.cancel()
         let target = selection
         let pending = "station-of:" + UUID().uuidString
@@ -991,6 +1011,7 @@ final class Remote {
     private func stopLoading(quietly: Bool = false) {
         guard let task = playTask else { return }
         task.cancel()
+        if stations.busy { stations.cancel(forgetQueue: false) }
         playTask = nil
         loadingOn = nil
         if !quietly, let item = saved.first(where: { $0.id == starting }) { sayTheRestWasNotAdded(item) }
@@ -1025,7 +1046,8 @@ final class Remote {
     func togglePlayback() {
         guard let playing = nowPlaying else { return }
         nowPlaying = NowPlaying(state: playing.isPlaying ? "PAUSED_PLAYBACK" : "PLAYING", source: playing.source,
-                                title: playing.title, artist: playing.artist, artwork: playing.artwork, track: playing.track)
+                                title: playing.title, artist: playing.artist, artwork: playing.artwork, track: playing.track,
+                                queueIndex: playing.queueIndex, elapsed: playing.elapsed)
         send(playing.isPlaying ? .pause : .play)
     }
 
@@ -1131,8 +1153,143 @@ extension Remote {
         ]
         remote.nowPlaying = NowPlaying(state: "PLAYING", source: "x-rincon-queue:RINCON_SAMPLE2#0", title: "Blue in Green", artist: "Miles Davis", artwork: nil,
                                        track: "x-sonos-http:song%3a268443131.mp4?sid=204&flags=8232")
+        remote.saveCustomStation(CustomStation(name: "Late Night Jazz", seeds: [
+            StationSeed(kind: .song, catalogID: "268443131", title: "Blue in Green", artist: "Miles Davis")
+        ]))
         remote.phase = .ready
         return remote
     }
 }
 #endif
+
+extension Remote {
+    var isSample: Bool { !live }
+    var customStations: [CustomStation] { stations.saved }
+    var customProgress: String? { stations.progress }
+    var endedStation: CustomStation? { stations.ended }
+    var activeStationName: String? { stations.activeName }
+    var feedbackAvailable: Bool { stations.feedbackMatches(nowPlaying) }
+    var currentFeedback: StationFeedback? { feedbackAvailable ? stations.feedback : nil }
+    var canUndoFeedback: Bool { stations.undoTitle != nil }
+    var undoFeedbackTitle: String? { stations.undoTitle }
+
+    func saveCustomStation(_ station: CustomStation) { stations.save(station) }
+    func deleteCustomStation(_ station: CustomStation) {
+        if starting == station.id.uuidString || stations.owns(station) { leaveCustomStation() }
+        stations.delete(station)
+    }
+
+    func clearStationHistory() { stations.history.clear() }
+    func undoFeedback() { stations.undoFeedback() }
+
+    func giveFeedback(_ feedback: StationFeedback, for displayed: NowPlaying? = nil) {
+        guard live, !roomsBusy, let reading = nowPlaying, let leader,
+              let speaker = speakers[leader.id + leader.location.absoluteString] else { return }
+        if let displayed {
+            guard displayed.source == reading.source, displayed.track == reading.track,
+                  displayed.queueIndex == reading.queueIndex else { return }
+        }
+        stations.rate(feedback, for: reading, on: speaker) { [weak self] in await self?.refreshPlayback() }
+    }
+
+    func customStationOfCurrentSong() async -> CustomStation? {
+        guard let playing = nowPlaying, let leader else { return nil }
+        if !live, case .catalog(let id) = playing.appleSong {
+            return draft(id, title: playing.title, artist: playing.artist)
+        }
+        do {
+            guard let reference = try await speaker(for: leader).appleSong(trackURI: playing.track) else {
+                throw SonosError("The song playing now is not from Apple Music.")
+            }
+            if case .catalog(let id) = reference { return draft(id, title: playing.title, artist: playing.artist) }
+            let song = try await stations.resolve(reference)
+            return draft(song.id, title: song.title, artist: song.artist)
+        } catch {
+            if !Task.isCancelled { notice = error.localizedDescription }
+            return nil
+        }
+    }
+
+    func customStationOfLibrarySong(_ song: SongChoice) async -> CustomStation? {
+        if let id = song.catalogID { return draft(id, title: song.item.title, artist: song.artist) }
+        do {
+            let found = try await stations.resolve(.library(song.item.id))
+            return draft(found.id, title: found.title, artist: found.artist)
+        } catch {
+            if !Task.isCancelled { notice = error.localizedDescription }
+            return nil
+        }
+    }
+
+    private func draft(_ id: String, title: String, artist: String) -> CustomStation {
+        let seed = StationSeed(kind: .song, catalogID: id, title: title, artist: artist)
+        return CustomStation(name: title.isEmpty ? "Custom Station" : "\(title) Mix", seeds: [seed])
+    }
+
+    private func leaveCustomStation() {
+        if stations.busy { stopLoading(quietly: true) }
+        stations.cancel(forgetQueue: true)
+        stationToEdit = nil
+    }
+
+    func playCustomStation(_ station: CustomStation) { startCustomStation(station, action: .start) }
+
+    func continueCustomStation() {
+        guard let endedStation, starting == nil else { return }
+        startCustomStation(endedStation, action: .resumeEnded)
+    }
+
+    private func startCustomStation(_ station: CustomStation, action: StationPlayback.Action) {
+        guard !selection.isEmpty else { notice = "Choose a room to play in first."; return }
+        guard !station.seeds.isEmpty else { notice = "Add a song or artist to this station first."; return }
+        guard live else { return }
+        playTask?.cancel()
+        let target = selection
+        stationToEdit = nil
+        starting = station.id.uuidString
+        loading = nil
+        loadingOn = nil
+        creatingStation = nil
+        stations.begin(action)
+        playTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            defer {
+                if !Task.isCancelled {
+                    self.stations.finish()
+                    self.starting = nil
+                    self.loadingOn = nil
+                    self.finishBackgroundTime()
+                }
+            }
+            if action == .start, self.leaderID == nil && !self.roomsBusy { self.needsRegroup = true }
+            guard await self.settle(), !Task.isCancelled, self.selection == target, let leader = self.leader else { return }
+            do {
+                let speaker = try await self.speaker(for: leader)
+                guard !Task.isCancelled, !self.roomsBusy, self.selection == target, self.leaderID == speaker.id else { return }
+                self.loadingOn = speaker.id
+                let message = try await self.stations.load(station, on: speaker, rooms: target, action: action,
+                                                           savedMusic: self.saved, lists: self.lists) { [weak self] in
+                    Task { await self?.refreshPlayback() }
+                }
+                guard !Task.isCancelled else { return }
+                if let message {
+                    self.notice = message
+                    self.stationToEdit = station
+                }
+            } catch is CancellationError {
+                guard !Task.isCancelled else { return }
+                self.stations.cancel(forgetQueue: true)
+                self.notice = "The rooms, source or queue changed. The station stopped adding songs."
+            } catch is StationEnded {
+                // The next reading offers Continue. The speaker decides when to stop.
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.notice = error.localizedDescription
+                self.stationToEdit = station
+            }
+            guard !Task.isCancelled else { return }
+            self.stations.finish()
+            await self.refreshPlayback()
+        }
+    }
+}

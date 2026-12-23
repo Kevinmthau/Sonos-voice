@@ -58,6 +58,7 @@ final class MusicBrowser {
     private(set) var found: [MusicChoice] = []
     private(set) var foundAlbums: [MusicChoice] = []
     private(set) var foundSongs: [SongChoice] = []
+    private(set) var foundArtists: [Artist] = []
     private(set) var loading = false
     @ObservationIgnored private var reading: Task<Void, Never>?
     private(set) var searching = false
@@ -66,8 +67,12 @@ final class MusicBrowser {
     private(set) var searchProblem: String?
 
     func connect() async {
-        authorization = await MusicAuthorization.request()
+        await authorize()
         await load()
+    }
+
+    func authorize() async {
+        authorization = await MusicAuthorization.request()
     }
 
     /// Loads the listener's own music, or waits for the loading under way. It goes on when the view that asked for it is
@@ -102,7 +107,8 @@ final class MusicBrowser {
         if let songs = await songs { recentSongs = songs }
     }
 
-    func search(_ text: String) async {
+    /// When adding to a custom station, search only songs and catalog artists.
+    func search(_ text: String, forStation: Bool = false) async {
         let term = text.trimmingCharacters(in: .whitespaces)
         guard authorization == .authorized, !term.isEmpty else {
             ownAlbums = LibraryMusic.Page()
@@ -110,43 +116,48 @@ final class MusicBrowser {
             found = []
             foundAlbums = []
             foundSongs = []
+            foundArtists = []
             searchProblem = nil
             searching = false
             return
         }
-        async let own: Void = searchLibrary(term)
-        await searchCatalog(term)
+        async let own: Void = searchLibrary(term, songsOnly: forStation)
+        await searchCatalog(term, forStation: forStation)
         await own
     }
 
     /// How many albums and songs of the library a search lists. `LibraryView` has the rest.
     static let ownMatchLimit = 5
 
-    private func searchLibrary(_ term: String) async {
+    private func searchLibrary(_ term: String, songsOnly: Bool) async {
         // One more than is listed tells whether there are others. Without an answer, the catalog still has its matches.
-        async let albums = try? LibraryMusic.page(.albums, matching: term, limit: Self.ownMatchLimit + 1)
+        async let albums = songsOnly ? nil : try? LibraryMusic.page(.albums, matching: term, limit: Self.ownMatchLimit + 1)
         async let songs = try? LibraryMusic.page(.songs, matching: term, limit: Self.ownMatchLimit + 1)
         let found = await (albums ?? LibraryMusic.Page(), songs ?? LibraryMusic.Page())
         if !Task.isCancelled { (ownAlbums, ownSongs) = found }
     }
 
-    private func searchCatalog(_ term: String) async {
+    private func searchCatalog(_ term: String, forStation: Bool) async {
         searching = true
         defer { if !Task.isCancelled { searching = false } }
         do {
-            var request = MusicCatalogSearchRequest(term: term, types: [Playlist.self, Station.self, Album.self, Song.self])
+            let types: [any MusicCatalogSearchable.Type] = forStation
+                ? [Song.self, Artist.self] : [Playlist.self, Station.self, Album.self, Song.self]
+            var request = MusicCatalogSearchRequest(term: term, types: types)
             request.limit = 15
             let response = try await request.response()
             guard !Task.isCancelled else { return }
             found = response.stations.compactMap(MusicChoice.init) + response.playlists.compactMap { MusicChoice($0) }
             foundAlbums = response.albums.compactMap { MusicChoice($0) }
             foundSongs = response.songs.compactMap { SongChoice($0) }
+            foundArtists = Array(response.artists)
             searchProblem = nil
         } catch {
             guard !Task.isCancelled else { return }
             found = []
             foundAlbums = []
             foundSongs = []
+            foundArtists = []
             searchProblem = "Apple Music search is not available right now. \(error.localizedDescription)"
         }
     }

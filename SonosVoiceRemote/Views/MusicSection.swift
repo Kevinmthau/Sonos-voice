@@ -6,12 +6,17 @@ struct MusicSection: View {
     @Environment(Remote.self) private var remote
     @Environment(\.editMode) private var editMode
     @Binding var addingMusic: Bool
+    @Binding var editor: CustomStation?
 
     var body: some View {
         Section {
             ForEach(remote.saved) { item in
                 HStack(spacing: 8) {
-                    Button { remote.play(item) } label: { row(item) }.buttonStyle(.plain)
+                    Button { remote.play(item) } label: {
+                        row(id: item.id, title: item.title, subtitle: item.subtitle) {
+                            ArtworkTile(kind: item.kind, address: item.artwork, size: 48)
+                        }
+                    }.buttonStyle(.plain)
                     if item.isCollection, editMode?.wrappedValue.isEditing != true {
                         Menu { playButtons(item) } label: {
                             Image(systemName: "ellipsis").foregroundStyle(Color.secondary).frame(width: 32, height: 48).contentShape(Rectangle())
@@ -32,6 +37,27 @@ struct MusicSection: View {
             }
             .onDelete { remote.removeSaved(at: $0) }
             .onMove { remote.moveSaved(from: $0, to: $1) }
+            ForEach(remote.customStations) { station in
+                HStack(spacing: 8) {
+                    Button { remote.playCustomStation(station) } label: {
+                        row(id: station.id.uuidString, title: station.name, subtitle: "Custom Station") {
+                            Image(systemName: "waveform")
+                                .font(.title2.weight(.medium)).foregroundStyle(.white)
+                                .frame(width: 48, height: 48)
+                                .background(.teal.gradient, in: RoundedRectangle(cornerRadius: 8))
+                                .accessibilityHidden(true)
+                        }
+                    }.buttonStyle(.plain)
+                    Menu { stationActions(station) } label: {
+                        Image(systemName: "ellipsis").foregroundStyle(Color.secondary).frame(width: 32, height: 48).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Manage \(station.name)")
+                }
+                .contextMenu { stationActions(station) }
+                .swipeActions {
+                    Button("Delete", systemImage: "trash", role: .destructive) { remote.deleteCustomStation(station) }
+                }
+            }
             Button { addingMusic = true } label: {
                 Label("Add from Apple Music", systemImage: "plus")
             }
@@ -42,24 +68,30 @@ struct MusicSection: View {
                 if remote.saved.count > 1 { EditButton().font(.subheadline).textCase(nil) }
             }
         } footer: {
-            if remote.saved.isEmpty {
+            if remote.saved.isEmpty && remote.customStations.isEmpty {
                 Text("Save playlists, albums, songs and stations here, then tap one to play it in the rooms you chose.")
             }
         }
     }
 
-    private func row(_ item: SavedItem) -> some View {
-        let starting = remote.starting == item.id
+    @ViewBuilder private func stationActions(_ station: CustomStation) -> some View {
+        Button("Edit Station", systemImage: "pencil") { editor = station }
+        Button("Delete Station", systemImage: "trash", role: .destructive) { remote.deleteCustomStation(station) }
+    }
+
+    private func row(id: String, title: String, subtitle: String, @ViewBuilder artwork: () -> some View) -> some View {
+        let starting = remote.starting == id
+        let progress = remote.loading ?? remote.customProgress
         return HStack(spacing: 12) {
-            ArtworkTile(kind: item.kind, address: item.artwork, size: 48)
+            artwork()
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.title).lineLimit(1)
-                Text(starting ? remote.loading ?? "Starting…" : item.subtitle)
+                Text(title).lineLimit(1)
+                Text(starting ? progress ?? "Starting…" : subtitle)
                     .font(.caption).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 0)
             // A long playlist is still being added for minutes after its music has started.
-            if starting, remote.loading == nil { ProgressView() }
+            if starting, progress == nil { ProgressView() }
         }
         .contentShape(Rectangle())
     }

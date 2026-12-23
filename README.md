@@ -1,6 +1,6 @@
 # Sonos Remote
 
-A one-screen iPhone remote for Sonos. Choose the rooms to play in, keep room presets, and keep a list of Apple Music playlists, albums, songs and stations that start with one tap. Make a station from any song, as Create Station does in Apple Music.
+A one-screen iPhone remote for Sonos. Choose the rooms to play in, keep room presets, and keep a list of Apple Music playlists, albums, songs and stations that start with one tap. Make an Apple Music station from a song, or let this iPhone build a custom mix from songs and artists.
 
 The app talks to the speakers directly over Wi-Fi. The speakers stream the music themselves, using the Apple Music account linked in the Sonos app, so playback continues after the app closes.
 
@@ -12,13 +12,48 @@ The app talks to the speakers directly over Wi-Fi. The speakers stream the music
 4. Under **Music**, tap **Add from Apple Music** and allow access. Tap a playlist, album or station to save it. Tap a song and choose **Save Song to Music**. The sheet lists your playlists and what you played recently, **Albums** and **Songs** open your whole library, and search covers your library and all of Apple Music.
 5. Tap a saved item to play it in the checked rooms. Tap **⋯** next to a playlist or album to play it in reverse or shuffled; swiping it right offers the same. Swipe left to remove an item, and tap **Edit** to reorder the list.
 
-A playlist, album or song replaces the queue of the checked rooms. A station leaves the queue as it was.
+A playlist, album, song or custom station replaces the queue of the checked rooms. A native Apple Music station leaves the queue as it was.
 
 ### Stations from songs
 
 The menu a song opens in **Add from Apple Music** also makes stations. **Create Station** plays the station Apple Music makes from that song in the checked rooms. **Save Station to Music** keeps it in the Music list without playing it. Tap the song in the bar at the bottom to make a station from what is playing, and tap **+** there to save a station made from a song while it plays.
 
 The station is the song's own station, such as “Blue In Green Station”, not the artist's station. Apple Music names it `ra.` followed by the song's catalog ID, and the app plays nothing when Apple Music offers a different station. Sonos streams the station itself, as it does any Apple Music station. The app can make a station from what is playing when the song is from Apple Music; for a song from your library, this iPhone must use the same Apple Account as Sonos.
+
+### Custom stations
+
+Open a song in **Add from Apple Music**, or tap an identifiable Apple Music song in the player bar, and choose **Create Custom Station**. Name the mix and use **Add Song or Artist** to search for more seeds. Keep at least one. **Play Now** tries it once. **Save** keeps it without playing. Tap a saved waveform row in **Music** for a fresh mix. Use **⋯** to edit or delete it. Saving changes leaves music already queued alone.
+
+Open **Station Settings** to change how the next songs are selected.
+
+| Setting | Choices | Default |
+| --- | --- | --- |
+| Variety | Narrow, Balanced, Adventurous | Balanced |
+| Discovery | Familiar to New to Me | Middle |
+| Avoid repeats | 7, 30 or 90 days | 30 days |
+| Same artist gap | 30, 60 or 120 minutes | 120 minutes |
+
+Use the thumbs in the player bar while the station plays. A thumbs up favors related choices. A thumbs down excludes that recording on this station. The app checks the queue and current song again before skipping once, or pausing if there is no next song. **Undo** restores the previous rating without rewinding. Ratings stay on this iPhone and leave Apple Music favorites alone.
+
+#### How the mix is chosen
+
+The phone asks MusicKit for the seeds in the current storefront, then looks at artists, albums, editorial playlists, similar artists and music you’ve saved. It expands the pool up to four times as needed, with up to three catalog requests at a time. The app needs Apple Music access and the MusicKit App Service. A missing seed stops the start before any songs are added.
+
+The phone weighs genre, playlist context, artist relationships and thumbs up, gives each seed a turn when possible, and draws randomly. Narrow emphasizes close matches. Adventurous also considers more distant artists and songs linked by genre. Discovery uses observed plays and a sample of up to 500 library songs. Cached saved playlists contribute context. Library coverage is partial, so “New to Me” is an estimate.
+
+Missing relationships, unavailable songs or strict spacing can leave a shorter mix. If no song fits, edit the seeds or settings. The existing queue stays in place.
+
+#### What the phone remembers
+
+This iPhone shares up to 90 days of listening history across custom stations for each Sonos household. It counts identifiable Apple Music songs the selected group reports playing, including other sources, once per observed play. It can miss songs while asleep, closed or away. It never assumes earlier queue entries played. Catalog IDs and available ISRCs identify recordings across releases. Without IDs the app compares the artist and full song name, keeping live versions and movements distinct where the metadata allows. **Clear Listening History** in Station Settings clears plays and recent openings for all systems on this phone, keeping stations and ratings.
+
+The seeds guide the music and seed songs stay out of the queue. The app keeps the first three accepted songs of recent starts separately (up to 12 songs for seven days) to vary the opening even when it missed playback. Artist spacing uses the primary artist when supplied and estimates future starts from track durations, using four minutes for a missing duration. Skips can change the actual gaps.
+
+#### What the speakers keep playing
+
+The iPhone starts the first song Sonos accepts and builds toward 50 in order, with shuffle and repeat off. Sonos streams the queued songs over its own Apple Music connection. Locking the phone or leaving home lets them play through. iOS grants only a short time to finish adding songs in the background.
+
+With the app active and fewer than ten songs ahead, it adds more toward 50. On return it checks the household, group, queue contents, revision and source before resuming unfinished work. Changing rooms or replacing the queue ends automatic additions. A stopped queue waits for **Continue** or another explicit play request. Continue checks ownership again and keeps the previous segment’s songs out of the new queue. A tap on the saved station starts a fresh mix. Sonos checks revisions on queue writes. A transport command already sent can still race a change from another controller.
 
 ### Finding the speakers
 
@@ -54,8 +89,8 @@ Without that service, Apple Music answers the app with “Failed to request deve
 | Path | Contents |
 | --- | --- |
 | `Packages/SonosLAN` | Finds speakers, groups rooms, sets volume, and plays Apple Music playlists, albums, songs and stations over the speakers' local UPnP interface |
-| `SonosVoiceRemote/Model` | `Remote`, the state behind the screen: rooms, presets, saved music and what is playing |
-| `SonosVoiceRemote/AppleMusic` | Browsing and search with MusicKit, and reading the songs of saved playlists and albums |
+| `SonosVoiceRemote/Model` | `Remote` manages rooms, presets, saved music and playback. `StationPlanner` selects songs independently of the UI and speakers. `StationHistory` and `StationPlayback` manage observed plays and queue ownership |
+| `SonosVoiceRemote/AppleMusic` | Browsing and search with MusicKit, reading the songs of saved playlists and albums, and gathering custom station candidates |
 | `SonosVoiceRemote/Views` | The screen and the Add Music sheet |
 
 Xcode builds every file in `SonosVoiceRemote` and `SonosVoiceRemoteTests` automatically, so new files need no project changes.
@@ -77,6 +112,13 @@ swift run --package-path Packages/SonosLAN sonos-probe playlist --room Office --
 swift run --package-path Packages/SonosLAN sonos-probe album --room Office --id 268443092
 swift run --package-path Packages/SonosLAN sonos-probe station-trial --room Gallery --id ra.268443131
 ```
+
+### Manual custom station check on an iPhone and Sonos
+
+1. Cold-launch on home Wi-Fi, select a room and open an Apple Music song in Add Music. Save a custom station. Verify the old source and volume stay put, then tap the waveform row. Watch the count grow and check the order in Sonos.
+2. Make a station from Now Playing and verify the song doesn’t restart. Try thumbs up, thumbs down and Undo. Start the saved mix twice and try an overlapping station. Check that the feel stays close, openings vary and observed recordings stay out.
+3. Lock the phone, then close the app after several songs are queued. Check that Sonos keeps playing. Reopen with fewer than ten tracks ahead and check that songs append without a restart. Let a short mix end and check that it waits for Continue.
+4. While a mix is filling or the phone is locked, replace the queue from the Sonos app. Return to the remote. Check that the replacement, rooms and volumes stay untouched and the old station controls disappear.
 
 ## TestFlight
 

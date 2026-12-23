@@ -8,6 +8,9 @@ struct AddMusicView: View {
     @Environment(\.openURL) private var openURL
     @State private var browser = MusicBrowser()
     @State private var query = ""
+    @State private var selectedSong: SongChoice?
+    @State private var draft: CustomStation?
+    @State private var startingStation = false
 
     var body: some View {
         NavigationStack {
@@ -18,13 +21,26 @@ struct AddMusicView: View {
                     ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
                 }
         }
-        // The home screen's alert cannot show over this sheet.
-        .alert("Sonos", isPresented: Binding(get: { remote.notice != nil }, set: { if !$0 { remote.notice = nil } })) {
-            Button("OK") {}
-        } message: {
-            Text(remote.notice ?? "")
+        .overlay {
+            if selectedSong != nil {
+                ProgressView("Finding song in Apple Music…")
+                    .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
         }
+        .task(id: selectedSong?.id) {
+            guard let song = selectedSong else { return }
+            let station = await remote.customStationOfLibrarySong(song)
+            guard !Task.isCancelled else { return }
+            selectedSong = nil
+            draft = station
+        }
+        .sheet(item: $draft, onDismiss: { if startingStation { dismiss() } }) { station in
+            CustomStationEditor(station: station) { startingStation = true }
+        }
+        .modifier(SonosNotice(active: !startingStation, editor: $draft))
     }
+
+    private func makeStation(_ song: SongChoice) { selectedSong = song }
 
     @ViewBuilder private var content: some View {
         switch browser.authorization {
@@ -61,8 +77,8 @@ struct AddMusicView: View {
             }
             if term.isEmpty {
                 Section("Your Library") {
-                    NavigationLink { LibraryView(.albums) { dismiss() } } label: { Label("Albums", systemImage: "square.stack") }
-                    NavigationLink { LibraryView(.songs) { dismiss() } } label: { Label("Songs", systemImage: "music.note") }
+                    NavigationLink { LibraryView(.albums, createCustomStation: makeStation) { dismiss() } } label: { Label("Albums", systemImage: "square.stack") }
+                    NavigationLink { LibraryView(.songs, createCustomStation: makeStation) { dismiss() } } label: { Label("Songs", systemImage: "music.note") }
                 }
             }
             if term.isEmpty, browser.playlists.isEmpty, browser.recent.isEmpty, browser.recentSongs.isEmpty {
@@ -79,7 +95,7 @@ struct AddMusicView: View {
                 Section("Recently Played") { ChoiceRows(choices: browser.recent) }
             }
             if term.isEmpty, !browser.recentSongs.isEmpty {
-                Section("Recently Played Songs") { SongRows(songs: browser.recentSongs) { dismiss() } }
+                Section("Recently Played Songs") { SongRows(songs: browser.recentSongs, createCustomStation: makeStation) { dismiss() } }
             }
             if !mine.isEmpty {
                 Section("Your Playlists") { ChoiceRows(choices: mine) }
@@ -90,16 +106,16 @@ struct AddMusicView: View {
                     Section("Your Albums") {
                         ChoiceRows(choices: Array(browser.ownAlbums.albums.prefix(limit)))
                         if browser.ownAlbums.count > limit {
-                            NavigationLink("All Matching Albums") { LibraryView(.albums, matching: term) { dismiss() } }
+                            NavigationLink("All Matching Albums") { LibraryView(.albums, matching: term, createCustomStation: makeStation) { dismiss() } }
                         }
                     }
                 }
                 // The first few may all be songs Sonos cannot be asked for, with others behind them.
                 if !browser.ownSongs.songs.isEmpty || browser.ownSongs.count > limit {
                     Section("Your Songs") {
-                        SongRows(songs: Array(browser.ownSongs.songs.prefix(limit))) { dismiss() }
+                        SongRows(songs: Array(browser.ownSongs.songs.prefix(limit)), createCustomStation: makeStation) { dismiss() }
                         if browser.ownSongs.count > limit {
-                            NavigationLink("All Matching Songs") { LibraryView(.songs, matching: term) { dismiss() } }
+                            NavigationLink("All Matching Songs") { LibraryView(.songs, matching: term, createCustomStation: makeStation) { dismiss() } }
                         }
                     }
                 }
@@ -121,7 +137,7 @@ struct AddMusicView: View {
                     Section("Albums on Apple Music") { ChoiceRows(choices: browser.foundAlbums) }
                 }
                 if !browser.foundSongs.isEmpty {
-                    Section("Songs on Apple Music") { SongRows(songs: browser.foundSongs) { dismiss() } }
+                    Section("Songs on Apple Music") { SongRows(songs: browser.foundSongs, createCustomStation: makeStation) { dismiss() } }
                 }
             }
         }
