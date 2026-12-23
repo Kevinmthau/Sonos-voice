@@ -122,7 +122,7 @@ enum SongStation {
 
     /// Sonos names a library song by its ID in the cloud library of the account linked to Sonos.
     /// It resolves here only when this iPhone uses the same Apple Account.
-    private static func catalogID(ofLibrarySong id: String) async throws -> String {
+    static func catalogID(ofLibrarySong id: String) async throws -> String {
         struct Page: Decodable {
             struct Resource: Decodable { let id: String }
             let data: [Resource]

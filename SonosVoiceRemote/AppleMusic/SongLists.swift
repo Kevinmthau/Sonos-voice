@@ -33,6 +33,9 @@ actor SongLists {
     /// How many songs a playlist had when it was last read or played. Nil if it never was.
     func length(of playlist: SavedItem) -> Int? { lists[playlist.id]?.length }
 
+    /// Custom stations can use a saved playlist without waiting for a long playlist to download.
+    func cached(of playlist: SavedItem) -> [ApplePlaylistTrack] { lists[playlist.id]?.songs ?? [] }
+
     /// Notes how many songs a playlist turned out to have when it was played.
     func note(_ length: Int, of playlist: SavedItem) {
         guard lists[playlist.id]?.length != length else { return }

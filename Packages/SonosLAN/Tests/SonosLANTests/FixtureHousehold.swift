@@ -5,6 +5,7 @@ import Foundation
 /// check action names, arguments and response parsing.
 final class FixtureHousehold {
     let players: [FixturePlayer]
+    var householdID: String
     let serviceID = "204"
     /// Sonos favorites, as `FV:2` lists them.
     var favorites: [(title: String, uri: String, metadata: String)] = []
@@ -43,6 +44,7 @@ final class FixtureHousehold {
     /// `layout` lists the groups by room name, coordinator first. Players are numbered from `first`, so that those of two
     /// households can differ.
     init(_ layout: [[String]], first: Int = 1) {
+        householdID = "HH-\(first)"
         var built: [FixturePlayer] = []
         for (index, name) in layout.flatMap({ $0 }).enumerated() {
             built.append(FixturePlayer(id: String(format: "RINCON_FIXTURE%05d01400", first + index), name: name))
@@ -303,7 +305,7 @@ final class FixturePlayer {
                 losesRequests["describe"] = count - 1
                 throw URLError(.networkConnectionLost)
             }
-            let services = ["AVTransport", "ContentDirectory", "ZoneGroupTopology", "MusicServices", "RenderingControl", "GroupRenderingControl", "Queue"]
+            let services = ["AVTransport", "ContentDirectory", "ZoneGroupTopology", "MusicServices", "RenderingControl", "GroupRenderingControl", "Queue", "DeviceProperties"]
             let list = services.map { "<service><serviceType>urn:schemas-upnp-org:service:\($0):1</serviceType><controlURL>/\($0)</controlURL></service>" }.joined()
             return (200, "<root><device><deviceType>urn:schemas-upnp-org:device:ZonePlayer:1</deviceType><UDN>uuid:\(id)</UDN><serviceList>\(list)</serviceList></device></root>")
         }
@@ -324,6 +326,8 @@ final class FixturePlayer {
         }
         var output: [(String, String)] = []
         switch action {
+        case "GetHouseholdID": output = [("CurrentHouseholdID", household.householdID)]
+        case "GetTransportSettings": output = [("PlayMode", playMode)]
         case "GetZoneGroupState": output = [("ZoneGroupState", household.topology)]
         case "ListAvailableServices":
             output = [("AvailableServiceDescriptorList", "<Services><Service Id=\"\(household.serviceID)\" Name=\"Apple Music\"/><Service Id=\"9\" Name=\"Spotify\"/></Services>")]
@@ -421,6 +425,7 @@ final class FixturePlayer {
                 if source == queueURI, state == "PLAYING" { open() }
             }
             log.append(action)
+            output = [("NewUpdateID", String(revision))]
         case "SetAVTransportURI":
             let uri = try input.value("CurrentURI")
             if uri.hasPrefix("x-rincon:") {

@@ -22,6 +22,7 @@ struct ChoiceRows: View {
 struct SongRows: View {
     @Environment(Remote.self) private var remote
     let songs: [SongChoice]
+    let createCustomStation: (SongChoice) -> Void
     /// Closes the Add Music sheet, once a station starts.
     let close: () -> Void
 
@@ -44,6 +45,7 @@ struct SongRows: View {
                         }
                     }
                 }
+                Button("Create Custom Station", systemImage: "waveform") { createCustomStation(song) }
             } label: {
                 ChoiceLabel(item: song.item, artwork: song.artwork, isSaved: saved || stationSaved)
             }
