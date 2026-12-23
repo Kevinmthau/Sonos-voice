@@ -78,11 +78,17 @@ final class StationPlaybackTests: XCTestCase {
         let before = try await speaker.stationSnapshot(expectedRooms: [player.id])
         let empty = try await speaker.playStationTracks([], replacing: before)
         XCTAssertEqual(empty.added, 0)
+        let refused = try await Speaker.$songRetryDelay.withValue(0) {
+            try await speaker.playStationTracks(songs(["2", "3"]), replacing: before) { _ in XCTFail("Reported refused song") }
+        }
+        XCTAssertEqual(refused.added, 0)
+        XCTAssertEqual(refused.skipped, ["Song 2", "Song 3"])
+        home.refusedSongs = ["2", "3", "4", "5", "6"]
         do {
             try await Speaker.$songRetryDelay.withValue(0) {
-                try await speaker.playStationTracks(songs(["2", "3"]), replacing: before) { _ in XCTFail("Reported refused song") }
+                try await speaker.playStationTracks(songs(["2", "3", "4", "5", "6"]), replacing: before) { _ in XCTFail("Reported refused song") }
             }
-            XCTFail("Expected refusal")
+            XCTFail("Five consecutive refusals should still stop a start")
         } catch is SonosError {}
         XCTAssertEqual(player.source, before.source)
         XCTAssertEqual(player.state, "PLAYING")

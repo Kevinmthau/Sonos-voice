@@ -14,6 +14,7 @@ final class StationHistory {
         let song: String
         let index: Int?
         let date: Date
+        let sessionID: UUID?
     }
 
     private let defaults: UserDefaults
@@ -83,7 +84,7 @@ final class StationHistory {
 
     /// Polls are of the coordinator alone. An index can distinguish two copies of a song in a queue.
     /// A pause, a missed poll or a coordinator handoff is insufficient evidence of another play.
-    func isNew(_ reading: NowPlaying, in home: String, at now: Date) -> Bool {
+    func isNew(_ reading: NowPlaying, in home: String, at now: Date, sessionID: UUID? = nil) -> Bool {
         guard reading.state == "PLAYING", let song = reading.appleSong else { return false }
         let key: String
         switch song {
@@ -92,9 +93,12 @@ final class StationHistory {
         let previous = last[home]
         let restarted = reading.elapsed.map { $0 <= 2 && (elapsed[home] ?? 0) > 10 } ?? false
         elapsed[home] = reading.elapsed
-        if !restarted, let previous, previous.song == key, previous.index == reading.queueIndex,
+        // A verified new station session is evidence of a new play even at the same position.
+        // Unverified observations never invalidate a known session just because ownership is absent.
+        let newSession = sessionID.map { $0 != previous?.sessionID } ?? false
+        if !restarted, !newSession, let previous, previous.song == key, previous.index == reading.queueIndex,
            now.timeIntervalSince(previous.date) < 90 * Self.day { return false }
-        last[home] = Occurrence(song: key, index: reading.queueIndex, date: now)
+        last[home] = Occurrence(song: key, index: reading.queueIndex, date: now, sessionID: sessionID)
         return true
     }
 

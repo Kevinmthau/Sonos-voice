@@ -466,6 +466,7 @@ extension Speaker {
     /// The progressive path for playlists, albums, songs and custom stations. An accepted song can start the
     /// music immediately. Only the ordinary playlist path reports attempted songs and can recover a stopped queue.
     func addSongs(_ songs: [ServiceResource], leftOut: [String], title: String,
+                  allowEmptyBatch: Bool = false, alreadyPlaying: Bool = false,
                   send: (ServiceResource, Int, Int) async throws -> Addition,
                   accepted: (ServiceResource, Int, Int, Int) async throws -> Void,
                   attempted: (Int) async -> Void = { _ in }) async throws -> PlaylistResult {
@@ -483,8 +484,10 @@ extension Speaker {
                 skipped.append(song.title)
                 refusedInARow += 1
                 // This many refusals in a row point to the account or the service, not to the songs.
-                let givenUp = refusedInARow == (added == 0 ? 5 : 20)
-                if added == 0, givenUp || index == songs.count - 1 { throw SongsRefused(code: code) }
+                let hasMusic = alreadyPlaying || added > 0
+                let givenUp = refusedInARow == (hasMusic ? 20 : 5)
+                if givenUp && !hasMusic { throw SongsRefused(code: code) }
+                if !allowEmptyBatch, added == 0, index == songs.count - 1 { throw SongsRefused(code: code) }
                 if givenUp {
                     throw SonosError("“\(title)” is playing, but Sonos stopped taking its songs after \(added) of \(songs.count) (error \(code)).")
                 }

@@ -170,7 +170,8 @@ extension Speaker {
             return true
         }
         do {
-            return try await addSongs(songs, leftOut: skipped, title: "Custom Station") { song, _, _ in
+            return try await addSongs(songs, leftOut: skipped, title: "Custom Station",
+                                      allowEmptyBatch: true, alreadyPlaying: original != nil) { song, _, _ in
                 let before = queue.catalogIDs.isEmpty ? snapshot : nil
                 return try await addStationSong(song, replacing: before, queue: queue)
             } accepted: { song, _, length, revision in

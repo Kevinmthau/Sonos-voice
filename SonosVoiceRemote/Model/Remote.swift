@@ -1046,7 +1046,8 @@ final class Remote {
     func togglePlayback() {
         guard let playing = nowPlaying else { return }
         nowPlaying = NowPlaying(state: playing.isPlaying ? "PAUSED_PLAYBACK" : "PLAYING", source: playing.source,
-                                title: playing.title, artist: playing.artist, artwork: playing.artwork, track: playing.track)
+                                title: playing.title, artist: playing.artist, artwork: playing.artwork, track: playing.track,
+                                queueIndex: playing.queueIndex, elapsed: playing.elapsed)
         send(playing.isPlaying ? .pause : .play)
     }
 
@@ -1167,8 +1168,8 @@ extension Remote {
     var customProgress: String? { stations.progress }
     var endedStation: CustomStation? { stations.ended }
     var activeStationName: String? { stations.activeName }
-    var feedbackAvailable: Bool { stations.feedbackAvailable }
-    var currentFeedback: StationFeedback? { stations.feedback }
+    var feedbackAvailable: Bool { stations.feedbackMatches(nowPlaying) }
+    var currentFeedback: StationFeedback? { feedbackAvailable ? stations.feedback : nil }
     var canUndoFeedback: Bool { stations.undoTitle != nil }
     var undoFeedbackTitle: String? { stations.undoTitle }
 
@@ -1181,9 +1182,14 @@ extension Remote {
     func clearStationHistory() { stations.history.clear() }
     func undoFeedback() { stations.undoFeedback() }
 
-    func giveFeedback(_ feedback: StationFeedback) {
-        guard live, !roomsBusy, let leader, let speaker = speakers[leader.id + leader.location.absoluteString] else { return }
-        stations.rate(feedback, on: speaker) { [weak self] in await self?.refreshPlayback() }
+    func giveFeedback(_ feedback: StationFeedback, for displayed: NowPlaying? = nil) {
+        guard live, !roomsBusy, let reading = nowPlaying, let leader,
+              let speaker = speakers[leader.id + leader.location.absoluteString] else { return }
+        if let displayed {
+            guard displayed.source == reading.source, displayed.track == reading.track,
+                  displayed.queueIndex == reading.queueIndex else { return }
+        }
+        stations.rate(feedback, for: reading, on: speaker) { [weak self] in await self?.refreshPlayback() }
     }
 
     func customStationOfCurrentSong() async -> CustomStation? {

@@ -426,3 +426,93 @@ extension CustomStationTests {
         XCTAssertFalse(kitchen.log.contains("SetAVTransportURI"))
     }
 }
+
+
+extension CustomStationTests {
+    func testFeedbackCannotRatePreviousTrackWhileQueueVerificationIsPending() async throws {
+        let remote = await remote()
+        await start(remote)
+        await remote.refresh()
+        let displayed = try XCTUnwrap(remote.nowPlaying)
+        let first = Self.song(try XCTUnwrap(Int(kitchen.queue[0])))
+        let next = Self.song(try XCTUnwrap(Int(kitchen.queue[1])))
+        XCTAssertTrue(remote.feedbackAvailable)
+
+        kitchen.track = 2
+        kitchen.delays["Browse"] = 0.5
+        let refresh = Task { await remote.refresh() }
+        for _ in 0..<200 where remote.nowPlaying?.queueIndex != 2 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(remote.nowPlaying?.queueIndex, 2)
+        XCTAssertFalse(remote.feedbackAvailable)
+        // Both a stale UI action and one against the newly displayed, unverified track are refused.
+        remote.giveFeedback(.down, for: displayed)
+        remote.giveFeedback(.down)
+        XCTAssertNil(remote.stations.feedback(for: first, in: station))
+        XCTAssertNil(remote.stations.feedback(for: next, in: station))
+        await refresh.value
+        kitchen.delays["Browse"] = nil
+        XCTAssertTrue(remote.feedbackAvailable)
+        remote.giveFeedback(.up)
+        XCTAssertNil(remote.stations.feedback(for: first, in: station))
+        XCTAssertEqual(remote.stations.feedback(for: next, in: station), .up)
+        XCTAssertFalse(kitchen.log.contains("Next"))
+    }
+
+    func testOneRefusedFirstBatchContinuesCatalogExpansion() async throws {
+        let remote = await remote()
+        let catalog = FixtureCatalog([pool(2...2), pool(2...51)])
+        remote.stations.catalog = { _, _, _ in catalog }
+        home.refusedSongs = ["2"]
+        await Speaker.$songRetryDelay.withValue(0) {
+            await start(remote)
+        }
+        XCTAssertEqual(kitchen.queue, (3...51).map(String.init))
+        XCTAssertEqual(kitchen.log.filter { $0 == "Play" }.count, 1)
+        XCTAssertTrue(remote.notice?.contains("declined 1") == true)
+    }
+
+    func testRefillContinuesAfterEntireSmallBatchIsRefused() async throws {
+        let remote = await remote()
+        await start(remote)
+        let original = kitchen.queue
+        kitchen.track = 45
+        let catalog = FixtureCatalog([pool(52...52), pool(52...100)])
+        remote.stations.catalog = { _, _, _ in catalog }
+        home.refusedSongs = ["52"]
+        await Speaker.$songRetryDelay.withValue(0) {
+            await remote.refresh()
+            await remote.finishStarting()
+        }
+        XCTAssertEqual(Array(kitchen.queue.prefix(50)), original)
+        XCTAssertEqual(kitchen.queue.count, 94)
+        XCTAssertFalse(kitchen.queue.contains("52"))
+        XCTAssertEqual(kitchen.track, 45)
+        XCTAssertEqual(kitchen.log.filter { $0 == "Play" }.count, 1)
+    }
+
+    func testNewVerifiedSessionAfterRelaunchRestartsRepeatWindow() async throws {
+        let remote = await remote()
+        await start(remote)
+        let first = try XCTUnwrap(kitchen.queue.first)
+        XCTAssertEqual(plays.map(\.track.id), [first])
+
+        // No further Apple Music plays were observed while the phone was away.
+        clock.addTimeInterval(31 * 86400)
+        kitchen.state = "STOPPED"
+        kitchen.source = "x-sonos-htastream:tv"
+        kitchen.track = 0
+        let reopened = await self.remote()
+        await start(reopened)
+        XCTAssertEqual(kitchen.queue.first, first)
+        await reopened.refresh()
+        XCTAssertEqual(plays.map(\.track.id), [first, first])
+        XCTAssertEqual(plays.last?.date, clock)
+
+        // Reopening the same receipt still does not count one continuous play twice.
+        let again = await self.remote()
+        await again.refresh()
+        XCTAssertEqual(plays.map(\.track.id), [first, first])
+    }
+}

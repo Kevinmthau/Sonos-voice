@@ -124,7 +124,12 @@ final class StationPlayback {
         return session.tracks[index]
     }
 
-    var feedbackAvailable: Bool { current != nil }
+    /// Feedback must refer to the track currently rendered by Remote, not a previous poll.
+    func feedbackMatches(_ reading: NowPlaying?) -> Bool {
+        guard let reading, let session, let index = currentIndex, current != nil,
+              reading.state == "PLAYING" || reading.state == "PAUSED_PLAYBACK" else { return false }
+        return reading.queueIndex == index + 1 && session.queue.matches(reading)
+    }
     var feedback: StationFeedback? {
         guard let current, let session else { return nil }
         return feedback(for: current, in: session.station)
@@ -158,8 +163,8 @@ final class StationPlayback {
 
     /// A down vote while the initial queue is growing waits for the next receipt. This serializes
     /// the position check and Next with the writes that change the queue revision.
-    func rate(_ requested: StationFeedback, on speaker: Speaker, refreshed: @escaping @MainActor () async -> Void) {
-        guard let current, let index = currentIndex, session?.queue.coordinator == speaker.id else { return }
+    func rate(_ requested: StationFeedback, for reading: NowPlaying, on speaker: Speaker, refreshed: @escaping @MainActor () async -> Void) {
+        guard feedbackMatches(reading), let current, let index = currentIndex, session?.queue.coordinator == speaker.id else { return }
         let change = feedback == requested ? nil : requested
         undo = (current, feedback, change)
         set(change, for: current)
@@ -191,7 +196,7 @@ final class StationPlayback {
 
     /// Record only an actual, service-checked speaker reading. A failed metadata lookup still leaves
     /// a catalog ID (or, for a library song, a conservative artist and title pair).
-    private func observe(_ reading: NowPlaying, on speaker: Speaker, known: StationTrack? = nil, household: String? = nil) async {
+    private func observe(_ reading: NowPlaying, on speaker: Speaker, known: StationTrack? = nil, household: String? = nil, sessionID: UUID? = nil) async {
         guard reading.state == "PLAYING", let reference = reading.appleSong else { return }
         let home: String
         if let household { home = household } else {
@@ -202,7 +207,7 @@ final class StationPlayback {
             guard (try? await speaker.appleSong(trackURI: reading.track)) == reference else { return }
         }
         let date = now()
-        guard !Task.isCancelled, history.isNew(reading, in: home, at: date) else { return }
+        guard !Task.isCancelled, history.isNew(reading, in: home, at: date, sessionID: sessionID) else { return }
         if let known {
             history.record(known, in: home, at: date)
         } else {
@@ -224,7 +229,10 @@ final class StationPlayback {
     /// Return a station to refill only after re-reading the queue, including after relaunch.
     /// Network failures retain the receipt. A conclusive mismatch retires it.
     func reconcile(_ reading: NowPlaying, on speaker: Speaker, rooms: Set<String>, allowRefill: Bool) async -> CustomStation? {
-        guard let active = session, !awaitingFirstSong else {
+        // The start itself observes the previous source. Wait for the new receipt before recording
+        // the first station play, so a poll during the Play reply cannot count that song twice.
+        guard !awaitingFirstSong else { return nil }
+        guard let active = session else {
             await observe(reading, on: speaker)
             return nil
         }
@@ -232,6 +240,8 @@ final class StationPlayback {
             if !busy { cancel(forgetQueue: true) }
             return nil
         }
+        // The track shown by the caller may have advanced while full queue verification is pending.
+        if !feedbackMatches(reading) { currentIndex = nil }
         let token = operation
         let checked: NowPlaying
         if busy {
@@ -260,7 +270,7 @@ final class StationPlayback {
               active.queue.matches(checked) else { return nil }
         let index = number - 1
         if reading.appleSong == checked.appleSong && reading.queueIndex == number { currentIndex = index }
-        await observe(checked, on: speaker, known: active.tracks[index], household: active.queue.householdID)
+        await observe(checked, on: speaker, known: active.tracks[index], household: active.queue.householdID, sessionID: active.id)
         guard allowRefill, !busy, operation == token, checked.state == "PLAYING", !Task.isCancelled,
               now() >= retryAfter, active.exhaustedAt != index,
               active.filling || active.tracks.count - number < 10 else { return nil }
@@ -326,6 +336,7 @@ extension StationPlayback {
         let token = operation
         let alreadyShort = session?.id == id && session?.exhaustedAt != nil
         var refused = 0
+        var consecutiveRefusals = 0
         var interrupted: Error?
         var retryPool: StationPool?
         while position.tracks.count < goal {
@@ -381,11 +392,21 @@ extension StationPlayback {
                 result = try await speaker.appendStationTracks(tracks, to: session.queue, progress: progress)
             }
             try Task.checkCancellation()
-            guard let session, session.id == id else { throw CancellationError() }
-            position.tracks = session.tracks
+            guard operation == token else { throw CancellationError() }
+            if result.added > 0 || !position.tracks.isEmpty {
+                guard let session, session.id == id else { throw CancellationError() }
+                position.tracks = session.tracks
+            }
             refused += result.skipped.count
-            omitted += distinct.filter { !session.queue.catalogIDs.contains($0.id) }
-            if result.added > 0 && (distinct.count < batch.count || !result.skipped.isEmpty) { retryPool = pool }
+            let acceptedIDs = Set(position.tracks.map(\.id))
+            omitted += distinct.filter { !acceptedIDs.contains($0.id) }
+            // A short batch may be entirely refused. Try its unused candidates and later expansions
+            // without repeatedly submitting the same tracks or masking an extended service failure.
+            consecutiveRefusals = result.added == 0 ? consecutiveRefusals + result.skipped.count : 0
+            if consecutiveRefusals >= (position.tracks.isEmpty ? 5 : 20) {
+                throw SonosError("Sonos stopped accepting the station’s songs. Check that Apple Music plays in the Sonos app.")
+            }
+            if distinct.count < batch.count || !result.skipped.isEmpty { retryPool = pool }
         }
         try Task.checkCancellation()
         guard operation == token else { throw CancellationError() }
@@ -398,6 +419,7 @@ extension StationPlayback {
             await skipIfNeeded(on: speaker)
         }
         if interrupted == nil { retryAfter = .distantPast }
+        if available == 0 && refused > 0 { return "Sonos declined the station’s available songs. Try another seed or check Apple Music in the Sonos app." }
         if available == 0 { return "No songs fit these seeds and repeat settings. Try adding a seed or editing the station settings." }
         if let interrupted { return "Sonos has \(available) songs ready. Apple Music could not find more. \(interrupted.localizedDescription)" }
         if refused > 0 {

@@ -62,7 +62,8 @@ struct PlayerBar: View {
     private func thumb(_ feedback: StationFeedback) -> some View {
         let selected = remote.currentFeedback == feedback
         let symbol = feedback == .up ? "hand.thumbsup" : "hand.thumbsdown"
-        return Button { remote.giveFeedback(feedback) } label: {
+        let displayed = remote.nowPlaying
+        return Button { remote.giveFeedback(feedback, for: displayed) } label: {
             Image(systemName: symbol + (selected ? ".fill" : ""))
                 .frame(width: 44, height: 44)
         }
