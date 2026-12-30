@@ -221,6 +221,19 @@ final class CustomStationTests: XCTestCase {
         XCTAssertEqual(kitchen.log, log)
     }
 
+    func testAStationPutsAwayTheRoomsNotCheckedWhenItStartsButNotWhenItAddsSongs() async {
+        let remote = await remote()
+        remote.showsAllRooms = true
+        await start(remote)
+        XCTAssertFalse(remote.showsAllRooms)
+        remote.showsAllRooms = true
+        kitchen.track = 42
+        await remote.refresh()
+        await remote.finishStarting()
+        XCTAssertEqual(kitchen.queue.count, 91)
+        XCTAssertTrue(remote.showsAllRooms)
+    }
+
     func testTransientDisconnectThenExternalEditRetiresSession() async {
         let remote = await remote()
         await start(remote)

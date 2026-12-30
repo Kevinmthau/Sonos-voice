@@ -38,6 +38,8 @@ final class Remote {
     @ObservationIgnored private var unheard: SavedItem?
     /// A message for the listener, shown as an alert.
     var notice: String?
+    /// Whether a long list of rooms shows those that are not checked too. Once the listener plays something, they are in the way.
+    var showsAllRooms = false
     /// An address to find the speakers by when the network search finds none. Empty when the listener entered none.
     private(set) var speakerAddress: String { didSet { defaults.set(speakerAddress, forKey: Key.address) } }
     /// Whether the listener may want a Sonos system other than the one the app controls: two have answered at once, or the app
@@ -843,6 +845,7 @@ final class Remote {
             notice = "Choose a room to play in first."
             return
         }
+        showsAllRooms = false
         leaveCustomStation()
         playTask?.cancel()
         let target = selection
@@ -891,6 +894,7 @@ final class Remote {
             notice = "Choose a room to play in first."
             return
         }
+        showsAllRooms = false
         leaveCustomStation()
         playTask?.cancel()
         let target = selection
@@ -1041,6 +1045,7 @@ final class Remote {
 
     func togglePlayback() {
         guard let playing = nowPlaying else { return }
+        if !playing.isPlaying { showsAllRooms = false }
         nowPlaying = NowPlaying(state: playing.isPlaying ? "PAUSED_PLAYBACK" : "PLAYING", source: playing.source,
                                 title: playing.title, artist: playing.artist, artwork: playing.artwork, track: playing.track,
                                 queueIndex: playing.queueIndex, elapsed: playing.elapsed)
@@ -1065,6 +1070,13 @@ final class Remote {
     func setVolume(_ level: Int, for roomID: String) {
         volumes[roomID] = level
         sendVolume(level, key: roomID)
+    }
+
+    /// Goes by the level the room has now, as a button held down keeps asking for one more.
+    func stepVolume(by change: Int, for roomID: String) {
+        guard let level = volumes[roomID] else { return }
+        let next = min(max(level + change, 0), 100)
+        if next != level { setVolume(next, for: roomID) }
     }
 
     /// Call when the listener starts moving the group volume, so the rooms keep their balance.
@@ -1136,7 +1148,7 @@ extension Remote {
         func ids(_ wanted: String...) -> [String] { remote.rooms.filter { wanted.contains($0.name) }.map(\.id) }
         remote.selection = Set(ids("Kitchen", "Living Room"))
         remote.leaderID = ids("Kitchen")[0]
-        remote.volumes = [ids("Kitchen")[0]: 28, ids("Living Room")[0]: 22]
+        remote.volumes = [ids("Dining Room")[0]: 24, ids("Kitchen")[0]: 28, ids("Living Room")[0]: 22]
         remote.groupVolume = 25
         remote.presets = [Preset(name: "Downstairs", rooms: ids("Kitchen", "Living Room")),
                           Preset(name: "Dinner", rooms: ids("Kitchen", "Dining Room"), volumes: [:]),
@@ -1241,6 +1253,8 @@ extension Remote {
     private func startCustomStation(_ station: CustomStation, action: StationPlayback.Action) {
         guard !selection.isEmpty else { notice = "Choose a room to play in first."; return }
         guard !station.seeds.isEmpty else { notice = "Add a song or artist to this station first."; return }
+        // A refill is the app's own doing, and the listener may be choosing rooms.
+        if action != .refill { showsAllRooms = false }
         guard live else { return }
         playTask?.cancel()
         let target = selection

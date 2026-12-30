@@ -1312,6 +1312,67 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.notice)
     }
 
+    func testPlayingLeavesOnlyTheCheckedRoomsOnTheScreen() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        home.playlists["pl.jazz"] = ["1", "2"]
+        let remote = remote(home)
+        await remote.refresh()
+        remote.showsAllRooms = true
+        // Without a room nothing plays, and the listener has yet to choose one.
+        remote.play(playlist)
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        XCTAssertTrue(remote.showsAllRooms)
+        remote.notice = nil
+
+        remote.toggle(room("Kitchen", remote))
+        XCTAssertTrue(remote.showsAllRooms)
+        remote.play(playlist)
+        XCTAssertFalse(remote.showsAllRooms)
+        await remote.finishStarting()
+
+        // The player bar's button counts when it plays, not when it pauses.
+        remote.showsAllRooms = true
+        remote.togglePlayback()
+        XCTAssertEqual(remote.nowPlaying?.isPlaying, false)
+        XCTAssertTrue(remote.showsAllRooms)
+        remote.togglePlayback()
+        XCTAssertEqual(remote.nowPlaying?.isPlaying, true)
+        XCTAssertFalse(remote.showsAllRooms)
+
+        let lookups = SongLookups()
+        remote.songStation = stationLookup(lookups)
+        remote.showsAllRooms = true
+        remote.playStation(ofSong: "268443131", title: "Blue In Green")
+        XCTAssertFalse(remote.showsAllRooms)
+        await remote.finishStarting()
+        XCTAssertNil(remote.notice)
+    }
+
+    func testTheVolumeMovesInStepsAndStopsAtTheEnds() async {
+        let home = FixtureHousehold([["Dining Room"]])
+        home["Dining Room"].volume = 2
+        let remote = remote(home)
+        let id = home["Dining Room"].id
+        await remote.refresh()
+        // Nothing is known yet of how loud a room is that is not checked.
+        remote.stepVolume(by: 1, for: id)
+        XCTAssertNil(remote.volumes[id])
+
+        remote.toggle(room("Dining Room", remote))
+        await remote.settle()
+        XCTAssertEqual(remote.volumes[id], 2)
+        for _ in 0..<3 { remote.stepVolume(by: -1, for: id) }
+        XCTAssertEqual(remote.volumes[id], 0)
+        await remote.settle()
+        XCTAssertEqual(home["Dining Room"].volume, 0)
+        for _ in 0..<2 { remote.stepVolume(by: 1, for: id) }
+        await remote.settle()
+        XCTAssertEqual(home["Dining Room"].volume, 2)
+        remote.setVolume(100, for: id)
+        remote.stepVolume(by: 1, for: id)
+        XCTAssertEqual(remote.volumes[id], 100)
+    }
+
     func testRefusedJoinPreservesThePlayingQueueUntilASuccessfulRetry() async {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         let kitchen = home["Kitchen"]

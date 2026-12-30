@@ -7,9 +7,9 @@ The app talks to the speakers directly over Wi-Fi. The speakers stream the music
 ## Use it
 
 1. Connect the iPhone to the speakers' Wi-Fi and allow Local Network access.
-2. Under **Rooms**, check the rooms to play in. Checked rooms play together. Checking a room adds it to what is playing, and unchecking a room stops the music there. **Clear** unchecks them all and stops their music.
+2. Under **Rooms**, check the rooms to play in. Checked rooms play together. Checking a room adds it to what is playing, and unchecking a room stops the music there. **Clear** unchecks them all and stops their music. With more than five rooms, the ones that are not checked fold away when you play something. **Show All Rooms** brings them back. The Dining Room has **−** and **+** beside its volume slider: tap for one step, or hold to keep going.
 3. Tap **Save as Preset** to keep the checked rooms under a name, with or without their volumes. Tap a preset to choose its rooms again. Touch and hold a preset to rename or delete it.
-4. Tap **Search Apple Music** at the top and allow access. Tap a playlist, album, song or station to play it in the checked rooms. The search covers Apple Music, not your own library.
+4. Tap **Search Apple Music** below the rooms and allow access. Tap a playlist, album, song or station to play it in the checked rooms. The search covers Apple Music, not your own library.
 5. **Recently Played** has the last five things you played with this app. Tap one to play it again. Tap **⋯** next to a playlist or album, here or in the search, to play it in reverse or shuffled.
 
 Something joins **Recently Played** once it plays, so what Sonos refuses is not kept. Music saved with an earlier version of the app fills the list, up to five items, until newer plays replace it.
