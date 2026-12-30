@@ -138,3 +138,21 @@ enum SongStation {
         return found
     }
 }
+
+/// Finds the station Apple Music makes from an artist, which plays the artist and similar ones.
+enum ArtistStation {
+    static func item(for catalogID: String) async throws -> SavedItem {
+        guard MusicAuthorization.currentStatus == .authorized else {
+            throw SonosError("This iPhone has no access to Apple Music. Allow it in Settings, then try again.")
+        }
+        var request = MusicCatalogResourceRequest<Artist>(matching: \.id, equalTo: MusicItemID(catalogID))
+        request.properties = [.station]
+        guard let artist = try await request.response().items.first else {
+            throw SonosError("Apple Music no longer has this artist.")
+        }
+        guard let station = artist.station, let item = MusicChoice(station)?.item else {
+            throw SonosError("Apple Music has no station for “\(artist.name)”.")
+        }
+        return item
+    }
+}

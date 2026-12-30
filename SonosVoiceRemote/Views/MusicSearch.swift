@@ -27,6 +27,7 @@ struct MusicSearch: View {
                 }
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .overlay { message }
         .task(id: "\(browser.authorization) \(term)") {
             // Wait for a pause in typing before asking Apple Music.
@@ -39,13 +40,20 @@ struct MusicSearch: View {
 
     @ViewBuilder private var results: some View {
         if let problem = browser.searchProblem { ProblemLabel(problem) }
-        section("Stations and Playlists", browser.found)
-        section("Albums", browser.foundAlbums)
-        if !browser.foundSongs.isEmpty {
-            Section("Songs") {
-                ForEach(browser.foundSongs) { SongRow(song: $0, editor: $editor, onPlay: close) }
+        // Only the best match is shown, so the songs stay in view above the keyboard.
+        if let artist = browser.foundArtists.first {
+            Section("Artist") {
+                ArtistRow(catalogID: artist.id.rawValue, name: artist.name, artwork: artist.artwork, editor: $editor, onPlay: close)
             }
         }
+        if !browser.foundSongs.isEmpty {
+            Section("Top Songs") {
+                ForEach(browser.foundSongs.prefix(10)) { SongRow(song: $0, editor: $editor, onPlay: close) }
+            }
+        }
+        section("Playlists", browser.foundPlaylists)
+        section("Albums", browser.foundAlbums)
+        section("Stations", browser.foundStations)
     }
 
     @ViewBuilder private func section(_ title: String, _ choices: [MusicChoice]) -> some View {
@@ -65,7 +73,7 @@ struct MusicSearch: View {
             if term.isEmpty {
                 if remote.customStations.isEmpty {
                     ContentUnavailableView("Search Apple Music", systemImage: "magnifyingglass",
-                                           description: Text("Find a playlist, album, song or station, then tap it to play it."))
+                                           description: Text("Find a song, playlist or album to play, or an artist to make a station from."))
                 }
             } else if browser.isEmpty, browser.searchProblem == nil {
                 if completed == term { ContentUnavailableView.search(text: term) } else { ProgressView("Searching…") }

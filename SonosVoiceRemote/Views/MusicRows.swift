@@ -57,6 +57,60 @@ struct SongRow: View {
     }
 }
 
+/// An artist found in Apple Music, to make a station from.
+struct ArtistRow: View {
+    @Environment(Remote.self) private var remote
+    let catalogID: String
+    let name: String
+    let artwork: Artwork?
+    @Binding var editor: CustomStation?
+    let onPlay: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            picture.frame(width: size, height: size).clipShape(Circle()).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(name).font(.headline).lineLimit(1)
+                Button { playStation() } label: {
+                    // A label in a list keeps its icon as far from its title as a row does.
+                    HStack(spacing: 6) {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                        Text("Create Station")
+                    }
+                    .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
+                .accessibilityLabel("Create Station from \(name)")
+            }
+            Spacer(minLength: 0)
+            RowMenu(label: "Stations from \(name)") {
+                Button("Create Station", systemImage: "dot.radiowaves.left.and.right") { playStation() }
+                Button("Create Custom Station", systemImage: "waveform") {
+                    editor = remote.customStation(ofArtist: catalogID, name: name)
+                }
+            }
+        }
+    }
+
+    private let size: CGFloat = 60
+
+    @ViewBuilder private var picture: some View {
+        if let artwork {
+            ArtworkImage(artwork, width: size, height: size)
+        } else {
+            Image(systemName: "music.mic")
+                .font(.title2.weight(.medium)).foregroundStyle(.white)
+                .frame(width: size, height: size).background(.gray.gradient)
+        }
+    }
+
+    private func playStation() {
+        remote.playStation(ofArtist: catalogID, name: name)
+        // Without a room nothing plays, and the listener is told so.
+        if !remote.selection.isEmpty { onPlay() }
+    }
+}
+
 /// A custom station. Tapping it plays a fresh mix.
 struct CustomStationRow: View {
     @Environment(Remote.self) private var remote

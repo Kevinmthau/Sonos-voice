@@ -71,6 +71,8 @@ final class Remote {
     @ObservationIgnored private let lists: SongLists
     /// Finds the station Apple Music makes from a song.
     @ObservationIgnored var songStation: @Sendable (AppleSongReference) async throws -> SavedItem = { try await SongStation.item(for: $0) }
+    /// Finds the station Apple Music makes from the artist with a catalog ID.
+    @ObservationIgnored var artistStation: @Sendable (String) async throws -> SavedItem = { try await ArtistStation.item(for: $0) }
     /// The coordinator of the chosen rooms' group.
     @ObservationIgnored private var leaderID: String?
     /// A room that was to stay when the leader was asked to leave. Until Sonos says whether the leader did, the music is in this
@@ -880,7 +882,14 @@ final class Remote {
 
     /// Plays the station Apple Music makes from a catalog song in the chosen rooms, as Create Station does.
     func playStation(ofSong catalogID: String, title: String, artist: String = "") {
-        playStation(title: title, artist: artist) { .catalog(catalogID) }
+        let resolve = songStation
+        playStation(title: title, artist: artist) { try await resolve(.catalog(catalogID)) }
+    }
+
+    /// Plays the station Apple Music makes from an artist in the chosen rooms.
+    func playStation(ofArtist catalogID: String, name: String) {
+        let resolve = artistStation
+        playStation(title: name, artist: name) { try await resolve(catalogID) }
     }
 
     /// Whether the song playing now is from Apple Music, so a station can be made from it.
@@ -888,12 +897,13 @@ final class Remote {
 
     func playStationOfCurrentSong() {
         guard live, let leader, let playing = nowPlaying, playing.appleSong != nil else { return }
+        let resolve = songStation
         // The song shown at the tap, even if the next one has started by the time the speaker answers.
         playStation(title: playing.title, artist: playing.artist) { [weak self] in
             guard let self, let song = try await self.speaker(for: leader).appleSong(trackURI: playing.track) else {
                 throw SonosError("The song playing now is not from Apple Music.")
             }
-            return song
+            return try await resolve(song)
         }
     }
 
@@ -903,7 +913,7 @@ final class Remote {
     /// When Apple Music gives no answer about a catalog song, the station is the one played lately, which is known to
     /// exist, or else the one the song's ID names, under the song's name. That one is a guess. Sonos refuses a station
     /// Apple Music lacks, and a guess joins the recent plays only once it was heard.
-    private func playStation(title: String, artist: String, song: @escaping () async throws -> AppleSongReference) {
+    private func playStation(title: String, artist: String, find: @escaping () async throws -> SavedItem) {
         guard !selection.isEmpty else {
             notice = "Choose a room to play in first."
             return
@@ -913,7 +923,6 @@ final class Remote {
         playTask?.cancel()
         let target = selection
         let pending = "station-of:" + UUID().uuidString
-        let resolve = songStation
         loadingOn = nil
         starting = pending
         unheard = nil
@@ -925,7 +934,7 @@ final class Remote {
             var unasked: String?
             do {
                 do {
-                    item = try await resolve(song())
+                    item = try await find()
                 } catch let lookup as SongStation.Unanswered {
                     guard let self else { return }
                     if let kept = self.recentStation(ofSong: lookup.songID) {
@@ -1261,9 +1270,17 @@ extension Remote {
     /// A custom station to edit and play, made from a song found in Apple Music.
     func customStation(of song: SongChoice) -> CustomStation { draft(song.catalogID, title: song.item.title, artist: song.artist) }
 
+    /// The same, made from an artist.
+    func customStation(ofArtist catalogID: String, name: String) -> CustomStation {
+        draft(StationSeed(kind: .artist, catalogID: catalogID, title: name))
+    }
+
     private func draft(_ id: String, title: String, artist: String) -> CustomStation {
-        let seed = StationSeed(kind: .song, catalogID: id, title: title, artist: artist)
-        return CustomStation(name: title.isEmpty ? "Custom Station" : "\(title) Mix", seeds: [seed])
+        draft(StationSeed(kind: .song, catalogID: id, title: title, artist: artist))
+    }
+
+    private func draft(_ seed: StationSeed) -> CustomStation {
+        CustomStation(name: seed.title.isEmpty ? "Custom Station" : "\(seed.title) Mix", seeds: [seed])
     }
 
     private func leaveCustomStation() {
