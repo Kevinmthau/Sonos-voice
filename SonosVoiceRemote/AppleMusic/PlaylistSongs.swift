@@ -175,19 +175,18 @@ enum PlaylistSongs {
     /// Marks the number of an album in the library on this iPhone, which means nothing to Sonos. The app finds its songs by it.
     static let localAlbum = "library-album:"
 
-    /// Every ID an album is known by, in the order to ask Sonos for them. Pass `inLibrary` for an album from the library on
-    /// this iPhone, whose own ID is a number that could be taken for a catalog ID.
-    static func identifiers(_ album: Album, inLibrary: Bool) -> [String] {
+    /// Every ID an album is known by, in the order to ask Sonos for them.
+    static func identifiers(_ album: Album) -> [String] {
         let parameters = PlaybackParameters(album.playParameters)
         var ids = parameters?.serviceIDs(kind: "album") ?? []
         if let url = album.url, url.host?.lowercased() == "music.apple.com", url.pathComponents.contains("album") {
             ids.insert(url.lastPathComponent)
         }
-        return albumIDs(ids, own: album.id.rawValue, inLibrary: inLibrary || parameters?.isLibrary == true)
+        return albumIDs(ids, own: album.id.rawValue, inLibrary: parameters?.isLibrary == true)
     }
 
     /// Sorts out the IDs of an album whose `own` ID is this one. The catalog ID comes first, as it also works when Sonos uses
-    /// another Apple Account.
+    /// another Apple Account. An album `inLibrary` has a number of its own that could be taken for a catalog ID.
     static func albumIDs(_ ids: Set<String>, own: String, inLibrary: Bool) -> [String] {
         let isLocal = inLibrary && !own.hasPrefix("l.")
         let number = isLocal ? persistentID(own) : nil

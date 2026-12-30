@@ -15,7 +15,7 @@ struct Readable<Value: Decodable>: Decodable {
     init(from decoder: Decoder) { value = try? Value(from: decoder) }
 }
 
-/// An Apple Music playlist, album, song or station kept on the home screen.
+/// An Apple Music playlist, album, song or station, with what it takes to play and show it again later.
 struct SavedItem: Codable, Identifiable, Hashable {
     enum Kind: String, Codable { case playlist, station, album, song }
 
@@ -34,4 +34,28 @@ struct SavedItem: Codable, Identifiable, Hashable {
 
     /// Whether both are the same music, though they may have been found in different places.
     func isSame(as other: SavedItem) -> Bool { kind == other.kind && !Set(appleIDs).isDisjoint(with: other.appleIDs) }
+}
+
+/// Something the listener played, kept to play it again.
+enum RecentPlay: Codable, Identifiable, Equatable {
+    case music(SavedItem)
+    /// The station itself, as the listener can play one without saving it.
+    case station(CustomStation)
+
+    var id: String {
+        switch self {
+        case .music(let item): item.id
+        case .station(let station): station.id.uuidString
+        }
+    }
+
+    var music: SavedItem? { if case .music(let item) = self { item } else { nil } }
+
+    func isSame(as other: RecentPlay) -> Bool {
+        switch (self, other) {
+        case (.music(let item), .music(let another)): item.isSame(as: another)
+        case (.station(let station), .station(let another)): station.id == another.id
+        default: false
+        }
+    }
 }

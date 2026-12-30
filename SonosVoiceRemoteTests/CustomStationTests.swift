@@ -282,14 +282,16 @@ final class CustomStationTests: XCTestCase {
         XCTAssertNil(remote.starting)
     }
 
-    func testEditsAndDeletionLeavePlaybackPresetsAndSavedMusicAlone() async {
+    func testEditsAndDeletionLeavePlaybackPresetsAndOtherRecentPlaysAlone() async {
         let remote = await remote()
         let native = SavedItem(id: "ra.11", kind: .station, appleIDs: ["ra.11"], title: "Native", subtitle: "Station", artwork: nil)
-        remote.toggleSaved(native)
+        remote.play(native)
+        await remote.finishStarting()
         remote.savePreset(named: "Breakfast", keepingVolumes: true)
-        let music = defaults.data(forKey: "remote.saved"), presets = defaults.data(forKey: "remote.presets")
+        let presets = defaults.data(forKey: "remote.presets")
         remote.saveCustomStation(station)
         await start(remote)
+        XCTAssertEqual(remote.recentPlays, [.station(station), .music(native)])
         let log = kitchen.log
         var edited = station
         edited.artistMinutes = 60
@@ -298,12 +300,12 @@ final class CustomStationTests: XCTestCase {
         remote.saveCustomStation(edited)
         let reopened = await self.remote()
         XCTAssertEqual(reopened.customStations, [edited])
-        XCTAssertEqual(reopened.saved, [native])
+        XCTAssertEqual(reopened.recentPlays, [.station(edited), .music(native)])
         XCTAssertEqual(reopened.presets, remote.presets)
         reopened.deleteCustomStation(edited)
         XCTAssertTrue(reopened.customStations.isEmpty)
         XCTAssertEqual(kitchen.log, log)
-        XCTAssertEqual(defaults.data(forKey: "remote.saved"), music)
+        XCTAssertEqual(reopened.recentPlays, [.music(native)])
         XCTAssertEqual(defaults.data(forKey: "remote.presets"), presets)
     }
 }
@@ -514,5 +516,32 @@ extension CustomStationTests {
         let again = await self.remote()
         await again.refresh()
         XCTAssertEqual(plays.map(\.track.id), [first, first])
+    }
+}
+
+extension CustomStationTests {
+    func testAStationPlayedOnceIsKeptAmongTheRecentPlaysOnly() async {
+        let remote = await remote()
+        await start(remote)
+        XCTAssertTrue(remote.customStations.isEmpty)
+        let reopened = await self.remote()
+        XCTAssertEqual(reopened.recentPlays, [.station(station)])
+        reopened.deleteCustomStation(station)
+        XCTAssertTrue(reopened.recentPlays.isEmpty)
+        let again = await self.remote()
+        XCTAssertTrue(again.recentPlays.isEmpty)
+    }
+
+    func testAStationThatCannotStartIsNotKept() async {
+        struct Denied: StationCatalogReading {
+            func next() async throws -> StationPool? { throw SonosError("Allow Apple Music access.") }
+        }
+        let remote = await remote()
+        remote.stations.catalog = { _, _, _ in Denied() }
+        remote.playCustomStation(station)
+        XCTAssertEqual(remote.recentPlays, [.station(station)])
+        await remote.finishStarting()
+        XCTAssertNotNil(remote.notice)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
     }
 }

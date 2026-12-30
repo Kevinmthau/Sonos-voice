@@ -9,7 +9,7 @@ struct CustomStationEditor: View {
     @State private var size = PresentationDetent.fraction(0.74)
     @State private var expanded = false
     @State private var confirmingClear = false
-    /// Add Music closes as well when the listener chooses Play.
+    /// Lets the search close as well when the listener chooses Play.
     private let onPlay: () -> Void
 
     init(station: CustomStation, onPlay: @escaping () -> Void = {}) {
@@ -141,7 +141,7 @@ private struct SeedLabel: View {
     }
 }
 
-/// Uses the same library and Apple Music search as Add Music. More than one result can be picked.
+/// Uses the same Apple Music search as the home screen. More than one result can be picked.
 private struct SeedSearch: View {
     @Environment(Remote.self) private var remote
     @Environment(\.dismiss) private var dismiss
@@ -206,23 +206,16 @@ private struct SeedSearch: View {
     }
 
     @ViewBuilder private var matches: some View {
-        let own = browser.ownSongs.songs.compactMap(songSeed)
-        let songs = browser.foundSongs.compactMap(songSeed)
+        let songs = browser.foundSongs.map { StationSeed(kind: .song, catalogID: $0.catalogID, title: $0.item.title, artist: $0.artist) }
         let performers = browser.foundArtists.map { StationSeed(kind: .artist, catalogID: $0.id.rawValue, title: $0.name) }
         if artists {
             ForEach(performers) { row($0) }
         } else {
-            if !own.isEmpty { Section("Your Songs") { ForEach(own) { row($0) } } }
-            if !songs.isEmpty { Section("Songs on Apple Music") { ForEach(songs) { row($0) } } }
+            ForEach(songs) { row($0) }
         }
-        if browser.searchProblem == nil, artists ? performers.isEmpty : own.isEmpty && songs.isEmpty {
+        if browser.searchProblem == nil, artists ? performers.isEmpty : songs.isEmpty {
             Text(artists ? "No matching artists." : "No matching songs.").foregroundStyle(.secondary)
         }
-    }
-
-    private func songSeed(_ song: SongChoice) -> StationSeed? {
-        guard let id = song.catalogID else { return nil }
-        return StationSeed(kind: .song, catalogID: id, title: song.item.title, artist: song.artist)
     }
 
     private func row(_ seed: StationSeed) -> some View {

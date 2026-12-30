@@ -367,7 +367,6 @@ final class RemoteTests: XCTestCase {
             await remote.refresh()
             for room in remote.rooms { remote.toggle(room) }
             await remote.settle()
-            remote.toggleSaved(playlist)
             await Speaker.$playCheckInterval.withValue(.milliseconds(10)) {
                 remote.play(playlist)
                 await wait { remote.loading != nil }
@@ -928,7 +927,6 @@ final class RemoteTests: XCTestCase {
         home["Kitchen"].delays["AddMultipleURIsToQueue"] = 0.05
         let remote = await remoteInTheKitchen(home, songs: long)
         toggle("Living Room", on: remote)
-        remote.toggleSaved(playlist)
         remote.play(playlist)
         await wait { remote.loading != nil }
         XCTAssertEqual(remote.selectedRooms.map(\.name), ["Kitchen", "Living Room"])
@@ -1524,22 +1522,6 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(home["Kitchen"].queue, ["1"])
     }
 
-    func testRemembersSavedAlbumsAndSongs() async {
-        let home = FixtureHousehold([["Kitchen"]])
-        let first = remote(home)
-        first.toggleSaved(album)
-        first.toggleSaved(song)
-        XCTAssertEqual(remote(home).saved, [album, song])
-
-        // The same album found in the catalog is the one saved from the library. The song's station is not the song.
-        let found = SavedItem(id: "268443092", kind: .album, appleIDs: ["268443092"], title: "Kind of Blue", subtitle: "", artwork: nil)
-        XCTAssertTrue(first.isSaved(found))
-        XCTAssertFalse(first.isStationSaved(ofSong: "268443131"))
-        XCTAssertFalse(first.isSaved(SavedItem(id: "268443092", kind: .song, appleIDs: ["268443092"], title: "", subtitle: "", artwork: nil)))
-        first.toggleSaved(found)
-        XCTAssertEqual(first.saved, [song])
-    }
-
     func testTellsTheIDsOfAnAlbumApart() {
         XCTAssertEqual(PlaylistSongs.albumIDs([], own: "268443092", inLibrary: false), ["268443092"])
         XCTAssertEqual(PlaylistSongs.albumIDs(["268443092"], own: "l.AbC", inLibrary: false), ["268443092", "l.AbC"])
@@ -1551,8 +1533,8 @@ final class RemoteTests: XCTestCase {
     }
 
     /// Albums as Apple Music's API describes them, read by MusicKit.
-    private func albumIDs(_ json: String, inLibrary: Bool) throws -> [String] {
-        PlaylistSongs.identifiers(try JSONDecoder().decode(Album.self, from: Data(json.utf8)), inLibrary: inLibrary)
+    private func albumIDs(_ json: String) throws -> [String] {
+        PlaylistSongs.identifiers(try JSONDecoder().decode(Album.self, from: Data(json.utf8)))
     }
 
     func testANumberOnlyThisIPhoneKnowsIsNeverACatalogID() throws {
@@ -1560,13 +1542,12 @@ final class RemoteTests: XCTestCase {
             #"{"id":"\#(id)","type":"library-albums","attributes":{"name":"Mine","artistName":"Me","trackCount":1,"playParams":\#(parameters)}}"#
         }
         let catalog = #"{"id":"268443092","kind":"album"}"#
-        XCTAssertEqual(try albumIDs(album("268443092", catalog), inLibrary: false), ["268443092"])
+        XCTAssertEqual(try albumIDs(album("268443092", catalog)), ["268443092"])
         let library = #"{"id":"l.AbC","kind":"album","isLibrary":true,"catalogId":"268443092"}"#
-        XCTAssertEqual(try albumIDs(album("l.AbC", library), inLibrary: false), ["268443092", "l.AbC"])
+        XCTAssertEqual(try albumIDs(album("l.AbC", library)), ["268443092", "l.AbC"])
         // The play parameters say it is from the library, wherever it was found, and can hold the number twice.
         let local = #"{"id":"4815162342","kind":"album","isLibrary":true,"libraryId":"4815162343"}"#
-        XCTAssertEqual(try albumIDs(album("4815162342", local), inLibrary: true), ["library-album:4815162342"])
-        XCTAssertEqual(try albumIDs(album("4815162342", local), inLibrary: false), ["library-album:4815162342"])
+        XCTAssertEqual(try albumIDs(album("4815162342", local)), ["library-album:4815162342"])
     }
 
     func testTheNumberOfALibrarySongIsNeverACatalogID() async throws {
@@ -1618,95 +1599,7 @@ final class RemoteTests: XCTestCase {
         } catch {}
     }
 
-    // MARK: The library, a page at a time
-
-    /// Answers requests for pages of the library in the order a test chooses.
-    @MainActor private final class Pages {
-        private var waiting: [(key: String, answer: CheckedContinuation<LibraryMusic.Page, Error>)] = []
-
-        func read(_ term: String, _ start: Int) async throws -> LibraryMusic.Page {
-            try await withCheckedThrowingContinuation { waiting.append(("\(term) \(start)", $0)) }
-        }
-
-        func answer(_ term: String, _ start: Int, _ result: Result<LibraryMusic.Page, Error>) async throws {
-            let key = "\(term) \(start)"
-            for _ in 0..<500 where !waiting.contains(where: { $0.key == key }) { try await Task.sleep(for: .milliseconds(2)) }
-            let index = try XCTUnwrap(waiting.firstIndex { $0.key == key }, "Nobody asked for \(key)")
-            waiting.remove(at: index).answer.resume(with: result)
-        }
-    }
-
-    private func page(_ ids: Range<Int>) -> LibraryMusic.Page {
-        LibraryMusic.Page(songs: ids.compactMap { id in
-            try? JSONDecoder().decode(Song.self, from: Data(#"{"id":"\#(id)","type":"songs","attributes":{"name":"Song","artistName":"Me","playParams":{"id":"\#(id)","kind":"song"}}}"#.utf8))
-        }.compactMap { SongChoice($0) }, count: ids.count)
-    }
-
-    func testALibraryGoesOnAfterAPageThatFailed() async throws {
-        let pages = Pages()
-        let library = LibraryMusic(.songs) { try await pages.read($1, $2) }
-        async let first: Void = library.load(matching: "")
-        try await pages.answer("", 0, .success(page(1..<101)))
-        await first
-        XCTAssertEqual(library.items.songs.count, 100)
-
-        async let failing: Void = library.loadMore()
-        try await pages.answer("", 100, .failure(URLError(.notConnectedToInternet)))
-        await failing
-        XCTAssertNotNil(library.pageProblem)
-        XCTAssertNil(library.problem)
-        XCTAssertEqual(library.items.songs.count, 100)
-
-        async let again: Void = library.loadMore()
-        try await pages.answer("", 100, .success(page(101..<111)))
-        await again
-        XCTAssertNil(library.pageProblem)
-        XCTAssertTrue(library.isComplete)
-        XCTAssertEqual(library.items.songs.map(\.id), (1..<111).map(String.init))
-    }
-
-    func testAListThatCouldNotBeReadAgainIsKeptButNotForAnotherSearch() async throws {
-        let pages = Pages()
-        let library = LibraryMusic(.songs) { try await pages.read($1, $2) }
-        async let first: Void = library.load(matching: "")
-        try await pages.answer("", 0, .success(page(1..<101)))
-        await first
-        async let refresh: Void = library.load(matching: "")
-        try await pages.answer("", 0, .failure(URLError(.notConnectedToInternet)))
-        await refresh
-        XCTAssertNotNil(library.problem)
-        XCTAssertEqual(library.items.songs.count, 100)
-
-        async let search: Void = library.load(matching: "blue")
-        try await pages.answer("blue", 0, .failure(URLError(.notConnectedToInternet)))
-        await search
-        XCTAssertNotNil(library.problem)
-        XCTAssertEqual(library.items.count, 0)
-        XCTAssertEqual(library.term, "blue")
-
-        async let again: Void = library.load(matching: "blue")
-        try await pages.answer("blue", 0, .success(page(1..<3)))
-        await again
-        XCTAssertNil(library.problem)
-        XCTAssertEqual(library.items.songs.count, 2)
-    }
-
-    func testALateAnswerDoesNotReplaceANewerSearch() async throws {
-        let pages = Pages()
-        let library = LibraryMusic(.songs) { try await pages.read($1, $2) }
-        async let refresh: Void = library.load(matching: "")
-        try await Task.sleep(for: .milliseconds(20))
-        async let search: Void = library.load(matching: "blue")
-        try await pages.answer("blue", 0, .success(page(1..<3)))
-        await search
-        try await pages.answer("", 0, .success(page(1..<101)))
-        await refresh
-        XCTAssertEqual(library.term, "blue")
-        XCTAssertEqual(library.items.songs.count, 2)
-        XCTAssertTrue(library.isComplete)
-    }
-
-    func testASongIsSavedByTheIDsSonosKnows() {
+    func testASongIsKeptByTheIDsSonosKnows() {
         func ids(_ identifiers: Set<String>) -> [String]? {
             SongChoice.item(identifiers: identifiers, title: "Blue in Green", artist: "Miles Davis", artwork: nil)?.appleIDs
         }
@@ -1838,7 +1731,6 @@ final class RemoteTests: XCTestCase {
             await remote.refresh()
             for room in remote.rooms { remote.toggle(room) }
             await remote.settle()
-            remote.toggleSaved(playlist)
             remote.play(playlist)
             await wait { remote.loading != nil }
 
@@ -1919,7 +1811,6 @@ final class RemoteTests: XCTestCase {
             remote.toggle(room("Kitchen", remote))
             remote.toggle(room("Office", remote))
             await remote.settle()
-            remote.toggleSaved(playlist)
             remote.play(playlist)
             await wait { remote.loading != nil }
 
@@ -2024,7 +1915,7 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(second, expected)
         XCTAssertEqual(library.read, [playlist.id])
 
-        // A playlist no longer saved is forgotten.
+        // A playlist that is no longer among those played last is forgotten.
         await later.refresh([], read: library.songs)
         _ = try await titles(later, library)
         XCTAssertEqual(library.read, [playlist.id, playlist.id])
@@ -2080,7 +1971,7 @@ final class RemoteTests: XCTestCase {
         }
     }
 
-    func testCreateStationPlaysTheSongsOwnStationInTheCheckedRoomsAndCanBeSaved() async {
+    func testCreateStationPlaysTheSongsOwnStationInTheCheckedRooms() async {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         home["Kitchen"].queue = ["1", "2"]
         let remote = remote(home)
@@ -2105,20 +1996,14 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.starting)
         XCTAssertNil(remote.creatingStation)
         XCTAssertEqual(remote.nowPlaying?.title, "Blue In Green Station")
-        XCTAssertEqual(remote.createdStation, songStation)
 
-        // The station is offered for saving while it plays, and kept with its name and artwork.
-        XCTAssertEqual(remote.stationToSave, songStation)
-        remote.toggleSaved(songStation)
-        XCTAssertNil(remote.stationToSave)
-        XCTAssertTrue(remote.isStationSaved(ofSong: "268443131"))
+        // It is kept with its name and artwork, and plays again like any other station.
+        XCTAssertEqual(remote.recentPlays, [.music(songStation)])
         let later = self.remote(home)
-        XCTAssertEqual(later.saved, [songStation])
-
-        // A saved song station plays like any other station.
+        XCTAssertEqual(later.recentPlays, [.music(songStation)])
         await later.refresh()
         home["Kitchen"].state = "STOPPED"
-        later.play(later.saved[0])
+        later.play(songStation)
         await later.finishStarting()
         XCTAssertEqual(home["Kitchen"].state, "PLAYING")
         XCTAssertNil(later.notice)
@@ -2163,7 +2048,7 @@ final class RemoteTests: XCTestCase {
         XCTAssertTrue(home.players.allSatisfy { $0.requested.isEmpty && !$0.log.contains("Play") })
         XCTAssertNil(remote.starting)
         XCTAssertNil(remote.creatingStation)
-        XCTAssertNil(remote.createdStation)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
         XCTAssertNil(remote.notice)
     }
 
@@ -2203,10 +2088,10 @@ final class RemoteTests: XCTestCase {
 
         XCTAssertEqual(remote.notice, "The Sonos group changed. Check the rooms and try again.")
         XCTAssertFalse(home["Kitchen"].log.contains("Play"))
-        XCTAssertNil(remote.createdStation)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
     }
 
-    func testAStationAppleMusicLacksIsReportedAndNotOfferedForSaving() async {
+    func testAStationAppleMusicLacksIsReportedAndNotKept() async {
         let home = FixtureHousehold([["Kitchen"]])
         home.missingStations = ["ra.268443131"]
         home["Kitchen"].source = home["Kitchen"].queueURI
@@ -2220,8 +2105,7 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(remote.notice, "Sonos could not play “Blue In Green Station” (error 701). Apple Music may not offer this station in your "
                        + "country, or the Apple Music account linked to Sonos cannot play it.")
         XCTAssertEqual(home["Kitchen"].source, home["Kitchen"].queueURI)
-        XCTAssertNil(remote.createdStation)
-        XCTAssertNil(remote.stationToSave)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
         XCTAssertNil(remote.creatingStation)
     }
 
@@ -2265,10 +2149,7 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.notice)
         XCTAssertNil(remote.starting)
         XCTAssertNil(remote.creatingStation)
-        XCTAssertEqual(remote.createdStation, station)
-        XCTAssertEqual(remote.stationToSave, station)
-        remote.toggleSaved(station)
-        XCTAssertTrue(remote.isStationSaved(ofSong: "268443131"))
+        XCTAssertEqual(remote.recentPlays, [.music(station)])
     }
 
     func testAStationNobodyConfirmedIsReportedWhenSonosRefusesIt() async {
@@ -2287,12 +2168,11 @@ final class RemoteTests: XCTestCase {
                        + "country, or the Apple Music account linked to Sonos cannot play it. Apple Music could not be asked about this song "
                        + "(Failed to request developer token), so the station was a guess.")
         XCTAssertEqual(home["Kitchen"].source, home["Kitchen"].queueURI)
-        XCTAssertNil(remote.createdStation)
-        XCTAssertNil(remote.stationToSave)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
         XCTAssertNil(remote.creatingStation)
     }
 
-    func testAStationNobodyConfirmedIsOfferedForSavingOnlyOnceItIsHeard() async {
+    func testAStationNobodyConfirmedIsKeptOnlyOnceItIsHeard() async {
         let home = FixtureHousehold([["Kitchen"]])
         home.silentStations = ["ra.268443131"]
         let remote = remote(home)
@@ -2308,21 +2188,17 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.notice)
         XCTAssertNil(remote.starting)
         XCTAssertNil(remote.creatingStation)
-        XCTAssertNil(remote.stationToSave)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
         await remote.refresh()
-        XCTAssertNil(remote.stationToSave)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
 
         // A later reading shows it playing.
         home["Kitchen"].state = "PLAYING"
         await remote.refresh()
-        XCTAssertEqual(remote.stationToSave?.id, "ra.268443131")
-        // Once heard, it stays on offer while it is the rooms' source, as a confirmed station does.
-        home["Kitchen"].state = "PAUSED_PLAYBACK"
-        await remote.refresh()
-        XCTAssertEqual(remote.stationToSave?.id, "ra.268443131")
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["ra.268443131"])
     }
 
-    func testAStationThatPlaysIsOfferedThoughTheFirstReadingIsLost() async {
+    func testAStationThatPlaysIsKeptThoughTheFirstReadingIsLost() async {
         let home = FixtureHousehold([["Kitchen"]])
         home["Kitchen"].queue = ["1", "2"]
         home["Kitchen"].source = home["Kitchen"].queueURI
@@ -2340,12 +2216,12 @@ final class RemoteTests: XCTestCase {
 
         XCTAssertEqual(home["Kitchen"].state, "PLAYING")
         XCTAssertNil(remote.notice)
-        XCTAssertNil(remote.stationToSave)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
         await remote.refresh()
-        XCTAssertEqual(remote.stationToSave?.id, "ra.268443131")
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["ra.268443131"])
     }
 
-    func testAStationStillStartingIsOfferedOnceItPlays() async {
+    func testAStationStillStartingIsKeptOnceItPlays() async {
         let home = FixtureHousehold([["Kitchen"]])
         let remote = remote(home)
         remote.songStation = noAnswer
@@ -2362,14 +2238,14 @@ final class RemoteTests: XCTestCase {
         XCTAssertNil(remote.notice)
         XCTAssertNil(remote.starting)
         XCTAssertNil(remote.creatingStation)
-        XCTAssertNil(remote.stationToSave)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
         home["Kitchen"].afterAction = nil
         home["Kitchen"].state = "PLAYING"
         await remote.refresh()
-        XCTAssertEqual(remote.stationToSave?.id, "ra.268443131")
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["ra.268443131"])
     }
 
-    func testAStationPausedBeforeItIsHeardIsOfferedOnceItPlays() async {
+    func testAStationPausedBeforeItIsHeardIsKeptOnceItPlays() async {
         let home = FixtureHousehold([["Kitchen"]])
         let remote = remote(home)
         remote.songStation = noAnswer
@@ -2384,20 +2260,20 @@ final class RemoteTests: XCTestCase {
 
         // The pause is someone's choice, so nothing is said. Nobody heard the station yet.
         XCTAssertNil(remote.notice)
-        XCTAssertNil(remote.stationToSave)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
         // Telling the speaker to play is not hearing it play.
         home["Kitchen"].afterAction = nil
         home["Kitchen"].setDelay(0.3, for: "Play")
         remote.togglePlayback()
         XCTAssertEqual(remote.nowPlaying?.state, "PLAYING")
-        XCTAssertNil(remote.stationToSave)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
         try? await Task.sleep(for: .milliseconds(600))
         await remote.refresh()
         XCTAssertEqual(home["Kitchen"].state, "PLAYING")
-        XCTAssertEqual(remote.stationToSave?.id, "ra.268443131")
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["ra.268443131"])
     }
 
-    func testChangingRoomsRightAfterAGuessedStationStartsKeepsItOnOffer() async {
+    func testAGuessedStationIsKeptThoughTheRoomsChangeRightAfterItStarts() async {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         let remote = remote(home)
         remote.songStation = noAnswer
@@ -2409,7 +2285,7 @@ final class RemoteTests: XCTestCase {
         }
         remote.playStation(ofSong: "268443131", title: "Blue In Green")
         await remote.finishStarting()
-        XCTAssertNil(remote.stationToSave)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
 
         // A second room is checked while the speaker is still getting the station.
         home["Kitchen"].afterAction = nil
@@ -2421,10 +2297,10 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(home.layout, [["Kitchen", "Office"]])
         XCTAssertTrue(home["Kitchen"].source.hasPrefix("x-sonosapi-radio:radio%3ara.268443131?"), home["Kitchen"].source)
         XCTAssertNil(remote.notice)
-        XCTAssertEqual(remote.stationToSave?.id, "ra.268443131")
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["ra.268443131"])
     }
 
-    func testAStationAppleMusicConfirmedIsOfferedWithoutBeingHeard() async {
+    func testAStationAppleMusicConfirmedIsKeptWithoutBeingHeard() async {
         let home = FixtureHousehold([["Kitchen"]])
         home.silentStations = ["ra.268443131"]
         let remote = remote(home)
@@ -2434,29 +2310,29 @@ final class RemoteTests: XCTestCase {
         remote.playStation(ofSong: "268443131", title: "Blue In Green")
         await remote.finishStarting()
         XCTAssertNil(remote.notice)
-        XCTAssertEqual(remote.createdStation, songStation)
-        XCTAssertEqual(remote.stationToSave, songStation)
+        XCTAssertEqual(remote.recentPlays, [.music(songStation)])
     }
 
-    func testTheSavedStationIsPlayedWhenAppleMusicGivesNoAnswer() async {
+    func testTheStationPlayedLatelyIsPlayedWhenAppleMusicGivesNoAnswer() async {
         let home = FixtureHousehold([["Kitchen"]])
         // Apple Music once answered for song 268443131 with the same song under another ID. Sonos has no station by the old one.
         home.missingStations = ["ra.268443131"]
         let kept = SavedItem(id: "ra.300865222", kind: .station, appleIDs: ["ra.300865222", "ra.268443131"], title: "Blue In Green Station",
                              subtitle: "Station · Miles Davis", artwork: URL(string: "https://example.com/a.jpg"))
         let remote = remote(home)
-        remote.toggleSaved(kept)
-        remote.songStation = noAnswer
         await remote.refresh()
         remote.toggle(room("Kitchen", remote))
+        remote.play(kept)
+        await remote.finishStarting()
+        home["Kitchen"].state = "STOPPED"
+        remote.songStation = noAnswer
         remote.playStation(ofSong: "268443131", title: "Blue In Green", artist: "Miles Davis")
         await remote.finishStarting()
 
         XCTAssertEqual(home["Kitchen"].source, "x-sonosapi-radio:radio%3ara.300865222?sid=204&flags=8300")
         XCTAssertEqual(home["Kitchen"].state, "PLAYING")
         XCTAssertNil(remote.notice)
-        XCTAssertEqual(remote.saved, [kept])
-        XCTAssertNil(remote.stationToSave)
+        XCTAssertEqual(remote.recentPlays, [.music(kept)])
     }
 
     func testWhatAppleMusicSaidAboutTheSongIsKeptWhenItStopsAnswering() async {
@@ -2475,10 +2351,7 @@ final class RemoteTests: XCTestCase {
 
         XCTAssertEqual(home["Kitchen"].source, "x-sonosapi-radio:radio%3ara.300865222?sid=204&flags=8300")
         XCTAssertNil(remote.notice)
-        XCTAssertEqual(remote.createdStation, described)
-        remote.toggleSaved(described)
-        // The row of the song asked for shows its station as saved.
-        XCTAssertTrue(remote.isStationSaved(ofSong: "268443131"))
+        XCTAssertEqual(remote.recentPlays, [.music(described)])
     }
 
     func testAGuessedStationThatFailsForAnotherReasonSaysNothingOfTheGuess() async {
@@ -2500,7 +2373,7 @@ final class RemoteTests: XCTestCase {
 
         XCTAssertEqual(remote.notice, "The Sonos group changed. Check the rooms and try again.")
         XCTAssertFalse(home["Kitchen"].log.contains("Play"))
-        XCTAssertNil(remote.createdStation)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
     }
 
     func testCreateStationFromTheSongPlayingNowWhenAppleMusicGivesNoAnswer() async {
@@ -2519,20 +2392,10 @@ final class RemoteTests: XCTestCase {
         await remote.finishStarting()
 
         XCTAssertTrue(kitchen.source.hasPrefix("x-sonosapi-radio:radio%3ara.1440950520?"), kitchen.source)
-        XCTAssertEqual(remote.createdStation, SavedItem(id: "ra.1440950520", kind: .station, appleIDs: ["ra.1440950520"],
-                                                        title: "Down On the Corner Station",
-                                                        subtitle: "Station · Creedence Clearwater Revival", artwork: nil))
+        XCTAssertEqual(remote.recentPlays, [.music(SavedItem(id: "ra.1440950520", kind: .station, appleIDs: ["ra.1440950520"],
+                                                             title: "Down On the Corner Station",
+                                                             subtitle: "Station · Creedence Clearwater Revival", artwork: nil))])
         XCTAssertNil(remote.notice)
-    }
-
-    func testAStationIsNotSavedUnplayedWhenAppleMusicGivesNoAnswer() async {
-        let home = FixtureHousehold([["Kitchen"]])
-        let remote = remote(home)
-        remote.songStation = noAnswer
-        await remote.toggleStation(ofSong: "268443131")
-        XCTAssertEqual(remote.notice, "Failed to request developer token")
-        XCTAssertTrue(remote.saved.isEmpty)
-        XCTAssertTrue(home["Kitchen"].log.isEmpty)
     }
 
     func testCreateStationFromTheSongPlayingNow() async {
@@ -2556,7 +2419,7 @@ final class RemoteTests: XCTestCase {
 
         XCTAssertEqual(lookups.songs, [.catalog("1440950520")])
         XCTAssertEqual(kitchen.source, "x-sonosapi-radio:radio%3ara.1440950520?sid=204&flags=8300&sn=18")
-        XCTAssertEqual(remote.createdStation?.title, "Song 1440950520 Station")
+        XCTAssertEqual(remote.recentPlays.first?.music?.title, "Song 1440950520 Station")
         XCTAssertNil(remote.notice)
     }
 
@@ -2602,7 +2465,7 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(home["Kitchen"].source, home["Kitchen"].queueURI)
         XCTAssertFalse(home["Kitchen"].requested.contains { $0.uri.contains("ra.268443131") })
         XCTAssertNil(remote.creatingStation)
-        XCTAssertNil(remote.createdStation)
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["pl.jazz"])
         XCTAssertNil(remote.starting)
     }
 
@@ -2624,25 +2487,6 @@ final class RemoteTests: XCTestCase {
         XCTAssertTrue(home["Kitchen"].requested.isEmpty)
     }
 
-    func testSavesAndRemovesASongsStationWithoutPlayingIt() async {
-        let home = FixtureHousehold([["Kitchen"]])
-        let remote = remote(home)
-        remote.songStation = stationLookup(SongLookups())
-        await remote.toggleStation(ofSong: "268443131")
-        XCTAssertEqual(remote.saved, [songStation])
-        XCTAssertTrue(remote.isStationSaved(ofSong: "268443131"))
-        XCTAssertFalse(remote.isStationSaved(ofSong: "300865222"))
-        XCTAssertEqual(self.remote(home).saved, [songStation])
-        await remote.toggleStation(ofSong: "268443131")
-        XCTAssertTrue(remote.saved.isEmpty)
-        XCTAssertTrue(home["Kitchen"].log.isEmpty)
-
-        remote.songStation = { _ in throw SonosError("Apple Music no longer has this song.") }
-        await remote.toggleStation(ofSong: "268443131")
-        XCTAssertEqual(remote.notice, "Apple Music no longer has this song.")
-        XCTAssertTrue(remote.saved.isEmpty)
-    }
-
     func testOnlyTheSongsOwnStationIsAccepted() throws {
         let item = try SongStation.item(stationID: "ra.268443131", songID: "268443131", name: "Blue In Green Station",
                                         artist: "Miles Davis", artwork: nil)
@@ -2655,30 +2499,143 @@ final class RemoteTests: XCTestCase {
         XCTAssertThrowsError(try SongStation.item(stationID: "pl.268443131", songID: "268443131", name: "", artist: "", artwork: nil))
     }
 
-    func testRemembersPresetsSavedMusicAndRooms() async {
+    func testRemembersPresetsAndRooms() async {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         let first = remote(home)
         await first.refresh()
         first.toggle(room("Office", first))
         await first.settle()
         first.savePreset(named: "Desk", keepingVolumes: false)
-        first.toggleSaved(playlist)
-        first.toggleSaved(station)
-        XCTAssertTrue(first.isSaved(SavedItem(id: "p.jazz", kind: .playlist, appleIDs: ["p.jazz"], title: "Jazz", subtitle: "", artwork: nil)))
-        first.moveSaved(from: IndexSet(integer: 1), to: 0)
 
         let second = remote(home)
         XCTAssertEqual(second.presets.map(\.name), ["Desk"])
-        XCTAssertEqual(second.saved.map(\.title), ["Chill", "Jazz"])
         XCTAssertEqual(second.selectedRooms.map(\.name), ["Office"])
         await second.refresh()
         XCTAssertEqual(second.selectedRooms.map(\.name), ["Office"])
 
-        second.toggleSaved(station)
         second.delete(second.presets[0])
-        let third = remote(home)
-        XCTAssertEqual(third.saved.map(\.title), ["Jazz"])
-        XCTAssertTrue(third.presets.isEmpty)
+        XCTAssertTrue(remote(home).presets.isEmpty)
+    }
+
+    // MARK: Recent plays
+
+    private func songItem(_ id: Int) -> SavedItem {
+        SavedItem(id: "\(id)", kind: .song, appleIDs: ["\(id)"], title: "Song \(id)", subtitle: "Song", artwork: nil)
+    }
+
+    /// A remote that controls the kitchen and has played `items` there, one after the other.
+    private func remote(_ home: FixtureHousehold, played items: [SavedItem]) async -> Remote {
+        let remote = remote(home)
+        await remote.refresh()
+        if remote.selection.isEmpty { remote.toggle(room("Kitchen", remote)) }
+        await remote.settle()
+        for item in items { await play(item, on: remote) }
+        return remote
+    }
+
+    /// Plays an item without the pauses between looks at whether it plays.
+    private func play(_ item: SavedItem, on remote: Remote) async {
+        await Speaker.$playCheckInterval.withValue(.milliseconds(1)) {
+            remote.play(item)
+            await remote.finishStarting()
+        }
+    }
+
+    func testKeepsTheFiveThingsPlayedLast() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["pl.jazz"] = ["1", "2"]
+        let remote = await remote(home, played: (1...4).map(songItem) + [playlist, station])
+        XCTAssertNil(remote.notice)
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["ra.123", "pl.jazz", "4", "3", "2"])
+        // Playing one again moves it up, and costs no other its place.
+        remote.play(songItem(3))
+        await remote.finishStarting()
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["3", "ra.123", "pl.jazz", "4", "2"])
+        XCTAssertEqual(self.remote(home).recentPlays, remote.recentPlays)
+    }
+
+    func testTheSameMusicFoundElsewhereIsKeptOnce() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.playlists["pl.jazz"] = ["1", "2"]
+        let shared = SavedItem(id: "p.jazz", kind: .playlist, appleIDs: ["p.jazz", "pl.jazz"], title: "Jazz", subtitle: "Playlist", artwork: nil)
+        // A song's station is not the song.
+        let songOfStation = SavedItem(id: "123", kind: .song, appleIDs: ["123"], title: "Chill", subtitle: "Song", artwork: nil)
+        let remote = await remote(home, played: [playlist, station, songOfStation, shared])
+        XCTAssertEqual(remote.recentPlays, [.music(shared), .music(songOfStation), .music(station)])
+    }
+
+    func testWhatIsStartingLeadsTheListButStaysOnlyIfItPlays() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home.refusedSongs = ["9"]
+        let remote = await remote(home, played: [songItem(1), songItem(2)])
+        remote.play(songItem(9))
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["9", "2", "1"])
+        await remote.finishStarting()
+        XCTAssertNotNil(remote.notice)
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["2", "1"])
+        XCTAssertEqual(self.remote(home).recentPlays.map(\.id), ["2", "1"])
+
+        // Without a room nothing plays.
+        remote.clearRooms()
+        await remote.settle()
+        remote.play(songItem(1))
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["2", "1"])
+    }
+
+    func testALongPlaylistIsKeptFromItsFirstSongOn() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        home["Kitchen"].delays["AddMultipleURIsToQueue"] = 0.01
+        let remote = await remote(home, played: [])
+        remote.songs = { [long] _ in Self.tracks(long) }
+        remote.play(playlist)
+        await wait { remote.loading != nil }
+        // The app reads the speakers every few seconds. At first the speaker is still getting the song.
+        for _ in 0..<3 { await remote.refresh() }
+        // It is kept while the other songs are still being added.
+        XCTAssertNotNil(remote.starting)
+        XCTAssertEqual(self.remote(home).recentPlays, [.music(playlist)])
+        remote.clearRooms()
+        await remote.settle()
+        XCTAssertEqual(remote.recentPlays, [.music(playlist)])
+    }
+
+    func testALongPlaylistSonosAddsButDoesNotPlayIsNotKept() async {
+        for refusesPlay in [true, false] {
+            startAfresh()
+            let home = FixtureHousehold([["Kitchen"]])
+            let kitchen = home["Kitchen"]
+            let remote = await remote(home, played: (1...5).map(songItem))
+            let before = ["5", "4", "3", "2", "1"]
+            XCTAssertEqual(remote.recentPlays.map(\.id), before)
+
+            // Sonos takes the songs, and either refuses to play or finds that it can play none of them.
+            kitchen.state = "STOPPED"
+            if refusesPlay { kitchen.faulting = ["Play"] } else { home.unplayableSongs = Set(long) }
+            remote.songs = { [long] _ in Self.tracks(long) }
+            await play(playlist, on: remote)
+            XCTAssertGreaterThan(kitchen.songsAdded, 1)
+            XCTAssertNotNil(remote.notice)
+            XCTAssertEqual(remote.recentPlays.map(\.id), before, "refuses Play: \(refusesPlay)")
+
+            // Music that plays from the queue later is no sign of that playlist.
+            kitchen.state = "PLAYING"
+            await remote.refresh()
+            XCTAssertEqual(remote.recentPlays.map(\.id), before, "refuses Play: \(refusesPlay)")
+            XCTAssertEqual(self.remote(home).recentPlays.map(\.id), before, "refuses Play: \(refusesPlay)")
+        }
+    }
+
+    func testMusicSavedWithAnEarlierVersionStandsInForRecentPlays() async throws {
+        let home = FixtureHousehold([["Kitchen"]])
+        let music = try JSONEncoder().encode((1...7).map(songItem))
+        defaults.set(music, forKey: "remote.saved")
+        let remote = await remote(home, played: [])
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["1", "2", "3", "4", "5"])
+        remote.play(songItem(9))
+        await remote.finishStarting()
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["9", "1", "2", "3", "4"])
+        XCTAssertEqual(self.remote(home).recentPlays.map(\.id), ["9", "1", "2", "3", "4"])
+        XCTAssertEqual(defaults.data(forKey: "remote.saved"), music)
     }
 
     func testKeepsPresetsSavedByTheEarlierApp() throws {
@@ -3081,7 +3038,7 @@ final class RemoteTests: XCTestCase {
         defaults.set(presets, forKey: "remote.presets")
         let home = FixtureHousehold([["Kitchen"]])
         let remote = remote(home)
-        XCTAssertEqual(remote.saved.map(\.title), ["Jazz"])
+        XCTAssertEqual(remote.recentPlays.map(\.id), ["pl.jazz"])
         XCTAssertEqual(remote.presets.map(\.name), ["Desk"])
 
         await remote.refresh()
