@@ -2,7 +2,7 @@ import SonosLAN
 import SwiftUI
 
 /// What the chosen rooms are playing, with the controls to pause it or skip a song.
-/// Tapping an Apple Music song offers Create Station. A station made from a song can be saved from here while it plays.
+/// Tapping an Apple Music song offers to make a station from it.
 struct PlayerBar: View {
     @Environment(Remote.self) private var remote
     @Binding var editor: CustomStation?
@@ -84,12 +84,6 @@ struct PlayerBar: View {
                 .accessibilityHint("Shows station options")
             } else {
                 song(playing)
-            }
-            if remote.stationToSave != nil {
-                Button { if let station = remote.stationToSave { remote.toggleSaved(station) } } label: {
-                    Image(systemName: "plus.circle").frame(width: 40, height: 40)
-                }
-                .accessibilityLabel("Save Station to Music")
             }
             Button { remote.togglePlayback() } label: {
                 Image(systemName: playing?.isPlaying == true ? "pause.fill" : "play.fill").frame(width: 40, height: 40)

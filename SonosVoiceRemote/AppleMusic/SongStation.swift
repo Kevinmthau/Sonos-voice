@@ -2,27 +2,26 @@ import Foundation
 import MusicKit
 import SonosLAN
 
-/// A song found in Apple Music, to save by itself or to make a station from.
+/// A song found in Apple Music, to play by itself or to make a station from.
 struct SongChoice: Identifiable {
     let item: SavedItem
-    /// Nil for a song the listener added from elsewhere, which Apple Music can make no station from.
-    let catalogID: String?
+    let catalogID: String
     let artist: String
     let artwork: Artwork?
     var id: String { item.id }
 
-    /// Nil when Sonos cannot be asked for the song, as when it has left Apple Music. Pass `identifiers` from
-    /// `PlaylistSongs.identifiers(of:)` for songs of the library.
-    init?(_ song: Song, identifiers: Set<String>? = nil) {
-        let ids = identifiers ?? PlaylistSongs.identifiers(song)
-        guard let item = Self.item(identifiers: ids, title: song.title, artist: song.artistName, artwork: MusicChoice.address(song.artwork)) else { return nil }
+    /// Nil when Sonos cannot be asked for the song, as when it has left Apple Music.
+    init?(_ song: Song) {
+        let ids = PlaylistSongs.identifiers(song)
+        guard let catalogID = PlaylistSongs.catalogID(among: ids),
+              let item = Self.item(identifiers: ids, title: song.title, artist: song.artistName, artwork: MusicChoice.address(song.artwork)) else { return nil }
         self.item = item
-        catalogID = PlaylistSongs.catalogID(among: ids)
+        self.catalogID = catalogID
         artist = song.artistName
         artwork = song.artwork
     }
 
-    /// The item to save for a song. Sonos is asked for the catalog ID first, as in a playlist.
+    /// The item to play for a song. Sonos is asked for the catalog ID first, as in a playlist.
     static func item(identifiers: Set<String>, title: String, artist: String, artwork: URL?) -> SavedItem? {
         let library = identifiers.filter { $0.hasPrefix("i.") }
         let ids = [PlaylistSongs.catalogID(among: identifiers), library.count == 1 ? library.first : nil].compactMap { $0 }
@@ -31,7 +30,7 @@ struct SongChoice: Identifiable {
     }
 }
 
-/// Makes the station Apple Music's Create Station makes from a song, as an item Sonos plays and the app saves.
+/// Makes the station Apple Music's Create Station makes from a song, as an item Sonos plays and the app can play again.
 ///
 /// Apple Music names a song's station `ra.` followed by the song's catalog ID, such as `ra.268443131` for
 /// “Blue In Green Station”. The artist's station is a different one, named by the artist's ID. Only the
@@ -39,7 +38,7 @@ struct SongChoice: Identifiable {
 enum SongStation {
     static func stationID(forSong catalogID: String) -> String { "ra." + catalogID }
 
-    /// The item to save and play for a song's station, checked to be that song's own station.
+    /// The item to play for a song's station, checked to be that song's own station.
     static func item(stationID: String, songID: String, name: String, artist: String, artwork: URL?) throws -> SavedItem {
         guard stationID == Self.stationID(forSong: songID), AppleStationID(stationID) != nil else {
             throw SonosError("Apple Music offered a different station for this song, so it was not played.")
@@ -75,8 +74,8 @@ enum SongStation {
         return Unanswered(songID: songID, station: station, cause: error)
     }
 
-    /// Apple Music can answer with the same song under another ID. The ID asked for is kept too, so the song's row shows
-    /// its station as saved.
+    /// Apple Music can answer with the same song under another ID. The ID asked for is kept too, so the
+    /// station is found again by the song it was made from.
     private static func known(_ item: SavedItem, as asked: String) -> SavedItem {
         guard !item.appleIDs.contains(asked) else { return item }
         return SavedItem(id: item.id, kind: item.kind, appleIDs: item.appleIDs + [asked], title: item.title,

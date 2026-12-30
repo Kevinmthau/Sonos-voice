@@ -1,11 +1,10 @@
 import Foundation
 import SonosLAN
 
-/// The songs of the saved playlists, kept on this iPhone.
+/// The songs of the playlists played last, kept on this iPhone.
 ///
 /// A long playlist is added to the speaker song by song, so it cannot start before its songs are known, and reading
-/// thousands of them from Apple Music takes a while. They are read ahead instead, when the app opens and when a
-/// playlist is saved, and the last list read is kept for when a new one is slow to come.
+/// thousands of them from Apple Music takes a while. They are read ahead instead, when the app opens, and the last list read is kept for when a new one is slow to come.
 actor SongLists {
     typealias Reader = @Sendable (SavedItem) async throws -> [ApplePlaylistTrack]
 
@@ -33,7 +32,7 @@ actor SongLists {
     /// How many songs a playlist had when it was last read or played. Nil if it never was.
     func length(of playlist: SavedItem) -> Int? { lists[playlist.id]?.length }
 
-    /// Custom stations can use a saved playlist without waiting for a long playlist to download.
+    /// Custom stations can use a playlist played lately without waiting for a long playlist to download.
     func cached(of playlist: SavedItem) -> [ApplePlaylistTrack] { lists[playlist.id]?.songs ?? [] }
 
     /// Notes how many songs a playlist turned out to have when it was played.
@@ -57,9 +56,9 @@ actor SongLists {
     /// Sonos adds a short playlist by itself, so it is enough to look at its length once a day. The longest are read
     /// first, as they take the longest and need it most.
     func refresh(_ playlists: [SavedItem], read: @escaping Reader) async {
-        let saved = Set(playlists.map(\.id))
-        if !saved.isSuperset(of: lists.keys) {
-            lists = lists.filter { saved.contains($0.key) }
+        let wanted = Set(playlists.map(\.id))
+        if !wanted.isSuperset(of: lists.keys) {
+            lists = lists.filter { wanted.contains($0.key) }
             store()
         }
         func length(_ playlist: SavedItem) -> Int { lists[playlist.id]?.length ?? .max }
