@@ -3,7 +3,8 @@ import Foundation
 /// The session still owns the queue, but Sonos is no longer playing it. Another start needs a listener's tap.
 public struct StationEnded: Error { public init() {} }
 
-/// Read before looking for music. A start is conditional on the same group, source and queue still being there.
+/// Read before looking for music. A start is conditional on the same group, source and queue still being there. The song
+/// may be another one by then.
 public struct StationSnapshot: Sendable {
     public let playing: NowPlaying
     public var source: String { playing.source }
@@ -222,12 +223,13 @@ extension Speaker {
         let source = snapshot?.source ?? queueURI
         var retried = false
         while true {
+            let state = try await av("GetTransportInfo").value("CurrentTransportState")
             if let snapshot {
-                let current = try await nowPlaying()
-                guard current.track == snapshot.playing.track, current.source == source,
-                      current.isPlaying == snapshot.playing.isPlaying else { throw CancellationError() }
+                // Looking for music takes a while, so the song may have ended by itself, and the queue with it. A station or
+                // broadcast does not end, and says it has stopped when someone pauses it.
+                let hasEnded = snapshot.playing.isPlaying && source == queueURI && state == "STOPPED"
+                guard Self.makesSound(state) == snapshot.playing.isPlaying || hasEnded else { throw CancellationError() }
             } else {
-                let state = try await av("GetTransportInfo").value("CurrentTransportState")
                 guard Self.makesSound(state) || state == "PAUSED_PLAYBACK" else { throw StationEnded() }
             }
             _ = try await checkStation(queue.target, source: source, version: version, normal: snapshot == nil)

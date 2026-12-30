@@ -55,7 +55,7 @@ The seeds guide the music and seed songs stay out of the queue. The app keeps th
 
 The iPhone starts the first song Sonos accepts and builds toward 50 in order, with shuffle and repeat off. Sonos streams the queued songs over its own Apple Music connection. Locking the phone or leaving home lets them play through. iOS grants only a short time to finish adding songs in the background.
 
-With the app active and fewer than ten songs ahead, it adds more toward 50. On return it checks the household, group, queue contents, revision and source before resuming unfinished work. Changing rooms or replacing the queue ends automatic additions. A stopped queue waits for **Continue** or another explicit play request. Continue checks ownership again and keeps the previous segment’s songs out of the new queue. A tap on the saved station starts a fresh mix. Sonos checks revisions on queue writes. A transport command already sent can still race a change from another controller.
+With the app active and fewer than ten songs ahead, it adds more toward 50. If that fails, it tries again a minute later without an alert. On return it checks the household, group, queue contents, revision and source before resuming unfinished work. Changing rooms or replacing the queue ends automatic additions. Tapping the preset of the rooms already checked only sets its volumes. A stopped queue waits for **Continue** or another explicit play request. Continue checks ownership again and keeps the previous segment’s songs out of the new queue. A tap on the saved station starts a fresh mix. Sonos checks revisions on queue writes. A transport command already sent can still race a change from another controller.
 
 ### Finding the speakers
 

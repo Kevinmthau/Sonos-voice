@@ -118,6 +118,55 @@ final class StationPlaybackTests: XCTestCase {
         }
     }
 
+    func testMusicThatGoesOnOrEndsByItselfWhilePlanningDoesNotCancelTheStart() async throws {
+        for end in ["next song", "end of the queue", "next song of a station"] {
+            let home = FixtureHousehold([["Kitchen"]])
+            let player = home["Kitchen"]
+            player.queue = ["1", "2"]
+            player.source = player.queueURI
+            player.track = 1
+            player.state = "PLAYING"
+            if end == "next song of a station" {
+                player.source = "x-sonosapi-radio:radio%3ara.10?sid=204"
+                player.streamTrack = "x-sonosprog-http:song%3a10.mp4?sid=204"
+            }
+            let speaker = try await home.speaker("Kitchen")
+            let snapshot = try await speaker.stationSnapshot(expectedRooms: [player.id])
+            switch end {
+            case "next song": player.track = 2
+            case "end of the queue": player.state = "STOPPED"
+            default: player.streamTrack = "x-sonosprog-http:song%3a11.mp4?sid=204"
+            }
+            let result = try await speaker.playStationTracks(songs(["3", "4"]), replacing: snapshot)
+            XCTAssertEqual(result.added, 2, end)
+            XCTAssertEqual(player.queue, ["3", "4"], end)
+            XCTAssertEqual(player.state, "PLAYING", end)
+            XCTAssertEqual(player.source, player.queueURI, end)
+        }
+    }
+
+    func testMusicPausedOrStartedBySomeoneWhilePlanningCancelsTheStart() async throws {
+        let station = "x-sonosapi-radio:radio%3ara.10?sid=204"
+        for (source, before, after) in [(nil, "PLAYING", "PAUSED_PLAYBACK"), (nil, "PAUSED_PLAYBACK", "PLAYING"),
+                                        // A station that is paused can say that it has stopped.
+                                        (station, "PLAYING", "STOPPED")] {
+            let home = FixtureHousehold([["Kitchen"]])
+            let player = home["Kitchen"]
+            player.queue = ["1", "2"]
+            player.source = source ?? player.queueURI
+            player.track = 1
+            player.state = before
+            let speaker = try await home.speaker("Kitchen")
+            let snapshot = try await speaker.stationSnapshot(expectedRooms: [player.id])
+            player.state = after
+            try await expectLostOwnership {
+                try await speaker.playStationTracks(songs(["3"]), replacing: snapshot)
+            }
+            XCTAssertEqual(player.log, [], "\(before) to \(after)")
+            XCTAssertEqual(player.queue, ["1", "2"])
+        }
+    }
+
     func testChangesDuringStartupNeverClearAnotherQueueOrSendPlay() async throws {
         for action in ["AddMultipleURIsToQueue", "SetAVTransportURI", "SetPlayMode", "RemoveTrackRangeFromQueue", "Seek"] {
             let home = FixtureHousehold([["Office"]])

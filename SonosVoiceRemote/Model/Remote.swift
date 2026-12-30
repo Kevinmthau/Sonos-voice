@@ -526,6 +526,7 @@ final class Remote {
             notice = "None of the rooms in “\(preset.name)” are available right now."
             return
         }
+        let isSame = wanted == selection
         // A preset of other rooms leaves the music where it is.
         if wanted.isDisjoint(with: selection) { trail = [] } else { unchecked.formUnion(selection) }
         unchecked.subtract(wanted)
@@ -533,16 +534,22 @@ final class Remote {
         extendTrail()
         chosenPreset = preset.id
         presetVolumes = preset.volumes
-        roomsChanged(after: .zero)
+        // The rooms already checked go on with their music. They are only asked again to be one group, at these volumes.
+        if isSame { groupRooms(after: .zero) } else { roomsChanged(after: .zero) }
+    }
+
+    /// Ends what belongs to the rooms checked before, then groups the ones checked now.
+    private func roomsChanged(after delay: Duration) {
+        leaveCustomStation()
+        // A pending play belongs to the selection at the tap, even if the listener changes back.
+        // Once the first batch is playing, regroup() handles any coordinator handoff.
+        if live, starting != nil, loading == nil { stopLoading() }
+        groupRooms(after: delay)
     }
 
     /// Waits a moment for further taps, then groups the chosen rooms.
-    private func roomsChanged(after delay: Duration) {
-        leaveCustomStation()
+    private func groupRooms(after delay: Duration) {
         guard live else { return }
-        // A pending play belongs to the selection at the tap, even if the listener changes back.
-        // Once the first batch is playing, regroup() handles any coordinator handoff.
-        if starting != nil, loading == nil { stopLoading() }
         needsRegroup = true
         regroupDelay?.cancel()
         regroupDelay = Task { [weak self] in
@@ -1274,14 +1281,17 @@ extension Remote {
                 }
             } catch is CancellationError {
                 guard !Task.isCancelled else { return }
-                self.stations.cancel(forgetQueue: true)
+                self.stations.loseQueue()
                 self.notice = "The rooms, source or queue changed. The station stopped adding songs."
             } catch is StationEnded {
                 // The next reading offers Continue. The speaker decides when to stop.
             } catch {
                 guard !Task.isCancelled else { return }
-                self.notice = error.localizedDescription
-                self.stationToEdit = station
+                // A refill that failed is tried again while the music plays on.
+                if action != .refill {
+                    self.notice = error.localizedDescription
+                    self.stationToEdit = station
+                }
             }
             guard !Task.isCancelled else { return }
             self.stations.finish()
