@@ -33,8 +33,9 @@ final class Remote {
     @ObservationIgnored private var isRestMissing = false
     /// The song a station is being made from, while it is.
     private(set) var creatingStation: String?
-    /// The station made from a song that Sonos took on a guess, until a reading of the speakers shows it playing.
-    @ObservationIgnored private var unheardStation: SavedItem?
+    /// What Sonos was asked to play without it being sure that it does, until a reading of the speakers shows it playing: a
+    /// station that is a guess, or a playlist or album whose songs are still being added.
+    @ObservationIgnored private var unheard: SavedItem?
     /// A message for the listener, shown as an alert.
     var notice: String?
     /// An address to find the speakers by when the network search finds none. Empty when the listener entered none.
@@ -455,6 +456,8 @@ final class Remote {
             return
         }
         let chosen = selectedRooms
+        // A reading that began earlier may show the music before.
+        let awaited = unheard
         async let playing = try? coordinator.nowPlaying()
         async let together: Int? = chosen.count > 1 ? (try? await coordinator.groupVolume()) : nil
         var levels: [String: Int] = [:]
@@ -471,7 +474,7 @@ final class Remote {
         guard !Task.isCancelled, leader.id == leaderID else { return }
         if let current {
             nowPlaying = current
-            if let station = unheardStation, Self.isHeard(station, in: current) { note(.music(station)) }
+            if let awaited, awaited == unheard, Self.isHeard(awaited, in: current) { note(.music(awaited)) }
         }
         if (volumeHold[Key.groupVolume] ?? .distantPast) < now { groupVolume = combined }
         guard let current, !roomsBusy, selection == Set(chosen.map(\.id)) else { return }
@@ -794,7 +797,7 @@ final class Remote {
 
     /// Remembers what has begun to play.
     private func note(_ play: RecentPlay) {
-        unheardStation = nil
+        unheard = nil
         played = Self.adding(play, to: played)
         store(played, Key.recent)
     }
@@ -817,9 +820,11 @@ final class Remote {
         return playedMusic.first { $0.appleIDs.contains(id) }
     }
 
-    /// After it accepts a station, a real speaker says TRANSITIONING for a second or so, then PLAYING.
-    private static func isHeard(_ station: SavedItem, in playing: NowPlaying) -> Bool {
-        playing.state == "PLAYING" && playing.source.lowercased().hasPrefix("x-sonosapi-radio:radio%3a\(station.id.lowercased())?")
+    /// After it accepts a station, a real speaker says TRANSITIONING for a second or so, then PLAYING. Anything else plays
+    /// from the queue, which holds nothing but its songs while they are being added.
+    private static func isHeard(_ item: SavedItem, in playing: NowPlaying) -> Bool {
+        let source = item.kind == .station ? "x-sonosapi-radio:radio%3a\(item.id.lowercased())?" : "x-rincon-queue:"
+        return playing.state == "PLAYING" && playing.source.lowercased().hasPrefix(source)
     }
 
     // MARK: Playing
@@ -837,7 +842,7 @@ final class Remote {
         loadingOn = nil
         starting = item.id
         startingPlay = .music(item)
-        unheardStation = nil
+        unheard = nil
         loading = nil
         creatingStation = nil
         playTask = Task { [weak self] in
@@ -886,7 +891,7 @@ final class Remote {
         let resolve = songStation
         loadingOn = nil
         starting = pending
-        unheardStation = nil
+        unheard = nil
         loading = nil
         creatingStation = title
         playTask = Task { [weak self] in
@@ -934,6 +939,9 @@ final class Remote {
         guard !Task.isCancelled, selection == target else { return }
         if leaderID == nil && !roomsBusy { needsRegroup = true }
         guard await settle(), !Task.isCancelled, selection == target, let leader else { return }
+        var isStarted = false
+        // Later music from the queue is no sign of an item that failed.
+        defer { if !isStarted, !Task.isCancelled { unheard = nil } }
         do {
             let coordinator = try await speaker(for: leader)
             guard !Task.isCancelled, !roomsBusy, selection == target, leaderID == coordinator.id else { return }
@@ -959,9 +967,10 @@ final class Remote {
             case .song:
                 try await coordinator.playAppleSong(ApplePlaylistTrack(identifiers: Set(item.appleIDs), title: item.title), expectedRooms: target)
             }
+            isStarted = true
             if !Task.isCancelled {
                 // The reading below may already show a guess playing. Later readings look again.
-                if unasked == nil { note(.music(item)) } else { unheardStation = item }
+                if unasked == nil { note(.music(item)) } else { unheard = item }
             }
             await refreshPlayback()
         } catch is CancellationError {
@@ -989,6 +998,7 @@ final class Remote {
         if stations.busy { stations.cancel(forgetQueue: false) }
         playTask = nil
         loadingOn = nil
+        unheard = nil
         if !quietly, let item = startingItem { sayTheRestWasNotAdded(item) }
         starting = nil
         loading = nil
@@ -1006,7 +1016,8 @@ final class Remote {
     private func report(_ item: SavedItem, _ ready: Int, _ total: Int) {
         guard !Task.isCancelled, starting == item.id else { return }
         if loading == nil {
-            note(.music(item))
+            // Sonos can take the songs and refuse to play them, so this waits for a reading.
+            unheard = item
             Task { await refreshPlayback() }
         }
         isRestMissing = ready < total
@@ -1230,7 +1241,7 @@ extension Remote {
         starting = station.id.uuidString
         // Going on with a station that plays is no new play.
         startingPlay = action == .refill ? nil : .station(station)
-        unheardStation = nil
+        unheard = nil
         loading = nil
         loadingOn = nil
         creatingStation = nil

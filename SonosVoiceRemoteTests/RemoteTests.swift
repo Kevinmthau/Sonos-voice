@@ -2529,11 +2529,16 @@ final class RemoteTests: XCTestCase {
         await remote.refresh()
         if remote.selection.isEmpty { remote.toggle(room("Kitchen", remote)) }
         await remote.settle()
-        for item in items {
+        for item in items { await play(item, on: remote) }
+        return remote
+    }
+
+    /// Plays an item without the pauses between looks at whether it plays.
+    private func play(_ item: SavedItem, on remote: Remote) async {
+        await Speaker.$playCheckInterval.withValue(.milliseconds(1)) {
             remote.play(item)
             await remote.finishStarting()
         }
-        return remote
     }
 
     func testKeepsTheFiveThingsPlayedLast() async {
@@ -2584,11 +2589,40 @@ final class RemoteTests: XCTestCase {
         remote.songs = { [long] _ in Self.tracks(long) }
         remote.play(playlist)
         await wait { remote.loading != nil }
+        // The app reads the speakers every few seconds. At first the speaker is still getting the song.
+        for _ in 0..<3 { await remote.refresh() }
+        // It is kept while the other songs are still being added.
         XCTAssertNotNil(remote.starting)
         XCTAssertEqual(self.remote(home).recentPlays, [.music(playlist)])
         remote.clearRooms()
         await remote.settle()
         XCTAssertEqual(remote.recentPlays, [.music(playlist)])
+    }
+
+    func testALongPlaylistSonosAddsButDoesNotPlayIsNotKept() async {
+        for refusesPlay in [true, false] {
+            startAfresh()
+            let home = FixtureHousehold([["Kitchen"]])
+            let kitchen = home["Kitchen"]
+            let remote = await remote(home, played: (1...5).map(songItem))
+            let before = ["5", "4", "3", "2", "1"]
+            XCTAssertEqual(remote.recentPlays.map(\.id), before)
+
+            // Sonos takes the songs, and either refuses to play or finds that it can play none of them.
+            kitchen.state = "STOPPED"
+            if refusesPlay { kitchen.faulting = ["Play"] } else { home.unplayableSongs = Set(long) }
+            remote.songs = { [long] _ in Self.tracks(long) }
+            await play(playlist, on: remote)
+            XCTAssertGreaterThan(kitchen.songsAdded, 1)
+            XCTAssertNotNil(remote.notice)
+            XCTAssertEqual(remote.recentPlays.map(\.id), before, "refuses Play: \(refusesPlay)")
+
+            // Music that plays from the queue later is no sign of that playlist.
+            kitchen.state = "PLAYING"
+            await remote.refresh()
+            XCTAssertEqual(remote.recentPlays.map(\.id), before, "refuses Play: \(refusesPlay)")
+            XCTAssertEqual(self.remote(home).recentPlays.map(\.id), before, "refuses Play: \(refusesPlay)")
+        }
     }
 
     func testMusicSavedWithAnEarlierVersionStandsInForRecentPlays() async throws {
