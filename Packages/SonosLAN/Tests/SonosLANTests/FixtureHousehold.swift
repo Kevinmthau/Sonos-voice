@@ -487,6 +487,11 @@ final class FixturePlayer {
         case "Previous": track -= 1; log.append(action)
         case "GetVolume": output = [("CurrentVolume", String(volume))]
         case "SetVolume": volume = try input.number("DesiredVolume"); log.append(action)
+        case "SetRelativeVolume":
+            guard let change = Int(try input.value("Adjustment")) else { return Self.fault(402) }
+            volume = min(max(volume + change, 0), 100)
+            output = [("NewVolume", String(volume))]
+            log.append(action)
         case "GetGroupVolume": output = [("CurrentVolume", String(groupVolume))]
         case "SnapshotGroupVolume": log.append(action)
         case "SetGroupVolume": groupVolume = try input.number("DesiredVolume"); log.append(action)

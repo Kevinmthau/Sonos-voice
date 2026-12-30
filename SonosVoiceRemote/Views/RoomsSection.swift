@@ -7,7 +7,6 @@ struct RoomsSection: View {
     @State private var naming = false
     @State private var renaming: Preset?
     @State private var name = ""
-    @State private var showingAll = false
     /// The address as far as it is typed. It counts only once the listener submits it.
     @State private var address: String?
 
@@ -35,13 +34,13 @@ struct RoomsSection: View {
                 presets
                 // A long list of rooms pushes the music off the screen, so it opens showing the checked rooms.
                 let collapsible = remote.rooms.count > 5 && !remote.selection.isEmpty && remote.selection.count < remote.rooms.count
-                ForEach(collapsible && !showingAll ? remote.selectedRooms : remote.rooms) { room in
+                ForEach(collapsible && !remote.showsAllRooms ? remote.selectedRooms : remote.rooms) { room in
                     RoomRow(room: room)
                 }
                 if collapsible {
-                    Button(showingAll ? "Show Checked Rooms Only" : "Show All \(remote.rooms.count) Rooms",
-                           systemImage: showingAll ? "chevron.up" : "chevron.down") {
-                        withAnimation { showingAll.toggle() }
+                    Button(remote.showsAllRooms ? "Show Checked Rooms Only" : "Show All \(remote.rooms.count) Rooms",
+                           systemImage: remote.showsAllRooms ? "chevron.up" : "chevron.down") {
+                        withAnimation { remote.showsAllRooms.toggle() }
                     }
                 }
                 if remote.selection.count > 1 {
@@ -78,7 +77,7 @@ struct RoomsSection: View {
         }
         // With nothing checked there is nothing to collapse to, and the listener is about to choose rooms.
         .onChange(of: remote.selection.isEmpty, initial: true) { _, empty in
-            if empty { showingAll = true }
+            if empty { remote.showsAllRooms = true }
         }
         // An address left half typed is not what to try when the speakers stop answering another time.
         .onChange(of: remote.phase) { _, phase in
@@ -130,7 +129,7 @@ struct RoomsSection: View {
                         let hadNone = remote.selection.isEmpty
                         remote.apply(preset)
                         // The list opened to choose rooms from, and the preset has chosen them.
-                        if hadNone, !remote.selection.isEmpty { showingAll = false }
+                        if hadNone, !remote.selection.isEmpty { remote.showsAllRooms = false }
                     } label: {
                         Text(preset.name)
                             .font(.subheadline.weight(.medium))
@@ -190,8 +189,11 @@ private struct RoomRow: View {
             .buttonStyle(.plain)
             .accessibilityAddTraits(chosen ? .isSelected : [])
             if chosen {
-                VolumeSlider(label: "\(room.name) volume", level: remote.volumes[room.id]) { remote.setVolume($0, for: room.id) }
-                    .padding(.leading, 34)
+                VolumeSlider(label: "\(room.name) volume", level: remote.volumes[room.id],
+                             step: room.name == "Dining Room" ? { remote.stepVolume(by: $0, for: room.id) } : nil) {
+                    remote.setVolume($0, for: room.id)
+                }
+                .padding(.leading, 34)
             }
         }
     }
@@ -200,20 +202,34 @@ private struct RoomRow: View {
 struct VolumeSlider: View {
     let label: String
     let level: Int?
+    /// Moves the volume by a little. With it, there is a − and a + beside the slider, for steps too small to drag.
+    var step: ((Int) -> Void)?
     var began: () -> Void = {}
     let change: (Int) -> Void
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: "speaker.fill").font(.caption).foregroundStyle(.secondary)
+            if let step { button(-1, step) } else { Image(systemName: "speaker.fill").font(.caption).foregroundStyle(.secondary) }
             Slider(value: Binding(get: { Double(level ?? 0) }, set: { change(Int($0.rounded())) }), in: 0...100, step: 1) { editing in
                 if editing { began() }
             }
             .accessibilityLabel(label)
+            if let step { button(1, step) }
             Text(level.map(String.init) ?? "–")
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 .frame(width: 26, alignment: .trailing)
         }
         .disabled(level == nil)
+    }
+
+    /// Moves the volume by one with a tap, and on and on while it is held.
+    private func button(_ change: Int, _ step: @escaping (Int) -> Void) -> some View {
+        Button { step(change) } label: {
+            Image(systemName: change < 0 ? "minus" : "plus")
+                .font(.body.weight(.medium)).frame(width: 32, height: 40).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless).buttonRepeatBehavior(.enabled)
+        .disabled(level == (change < 0 ? 0 : 100))
+        .accessibilityLabel(change < 0 ? "Turn Down \(label)" : "Turn Up \(label)")
     }
 }

@@ -38,6 +38,8 @@ final class Remote {
     @ObservationIgnored private var unheard: SavedItem?
     /// A message for the listener, shown as an alert.
     var notice: String?
+    /// Whether a long list of rooms shows those that are not checked too. Once the listener plays something, they are in the way.
+    var showsAllRooms = false
     /// An address to find the speakers by when the network search finds none. Empty when the listener entered none.
     private(set) var speakerAddress: String { didSet { defaults.set(speakerAddress, forKey: Key.address) } }
     /// Whether the listener may want a Sonos system other than the one the app controls: two have answered at once, or the app
@@ -114,7 +116,7 @@ final class Remote {
     @ObservationIgnored private(set) var backgroundTime = UIBackgroundTaskIdentifier.invalid
     /// Counts regroups, so a speaker reading taken before one can be told apart from one taken after.
     @ObservationIgnored private var regroups = 0
-    @ObservationIgnored private var volumeQueue: [String: Int] = [:]
+    @ObservationIgnored private var volumeQueue: [String: VolumeChange] = [:]
     @ObservationIgnored private var volumeSenders: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var volumeHold: [String: Date] = [:]
     /// Whether Sonos still has to note how loud each room is, before the group volume moves.
@@ -130,6 +132,20 @@ final class Remote {
         static let saved = "remote.saved"
         /// How many songs each playlist had when the earlier version of the app last played it.
         static let earlierLengths = "remote.playlistLengths"
+    }
+
+    /// What a room's volume, or the group's, is to do.
+    private enum VolumeChange {
+        case to(Int), by(Int)
+
+        /// This change and a later one, as one.
+        func then(_ later: VolumeChange) -> VolumeChange {
+            switch (self, later) {
+            case (_, .to): later
+            case (.to(let level), .by(let change)): .to(min(max(level + change, 0), 100))
+            case (.by(let first), .by(let second)): .by(first + second)
+            }
+        }
     }
 
     /// A preset as the earlier version of the app stored it.
@@ -843,6 +859,7 @@ final class Remote {
             notice = "Choose a room to play in first."
             return
         }
+        showsAllRooms = false
         leaveCustomStation()
         playTask?.cancel()
         let target = selection
@@ -891,6 +908,7 @@ final class Remote {
             notice = "Choose a room to play in first."
             return
         }
+        showsAllRooms = false
         leaveCustomStation()
         playTask?.cancel()
         let target = selection
@@ -1041,6 +1059,7 @@ final class Remote {
 
     func togglePlayback() {
         guard let playing = nowPlaying else { return }
+        if !playing.isPlaying { showsAllRooms = false }
         nowPlaying = NowPlaying(state: playing.isPlaying ? "PAUSED_PLAYBACK" : "PLAYING", source: playing.source,
                                 title: playing.title, artist: playing.artist, artwork: playing.artwork, track: playing.track,
                                 queueIndex: playing.queueIndex, elapsed: playing.elapsed)
@@ -1064,7 +1083,17 @@ final class Remote {
 
     func setVolume(_ level: Int, for roomID: String) {
         volumes[roomID] = level
-        sendVolume(level, key: roomID)
+        sendVolume(.to(level), key: roomID)
+    }
+
+    /// Moves a room's volume from where the speaker has it. The level shown can be an old one, as when someone has turned the
+    /// room down since, and going by it could make the room loud all at once.
+    func stepVolume(by change: Int, for roomID: String) {
+        guard let level = volumes[roomID] else { return }
+        let next = min(max(level + change, 0), 100)
+        guard next != level else { return }
+        volumes[roomID] = next
+        sendVolume(.by(next - level), key: roomID)
     }
 
     /// Call when the listener starts moving the group volume, so the rooms keep their balance.
@@ -1072,33 +1101,45 @@ final class Remote {
 
     func setGroupVolume(_ level: Int) {
         groupVolume = level
-        sendVolume(level, key: Key.groupVolume)
+        sendVolume(.to(level), key: Key.groupVolume)
     }
 
-    /// Sends the newest level for a room, one request at a time, so a moving slider does not flood the speaker.
-    private func sendVolume(_ level: Int, key: String) {
-        volumeQueue[key] = level
+    /// Sends the newest level for a room, one request at a time, so a moving slider does not flood the speaker. Steps that wait
+    /// are sent as one.
+    private func sendVolume(_ change: VolumeChange, key: String) {
+        volumeQueue[key] = volumeQueue[key]?.then(change) ?? change
         volumeHold[key] = Date().addingTimeInterval(3)
         guard live, volumeSenders[key] == nil else { return }
         volumeSenders[key] = Task {
             while let next = volumeQueue.removeValue(forKey: key) {
                 do {
-                    if key == Key.groupVolume {
+                    if key == Key.groupVolume, case .to(let level) = next {
                         guard let leader else { break }
                         let coordinator = try await speaker(for: leader)
                         if isBalanceDue { try await noteBalance(on: coordinator) }
-                        try await coordinator.setGroupVolume(next)
+                        try await coordinator.setGroupVolume(level)
                     } else {
                         guard let room = rooms.first(where: { $0.id == key }) else { break }
-                        try await speaker(for: room).setVolume(next)
+                        let speaker = try await speaker(for: room)
+                        switch next {
+                        case .to(let level):
+                            try await speaker.setVolume(level)
+                        case .by(let change):
+                            // Show where the room really got to, with what was asked for since.
+                            let reached = VolumeChange.to(try await speaker.changeVolume(by: change))
+                            if case .to(let level) = reached.then(volumeQueue[key] ?? .by(0)) { volumes[key] = level }
+                        }
                     }
                 } catch {
                     volumeHold[key] = nil
                 }
             }
             volumeSenders[key] = nil
-            // The group volume moves every room's own volume.
-            if key == Key.groupVolume { await refreshPlayback() }
+            // The group volume moves every room's own volume, also that of a room changed by itself just before.
+            if key == Key.groupVolume {
+                for room in selection where volumeSenders[room] == nil { volumeHold[room] = nil }
+                await refreshPlayback()
+            }
         }
     }
 
@@ -1136,7 +1177,7 @@ extension Remote {
         func ids(_ wanted: String...) -> [String] { remote.rooms.filter { wanted.contains($0.name) }.map(\.id) }
         remote.selection = Set(ids("Kitchen", "Living Room"))
         remote.leaderID = ids("Kitchen")[0]
-        remote.volumes = [ids("Kitchen")[0]: 28, ids("Living Room")[0]: 22]
+        remote.volumes = [ids("Dining Room")[0]: 24, ids("Kitchen")[0]: 28, ids("Living Room")[0]: 22]
         remote.groupVolume = 25
         remote.presets = [Preset(name: "Downstairs", rooms: ids("Kitchen", "Living Room")),
                           Preset(name: "Dinner", rooms: ids("Kitchen", "Dining Room"), volumes: [:]),
@@ -1241,6 +1282,8 @@ extension Remote {
     private func startCustomStation(_ station: CustomStation, action: StationPlayback.Action) {
         guard !selection.isEmpty else { notice = "Choose a room to play in first."; return }
         guard !station.seeds.isEmpty else { notice = "Add a song or artist to this station first."; return }
+        // A refill is the app's own doing, and the listener may be choosing rooms.
+        if action != .refill { showsAllRooms = false }
         guard live else { return }
         playTask?.cancel()
         let target = selection
