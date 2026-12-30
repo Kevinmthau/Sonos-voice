@@ -1,6 +1,6 @@
 # Sonos Remote
 
-A one-screen iPhone remote for Sonos. Choose the rooms to play in, keep room presets, play one of the last five things again with one tap, or search Apple Music and play what you find. Make an Apple Music station from a song, or let this iPhone build a custom mix from songs and artists.
+A one-screen iPhone remote for Sonos. Choose the rooms to play in, keep room presets, play one of the last five things again with one tap, or search Apple Music and play what you find. Make an Apple Music station from a song or an artist, or let this iPhone build a custom mix from songs and artists.
 
 The app talks to the speakers directly over Wi-Fi. The speakers stream the music themselves, using the Apple Music account linked in the Sonos app, so playback continues after the app closes.
 
@@ -9,22 +9,22 @@ The app talks to the speakers directly over Wi-Fi. The speakers stream the music
 1. Connect the iPhone to the speakers' Wi-Fi and allow Local Network access.
 2. Under **Rooms**, check the rooms to play in. Checked rooms play together. Checking a room adds it to what is playing, and unchecking a room stops the music there. **Clear** unchecks them all and stops their music. With more than five rooms, the ones that are not checked fold away when you play something. **Show All Rooms** brings them back. The Dining Room has **−** and **+** beside its volume slider: tap for one step, or hold to keep going.
 3. Tap **Save as Preset** to keep the checked rooms under a name, with or without their volumes. Tap a preset to choose its rooms again. Touch and hold a preset to rename or delete it.
-4. Tap **Search Apple Music** below the rooms and allow access. Tap a playlist, album, song or station to play it in the checked rooms. The search covers Apple Music, not your own library.
+4. Tap **Search Apple Music** below the rooms and allow access. The best matching artist comes first, then ten songs, playlists, albums and stations. When you search for an artist, the songs are the artist's most popular ones. Tap a song, playlist, album or station to play it in the checked rooms. Swipe down onto the keyboard to put it away. The search covers Apple Music, not your own library.
 5. **Recently Played** has the last five things you played with this app. Tap one to play it again. Tap **⋯** next to a playlist or album, here or in the search, to play it in reverse or shuffled.
 
 Something joins **Recently Played** once it plays, so what Sonos refuses is not kept. Music saved with an earlier version of the app fills the list, up to five items, until newer plays replace it.
 
 A playlist, album, song or custom station replaces the queue of the checked rooms. A native Apple Music station leaves the queue as it was.
 
-### Stations from songs
+### Stations from songs and artists
 
-Tap **⋯** next to a song in the search and choose **Create Station** to play the station Apple Music makes from that song in the checked rooms. Tap the song in the bar at the bottom to make a station from what is playing.
+Tap **⋯** next to a song in the search and choose **Create Station** to play the station Apple Music makes from that song in the checked rooms. Tap the song in the bar at the bottom to make a station from what is playing. Tap **Create Station** under the artist at the top of the search to play the artist's station, which Apple Music mixes from the artist and similar ones.
 
-The station is the song's own station, such as “Blue In Green Station”, not the artist's station. Apple Music names it `ra.` followed by the song's catalog ID, and the app plays nothing when Apple Music offers a different station. Sonos streams the station itself, as it does any Apple Music station. The app can make a station from what is playing when the song is from Apple Music; for a song from your library, this iPhone must use the same Apple Account as Sonos.
+The station of a song is the song's own station, such as “Blue In Green Station”, not the artist's station. Apple Music names it `ra.` followed by the song's catalog ID, and the app plays nothing when Apple Music offers a different station. Sonos streams the station itself, as it does any Apple Music station. The app can make a station from what is playing when the song is from Apple Music; for a song from your library, this iPhone must use the same Apple Account as Sonos.
 
 ### Custom stations
 
-Tap **⋯** next to a song in the search, or tap an identifiable Apple Music song in the player bar, and choose **Create Custom Station**. Name the mix and use **Add Song or Artist** to search for more seeds. Keep at least one. **Play Now** tries it once. **Save** keeps it without playing. Saved stations are listed when you tap the search field, before you type. Tap a waveform row there or in **Recently Played** for a fresh mix. Use **⋯** to edit or delete it. Saving changes leaves music already queued alone.
+Tap **⋯** next to a song or the artist in the search, or tap an identifiable Apple Music song in the player bar, and choose **Create Custom Station**. Name the mix and use **Add Song or Artist** to search for more seeds. Keep at least one. **Play Now** tries it once. **Save** keeps it without playing. Saved stations are listed when you tap the search field, before you type. Tap a waveform row there or in **Recently Played** for a fresh mix. Use **⋯** to edit or delete it. Saving changes leaves music already queued alone.
 
 Open **Station Settings** to change how the next songs are selected.
 

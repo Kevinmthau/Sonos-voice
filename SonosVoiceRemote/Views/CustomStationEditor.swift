@@ -173,6 +173,9 @@ private struct SeedSearch: View {
                 matches
             }
         }
+        .scrollDismissesKeyboard(.interactively)
+        // A swipe down is for the keyboard here. It would close the editor and lose the station.
+        .interactiveDismissDisabled()
         .navigationTitle("Add to Station")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

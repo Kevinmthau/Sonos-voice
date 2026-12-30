@@ -2673,6 +2673,55 @@ final class RemoteTests: XCTestCase {
         XCTAssertThrowsError(try SongStation.item(stationID: "pl.268443131", songID: "268443131", name: "", artist: "", artwork: nil))
     }
 
+    func testCreateStationPlaysTheArtistsStationInTheCheckedRooms() async {
+        let home = FixtureHousehold([["Kitchen"], ["Office"]])
+        home["Kitchen"].queue = ["1", "2"]
+        let remote = remote(home)
+        let station = SavedItem(id: "ra.44984", kind: .station, appleIDs: ["ra.44984"], title: "Miles Davis & Similar Artists Station",
+                                subtitle: "Station", artwork: nil)
+        remote.artistStation = { id in
+            guard id == "44984" else { throw SonosError("Another artist") }
+            return station
+        }
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+
+        remote.playStation(ofArtist: "44984", name: "Miles Davis")
+        XCTAssertEqual(remote.creatingStation, "Miles Davis")
+        await remote.finishStarting()
+
+        XCTAssertEqual(home["Kitchen"].source, "x-sonosapi-radio:radio%3ara.44984?sid=204&flags=8300")
+        XCTAssertEqual(home["Kitchen"].state, "PLAYING")
+        XCTAssertEqual(home["Kitchen"].queue, ["1", "2"])
+        XCTAssertTrue(home["Office"].requested.isEmpty && home["Office"].log.isEmpty)
+        XCTAssertNil(remote.notice)
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.creatingStation)
+        XCTAssertEqual(remote.recentPlays, [.music(station)])
+    }
+
+    func testAnArtistWithoutAStationIsReported() async {
+        let home = FixtureHousehold([["Kitchen"]])
+        let remote = remote(home)
+        remote.artistStation = { _ in throw SonosError("Apple Music has no station for “Miles Davis”.") }
+        await remote.refresh()
+        remote.toggle(room("Kitchen", remote))
+        remote.playStation(ofArtist: "44984", name: "Miles Davis")
+        await remote.finishStarting()
+
+        XCTAssertEqual(remote.notice, "Apple Music has no station for “Miles Davis”.")
+        XCTAssertTrue(home["Kitchen"].requested.isEmpty)
+        XCTAssertTrue(remote.recentPlays.isEmpty)
+        XCTAssertNil(remote.starting)
+        XCTAssertNil(remote.creatingStation)
+    }
+
+    func testACustomStationCanStartFromAnArtist() {
+        let station = remote(FixtureHousehold([["Kitchen"]])).customStation(ofArtist: "44984", name: "Miles Davis")
+        XCTAssertEqual(station.name, "Miles Davis Mix")
+        XCTAssertEqual(station.seeds, [StationSeed(kind: .artist, catalogID: "44984", title: "Miles Davis")])
+    }
+
     func testRemembersPresetsAndRooms() async {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         let first = remote(home)
