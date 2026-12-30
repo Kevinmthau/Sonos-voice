@@ -218,6 +218,13 @@ extension Speaker {
         return actual
     }
 
+    /// Whether a queue that has stopped is where it ends up by itself: at no song, back at its first or still at its last.
+    /// Anywhere else someone has stopped it.
+    private func isAtQueueEnd(length: Int) async throws -> Bool {
+        let track = try await av("GetPositionInfo").number("Track")
+        return track <= 1 || track >= length
+    }
+
     private func addStationSong(_ song: ServiceResource, replacing snapshot: StationSnapshot?, queue: StationQueue) async throws -> Addition {
         let version = snapshot?.version ?? queue.version
         let source = snapshot?.source ?? queueURI
@@ -227,8 +234,10 @@ extension Speaker {
             if let snapshot {
                 // Looking for music takes a while, so the song may have ended by itself, and the queue with it. A station or
                 // broadcast does not end, and says it has stopped when someone pauses it.
-                let hasEnded = snapshot.playing.isPlaying && source == queueURI && state == "STOPPED"
-                guard Self.makesSound(state) == snapshot.playing.isPlaying || hasEnded else { throw CancellationError() }
+                if Self.makesSound(state) != snapshot.playing.isPlaying {
+                    guard snapshot.playing.isPlaying, source == queueURI, state == "STOPPED",
+                          try await isAtQueueEnd(length: version.length) else { throw CancellationError() }
+                }
             } else {
                 guard Self.makesSound(state) || state == "PAUSED_PLAYBACK" else { throw StationEnded() }
             }

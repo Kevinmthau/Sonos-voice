@@ -167,6 +167,34 @@ final class StationPlaybackTests: XCTestCase {
         }
     }
 
+    func testOnlyAQueueThatStopsWhereItEndsCountsAsEnded() async throws {
+        // A queue that has ended is at no song, back at its first or still at its last. Elsewhere someone has stopped it.
+        for (track, hasEnded) in [(0, true), (1, true), (2, false), (3, true)] {
+            let home = FixtureHousehold([["Kitchen"]])
+            let player = home["Kitchen"]
+            player.queue = ["1", "2", "3"]
+            player.source = player.queueURI
+            player.track = 2
+            player.state = "PLAYING"
+            let speaker = try await home.speaker("Kitchen")
+            let snapshot = try await speaker.stationSnapshot(expectedRooms: [player.id])
+            player.state = "STOPPED"
+            player.track = track
+            if hasEnded {
+                try await speaker.playStationTracks(songs(["4"]), replacing: snapshot)
+                XCTAssertEqual(player.queue, ["4"], "Track \(track)")
+                XCTAssertEqual(player.state, "PLAYING", "Track \(track)")
+            } else {
+                try await expectLostOwnership {
+                    try await speaker.playStationTracks(songs(["4"]), replacing: snapshot)
+                }
+                XCTAssertEqual(player.log, [], "Track \(track)")
+                XCTAssertEqual(player.queue, ["1", "2", "3"], "Track \(track)")
+                XCTAssertEqual(player.state, "STOPPED", "Track \(track)")
+            }
+        }
+    }
+
     func testChangesDuringStartupNeverClearAnotherQueueOrSendPlay() async throws {
         for action in ["AddMultipleURIsToQueue", "SetAVTransportURI", "SetPlayMode", "RemoveTrackRangeFromQueue", "Seek"] {
             let home = FixtureHousehold([["Office"]])
