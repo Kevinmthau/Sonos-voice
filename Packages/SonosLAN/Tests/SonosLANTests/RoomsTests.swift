@@ -460,6 +460,11 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(home["Office"].volume, 35)
         let volume = try await home.speaker("Office").volume()
         XCTAssertEqual(volume, 35)
+        for (change, level) in [(1, 36), (-6, 30), (-40, 0)] {
+            let reached = try await home.speaker("Office").changeVolume(by: change)
+            XCTAssertEqual(reached, level)
+            XCTAssertEqual(home["Office"].volume, level)
+        }
         try await kitchen.snapshotGroupVolume()
         try await kitchen.setGroupVolume(40)
         let groupVolume = try await kitchen.groupVolume()

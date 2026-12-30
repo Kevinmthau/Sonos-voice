@@ -1373,6 +1373,119 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(remote.volumes[id], 100)
     }
 
+    func testAStepStartsFromTheVolumeTheRoomHasAndNotTheOneShown() async {
+        let home = FixtureHousehold([["Dining Room"], ["Office"]])
+        let dining = home["Dining Room"], id = dining.id
+        dining.volume = 45
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Dining Room", remote))
+        await remote.settle()
+        XCTAssertEqual(remote.volumes[id], 45)
+
+        // Turned down on the speaker, and the app has not read it since.
+        dining.update { $0.volume = 10 }
+        remote.stepVolume(by: 1, for: id)
+        await remote.settle()
+        XCTAssertEqual(dining.volume, 11)
+        XCTAssertEqual(remote.volumes[id], 11)
+
+        // Turned down while the room was not checked.
+        remote.toggle(room("Office", remote))
+        remote.toggle(room("Dining Room", remote))
+        await remote.settle()
+        dining.update { $0.volume = 5 }
+        remote.toggle(room("Dining Room", remote))
+        remote.stepVolume(by: -1, for: id)
+        await remote.settle()
+        XCTAssertEqual(dining.volume, 4)
+        XCTAssertEqual(remote.volumes[id], 4)
+    }
+
+    func testAStepAfterTheGroupVolumeMovedStartsFromThere() async {
+        let home = FixtureHousehold([["Dining Room", "Kitchen"]])
+        let dining = home["Dining Room"], id = dining.id
+        dining.volume = 40
+        // The group volume moves every room's own.
+        for player in home.players {
+            player.afterAction = { _, action in if action == "SetGroupVolume" { dining.volume = 15 } }
+        }
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Dining Room", remote))
+        await remote.settle()
+        remote.toggle(room("Kitchen", remote))
+        await remote.settle()
+        XCTAssertEqual(remote.volumes[id], 40)
+
+        remote.stepVolume(by: 1, for: id)
+        await remote.settle()
+        XCTAssertEqual(dining.volume, 41)
+        remote.beginGroupVolume()
+        remote.setGroupVolume(12)
+        await remote.settle()
+        // The slider shows it at once, although the room was changed by itself just before.
+        XCTAssertEqual(remote.volumes[id], 15)
+        remote.stepVolume(by: 1, for: id)
+        await remote.settle()
+        XCTAssertEqual(dining.volume, 16)
+        XCTAssertEqual(remote.volumes[id], 16)
+    }
+
+    func testStepsAndTheSliderCountInTheOrderTheyWereUsed() async {
+        let home = FixtureHousehold([["Dining Room"]])
+        let dining = home["Dining Room"], id = dining.id
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Dining Room", remote))
+        await remote.settle()
+        dining.update { $0.log = [] }
+
+        // Steps the speaker has not been asked for yet go as one.
+        for _ in 0..<5 { remote.stepVolume(by: 1, for: id) }
+        await remote.settle()
+        XCTAssertEqual(dining.volume, 25)
+        XCTAssertEqual(dining.log.filter { $0.hasSuffix("Volume") }.count, 1)
+
+        remote.stepVolume(by: 1, for: id)
+        remote.setVolume(60, for: id)
+        remote.stepVolume(by: -1, for: id)
+        remote.stepVolume(by: -1, for: id)
+        XCTAssertEqual(remote.volumes[id], 58)
+        await remote.settle()
+        XCTAssertEqual(dining.volume, 58)
+        XCTAssertEqual(remote.volumes[id], 58)
+
+        // More steps while the speaker takes its time.
+        dining.setDelay(0.1, for: "SetRelativeVolume")
+        remote.stepVolume(by: 1, for: id)
+        try? await Task.sleep(for: .milliseconds(50))
+        remote.stepVolume(by: 1, for: id)
+        remote.stepVolume(by: 1, for: id)
+        XCTAssertEqual(remote.volumes[id], 61)
+        await remote.settle()
+        XCTAssertEqual(dining.volume, 61)
+        XCTAssertEqual(remote.volumes[id], 61)
+    }
+
+    func testAStepThatGotLostIsNotSentAgain() async {
+        let home = FixtureHousehold([["Dining Room"]])
+        let dining = home["Dining Room"], id = dining.id
+        let remote = remote(home)
+        await remote.refresh()
+        remote.toggle(room("Dining Room", remote))
+        await remote.settle()
+        dining.update { $0.losesRequests["SetRelativeVolume"] = 1 }
+        remote.stepVolume(by: 1, for: id)
+        await remote.settle()
+        XCTAssertEqual(dining.volume, 20)
+        await remote.refresh()
+        XCTAssertEqual(remote.volumes[id], 20)
+        remote.stepVolume(by: 1, for: id)
+        await remote.settle()
+        XCTAssertEqual(dining.volume, 21)
+    }
+
     func testRefusedJoinPreservesThePlayingQueueUntilASuccessfulRetry() async {
         let home = FixtureHousehold([["Kitchen"], ["Office"]])
         let kitchen = home["Kitchen"]

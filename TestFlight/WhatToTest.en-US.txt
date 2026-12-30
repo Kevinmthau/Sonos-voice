@@ -4,7 +4,7 @@ On the speakers’ Wi-Fi, open the app, check a room and tap Save as Preset, or 
 
 Search Apple Music is now below the rooms. The rooms that are not checked fold away when you play something, and the Dining Room has − and + beside its volume slider.
 
-On the speakers’ Wi-Fi, open the app, show all rooms and check the Dining Room. Tap + and − and confirm the volume moves by one each time, then hold one and confirm it keeps moving. Tap something in Recently Played and confirm only the checked rooms stay on the screen. Show all rooms again, pause, and confirm they stay. Tap play and confirm they fold away. Tap Search Apple Music, play something from the results, and confirm the search closes.
+On the speakers’ Wi-Fi, open the app, show all rooms and check the Dining Room. Tap + and − and confirm the volume moves by one each time, then hold one and confirm it keeps moving. Turn the Dining Room down on the speaker itself, tap + right away and confirm it goes up by one from there. Tap something in Recently Played and confirm only the checked rooms stay on the screen. Show all rooms again, pause, and confirm they stay. Tap play and confirm they fold away. Tap Search Apple Music, play something from the results, and confirm the search closes.
 
 The Music list is now Recently Played: the last five things you played with this app. There is nothing to add or save any more. Search Apple Music and tap what you want to hear.
 

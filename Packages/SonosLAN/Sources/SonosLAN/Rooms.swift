@@ -28,6 +28,12 @@ extension Speaker {
         _ = try await soap("RenderingControl", "SetVolume", [("InstanceID", "0"), ("Channel", "Master"), ("DesiredVolume", String(value))])
     }
 
+    /// Moves this room's own volume up or down from where it is, and returns the level it got to. Sonos stops at 0 and 100.
+    public func changeVolume(by change: Int) async throws -> Int {
+        try await soap("RenderingControl", "SetRelativeVolume", [("InstanceID", "0"), ("Channel", "Master"), ("Adjustment", String(change))])
+            .number("NewVolume")
+    }
+
     /// The volume of the whole group this speaker coordinates.
     public func groupVolume() async throws -> Int {
         try await soap("GroupRenderingControl", "GetGroupVolume", [("InstanceID", "0")]).number("CurrentVolume")
