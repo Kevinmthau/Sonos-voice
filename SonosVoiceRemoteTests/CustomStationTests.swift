@@ -520,6 +520,173 @@ extension CustomStationTests {
 }
 
 extension CustomStationTests {
+    private struct Unavailable: StationCatalogReading {
+        func next() async throws -> StationPool? { throw SonosError("Too many requests.") }
+    }
+
+    /// Starts a station whose songs are still being looked for when this returns.
+    private func startLooking(_ remote: Remote, for station: CustomStation, among songs: ClosedRange<Int>) async -> FixtureCatalog {
+        let catalog = FixtureCatalog([pool(songs)], suspended: true)
+        remote.stations.catalog = { _, _, _ in catalog }
+        remote.playCustomStation(station)
+        for _ in 0..<200 {
+            if await catalog.requested { return catalog }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("The station never looked for songs")
+        return catalog
+    }
+
+    /// Reads the speakers a minute later, when a refill that failed may be tried again. Returns what the listener is told.
+    private func aMinuteLater(_ remote: Remote) async -> String? {
+        clock.addTimeInterval(61)
+        remote.notice = nil
+        await remote.refresh()
+        await remote.finishStarting()
+        return remote.notice
+    }
+
+    func testARefillThatFailsIsTriedAgainWithoutAlerts() async {
+        let remote = await remote()
+        await start(remote)
+        kitchen.track = 45
+        remote.stations.catalog = { _, _, _ in Unavailable() }
+        for _ in 0..<3 {
+            let notice = await aMinuteLater(remote)
+            XCTAssertNil(notice)
+            XCTAssertNil(remote.stationToEdit)
+        }
+        XCTAssertEqual(kitchen.queue.count, 50)
+
+        // The speaker can be what fails, too.
+        let songs = pool(1...120)
+        remote.stations.catalog = { _, _, _ in FixtureCatalog([songs]) }
+        kitchen.faulting = ["MusicServices", "ListAvailableServices"]
+        let notice = await aMinuteLater(remote)
+        XCTAssertNil(notice)
+        XCTAssertEqual(kitchen.queue.count, 50)
+
+        kitchen.faulting = []
+        home.refusedSongs = ["60"]
+        let refused = await Speaker.$songRetryDelay.withValue(0) { await aMinuteLater(remote) }
+        XCTAssertNil(refused, "One refused song is no news when others were added in its place.")
+        XCTAssertEqual(kitchen.queue.count, 94)
+        XCTAssertEqual(remote.activeStationName, station.name)
+    }
+
+    func testAStartThatIsInterruptedSaysSoOnce() async {
+        struct Interrupted: StationCatalogReading {
+            let first: FixtureCatalog
+            func next() async throws -> StationPool? {
+                guard let pool = try await first.next() else { throw SonosError("Too many requests.") }
+                return pool
+            }
+        }
+        let remote = await remote()
+        let few = FixtureCatalog([pool(2...12)])
+        remote.stations.catalog = { _, _, _ in Interrupted(first: few) }
+        await start(remote)
+        XCTAssertEqual(kitchen.queue.count, 11)
+        XCTAssertTrue(remote.notice?.contains("Too many requests.") == true)
+        remote.stations.catalog = { _, _, _ in Unavailable() }
+        for _ in 0..<2 {
+            let notice = await aMinuteLater(remote)
+            XCTAssertNil(notice)
+        }
+    }
+
+    func testThatTheMusicRunsOutIsSaidOnceThoughARefillIsInterruptedLater() async {
+        let remote = await remote()
+        await start(remote)
+        let nothingNew = pool(1...51)
+        kitchen.track = 45
+        remote.stations.catalog = { _, _, _ in FixtureCatalog([nothingNew]) }
+        let first = await aMinuteLater(remote)
+        XCTAssertTrue(first?.hasPrefix("Only 6 songs fit") == true)
+        for track in 46...49 {
+            kitchen.track = track
+            let isDown = track.isMultiple(of: 2)
+            let catalog: any StationCatalogReading = isDown ? Unavailable() : FixtureCatalog([nothingNew])
+            remote.stations.catalog = { _, _, _ in catalog }
+            let notice = await aMinuteLater(remote)
+            XCTAssertNil(notice, "Song \(track)")
+        }
+    }
+
+    func testAStationStartsThoughTheSongBeforeItEndsMeanwhile() async {
+        let remote = await remote()
+        kitchen.queue = ["900", "2", "901"]
+        kitchen.source = kitchen.queueURI
+        kitchen.track = 1
+        kitchen.state = "PLAYING"
+        await remote.refresh()
+        let catalog = await startLooking(remote, for: station, among: 2...20)
+        kitchen.update { $0.track = 2 }
+        await catalog.resume()
+        await remote.finishStarting()
+        XCTAssertEqual(kitchen.queue, (3...20).map(String.init), "The song playing now is not in the mix.")
+        XCTAssertEqual(kitchen.log.filter { $0 == "Play" }.count, 1)
+        XCTAssertFalse(remote.notice?.contains("changed") == true)
+        XCTAssertEqual(plays.map(\.track.id), ["900", "2", "3"], "Each song heard counts, also the one that began meanwhile.")
+        await remote.refresh()
+        XCTAssertEqual(remote.activeStationName, station.name)
+    }
+
+    func testAStartThatIsCalledOffLeavesTheStationBeforeIt() async {
+        let remote = await remote()
+        await start(remote)
+        await remote.refresh()
+        let queue = kitchen.queue
+        let other = CustomStation(name: "Morning", seeds: station.seeds)
+        let catalog = await startLooking(remote, for: other, among: 60...120)
+        kitchen.update { $0.state = "PAUSED_PLAYBACK" } // by someone else
+        await catalog.resume()
+        await remote.finishStarting()
+        XCTAssertTrue(remote.notice?.contains("changed") == true)
+        XCTAssertEqual(kitchen.queue, queue)
+        XCTAssertEqual(remote.activeStationName, station.name)
+
+        kitchen.state = "PLAYING"
+        kitchen.track = 45
+        let songs = pool(1...120)
+        remote.stations.catalog = { _, _, _ in FixtureCatalog([songs]) }
+        _ = await aMinuteLater(remote)
+        XCTAssertEqual(kitchen.queue.count, 94, "The station still playing goes on being filled.")
+    }
+
+    func testTappingThePresetOfTheCheckedRoomsKeepsTheStation() async {
+        let remote = await remote()
+        kitchen.volume = 31
+        await remote.refresh()
+        remote.savePreset(named: "Kitchen", keepingVolumes: true)
+        kitchen.volume = 50
+        let catalog = await startLooking(remote, for: station, among: 1...120)
+        remote.apply(remote.presets[0])
+        await remote.settle()
+        XCTAssertEqual(kitchen.volume, 31)
+        XCTAssertEqual(remote.starting, station.id.uuidString, "A start goes on, as it is for the same rooms.")
+        await catalog.resume()
+        await remote.finishStarting()
+        XCTAssertEqual(kitchen.queue.count, 50)
+
+        kitchen.volume = 50
+        remote.apply(remote.presets[0])
+        await remote.settle()
+        await remote.refresh()
+        XCTAssertEqual(kitchen.volume, 31)
+        XCTAssertEqual(remote.activeStationName, station.name)
+        kitchen.track = 45
+        let songs = pool(1...120)
+        remote.stations.catalog = { _, _, _ in FixtureCatalog([songs]) }
+        _ = await aMinuteLater(remote)
+        XCTAssertEqual(kitchen.queue.count, 94)
+
+        remote.savePreset(named: "Office", keepingVolumes: false)
+        remote.toggle(remote.rooms.first { $0.id == home["Office"].id }!)
+        await remote.settle()
+        XCTAssertNil(remote.activeStationName, "Other rooms still end it.")
+    }
+
     func testAStationPlayedOnceIsKeptAmongTheRecentPlaysOnly() async {
         let remote = await remote()
         await start(remote)

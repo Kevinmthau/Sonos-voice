@@ -3,7 +3,8 @@ import Foundation
 /// The session still owns the queue, but Sonos is no longer playing it. Another start needs a listener's tap.
 public struct StationEnded: Error { public init() {} }
 
-/// Read before looking for music. A start is conditional on the same group, source and queue still being there.
+/// Read before looking for music. A start is conditional on the same group, source and queue still being there. The song
+/// may be another one by then.
 public struct StationSnapshot: Sendable {
     public let playing: NowPlaying
     public var source: String { playing.source }
@@ -217,17 +218,27 @@ extension Speaker {
         return actual
     }
 
+    /// Whether a queue that has stopped is where it ends up by itself: at no song, back at its first or still at its last.
+    /// Anywhere else someone has stopped it.
+    private func isAtQueueEnd(length: Int) async throws -> Bool {
+        let track = try await av("GetPositionInfo").number("Track")
+        return track <= 1 || track >= length
+    }
+
     private func addStationSong(_ song: ServiceResource, replacing snapshot: StationSnapshot?, queue: StationQueue) async throws -> Addition {
         let version = snapshot?.version ?? queue.version
         let source = snapshot?.source ?? queueURI
         var retried = false
         while true {
+            let state = try await av("GetTransportInfo").value("CurrentTransportState")
             if let snapshot {
-                let current = try await nowPlaying()
-                guard current.track == snapshot.playing.track, current.source == source,
-                      current.isPlaying == snapshot.playing.isPlaying else { throw CancellationError() }
+                // Looking for music takes a while, so the song may have ended by itself, and the queue with it. A station or
+                // broadcast does not end, and says it has stopped when someone pauses it.
+                if Self.makesSound(state) != snapshot.playing.isPlaying {
+                    guard snapshot.playing.isPlaying, source == queueURI, state == "STOPPED",
+                          try await isAtQueueEnd(length: version.length) else { throw CancellationError() }
+                }
             } else {
-                let state = try await av("GetTransportInfo").value("CurrentTransportState")
                 guard Self.makesSound(state) || state == "PAUSED_PLAYBACK" else { throw StationEnded() }
             }
             _ = try await checkStation(queue.target, source: source, version: version, normal: snapshot == nil)

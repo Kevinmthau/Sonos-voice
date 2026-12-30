@@ -102,6 +102,10 @@ final class StationPlayback {
         }
     }
 
+    /// Ends a start or refill that found the rooms, source or queue changed. Until its first song is in, a start has not
+    /// replaced the station before it, and the next reading tells whether that one still plays.
+    func loseQueue() { cancel(forgetQueue: !awaitingFirstSong) }
+
     func begin(_ action: Action) {
         if action != .refill { cancel(forgetQueue: false) }
         operation = UUID()
@@ -311,22 +315,21 @@ extension StationPlayback {
             snapshot = original
             home = original.householdID
             id = UUID()
-            await observe(original.playing, on: speaker, household: home)
-            let playing = original.playing
-            if let song = playing.appleSong {
-                switch song {
-                case .catalog(let value):
-                    avoidOpening = StationTrack(id: value, title: playing.title, artist: playing.artist)
-                case .library:
-                    if let track = try? await resolve(song) {
-                        avoidOpening = track
-                    } else {
-                        avoidOpening = StationTrack(id: "", title: playing.title, artist: playing.artist)
-                    }
-                }
-                if playing.isPlaying, let avoidOpening { omitted.append(avoidOpening) }
-            }
         }
+        /// The station neither opens with the song heard before it nor repeats one that still plays.
+        func leaveOut(_ playing: NowPlaying) async {
+            await observe(playing, on: speaker, household: home)
+            guard let song = playing.appleSong else { return }
+            let track: StationTrack
+            switch song {
+            case .catalog(let value): track = StationTrack(id: value, title: playing.title, artist: playing.artist)
+            case .library: track = (try? await resolve(song)) ?? StationTrack(id: "", title: playing.title, artist: playing.artist)
+            }
+            avoidOpening = track
+            if playing.isPlaying { omitted.append(track) }
+        }
+        var before = snapshot?.playing
+        if let before { await leaveOut(before) }
         try Task.checkCancellation()
         retryAfter = now().addingTimeInterval(60)
         history.prune(at: now())
@@ -364,6 +367,13 @@ extension StationPlayback {
                 if let number = current.queueIndex, position.tracks.indices.contains(number - 1) {
                     position.index = number - 1
                     position.elapsed = current.elapsed ?? 0
+                }
+            } else if let earlier = before {
+                // Finding songs takes a while, in which the song before the station may have ended and another begun.
+                let current = try await speaker.nowPlaying()
+                if current.track != earlier.track {
+                    before = current
+                    await leaveOut(current)
                 }
             }
             let planner = StationPlanner(station: station, now: now(), plays: history.plays(in: home),
@@ -414,18 +424,22 @@ extension StationPlayback {
         let short = position.tracks.count < goal
         if session?.id == id {
             session?.filling = interrupted != nil
-            session?.exhaustedAt = short && interrupted == nil ? position.index : nil
+            // An interruption says nothing about how much music there is, or whether the listener was told.
+            if interrupted == nil { session?.exhaustedAt = short ? position.index : nil }
             store(session, Key.session)
             await skipIfNeeded(on: speaker)
         }
         if interrupted == nil { retryAfter = .distantPast }
+        let isNewlyShort = short && !alreadyShort && interrupted == nil
+        // A refill adds to music that plays, and is tried again by itself. Only that the music runs out is news, and once.
+        if action == .refill, !isNewlyShort { return nil }
         if available == 0 && refused > 0 { return "Sonos declined the station’s available songs. Try another seed or check Apple Music in the Sonos app." }
         if available == 0 { return "No songs fit these seeds and repeat settings. Try adding a seed or editing the station settings." }
         if let interrupted { return "Sonos has \(available) songs ready. Apple Music could not find more. \(interrupted.localizedDescription)" }
-        if refused > 0 {
+        if refused > 0, action != .refill {
             return "Sonos has \(available) songs ready. It declined \(refused) \(refused == 1 ? "other song" : "other songs")."
         }
-        if short && !alreadyShort {
+        if isNewlyShort {
             return "Only \(available) \(available == 1 ? "song fits" : "songs fit") the available music and these repeat settings. Try adding a seed for more choice."
         }
         return nil
