@@ -26,6 +26,8 @@ struct TypedSearches {
 
     /// The results for a text are listed, or there are none.
     mutating func list(_ text: String, isEmpty: Bool) {
+        // The results can be cleared before `end()` is called, which still has to know what they were for.
+        guard !text.isEmpty else { return }
         listed = isEmpty ? nil : text
         note()
     }
@@ -52,7 +54,7 @@ struct TypedSearches {
 
     /// Takes the text in the field for the search it corrects, when a letter too many at the end was deleted.
     private mutating func settle() {
-        guard listed == typed, let last = found.last, last != typed, Self.begins(last, with: typed), Self.isTypo(last, for: typed) else { return }
+        guard listed == typed, let last = found.last, last != typed, Self.begins(last, with: typed), last.count == typed.count + 1 else { return }
         found[found.count - 1] = typed
     }
 

@@ -82,6 +82,13 @@ final class TypedSearchesTests: XCTestCase {
         delete("Miles Davi", to: "")
         XCTAssertEqual(searches.end(), ["Miles Davis"])
 
+        // A pause after the second letter deleted, with the field emptied from there.
+        search("Miles Davis")
+        delete("Miles Davis", to: "Miles Dav")
+        searches.list("Miles Dav", isEmpty: false)
+        searches.list("", isEmpty: true)
+        XCTAssertEqual(searches.end(), ["Miles Davis"])
+
         // Closed before the results for what is left are there.
         search("Miles Davis")
         searches.type("Miles Davi")
@@ -128,11 +135,26 @@ final class TypedSearchesTests: XCTestCase {
             XCTAssertEqual(searches.end(), ["Miles Davis"], typo)
         }
 
-        // At the end, by deleting one letter.
-        search("Kind of Bluee")
-        searches.type("Kind of Blue")
-        searches.list("Kind of Blue", isEmpty: false)
-        XCTAssertEqual(searches.end(), ["Kind of Blue"])
+        // At the end, by deleting one letter. That is also seen in short names and in numbers.
+        for (typo, text) in [("Kind of Bluee", "Kind of Blue"), ("ABBAA", "ABBA"), ("U22", "U2")] {
+            search(typo)
+            searches.type(text)
+            searches.list(text, isEmpty: false)
+            XCTAssertEqual(searches.end(), [text])
+
+            // The results are cleared before the search is over, as when the field is emptied.
+            search(typo)
+            searches.type(text)
+            searches.list(text, isEmpty: false)
+            searches.list("", isEmpty: true)
+            XCTAssertEqual(searches.end(), [text])
+
+            search(typo)
+            searches.type(text)
+            searches.list(text, isEmpty: false)
+            searches.choose()
+            XCTAssertEqual(searches.end(), [text])
+        }
 
         // And then another search over it.
         search("Kind of Bluee")
