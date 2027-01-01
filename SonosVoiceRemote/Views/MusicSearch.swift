@@ -12,8 +12,7 @@ struct MusicSearch: View {
     @State private var browser = MusicBrowser()
     /// The text the results are for.
     @State private var completed = ""
-    /// The text last typed. It stays when the field is emptied.
-    @State private var typed = ""
+    @State private var searches = TypedSearches()
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -36,18 +35,22 @@ struct MusicSearch: View {
             if !text.isEmpty { try? await Task.sleep(for: .milliseconds(350)) }
             guard !Task.isCancelled else { return }
             await browser.search(text)
-            if !Task.isCancelled { completed = text }
+            guard !Task.isCancelled else { return }
+            completed = text
+            searches.list(text, isEmpty: browser.isEmpty)
         }
-        // Results come while the listener types, so a search is kept only once it is over: the field is empty again, or the
-        // search has closed.
-        .onChange(of: term) { _, text in if text.isEmpty { keepSearch() } else { typed = text } }
-        .onDisappear { keepSearch() }
+        .onChange(of: term) { _, text in if text.isEmpty { keepSearches() } else { searches.type(text) } }
+        .onDisappear { keepSearches() }
     }
 
-    /// Remembers the text last typed, if Apple Music had anything for it. While its results are still to come, those of an
-    /// earlier text are listed, which can be the beginning of a word.
-    private func keepSearch() {
-        if completed == typed, !browser.isEmpty { remote.noteSearch(typed) }
+    private func keepSearches() {
+        for text in searches.end() { remote.noteSearch(text) }
+    }
+
+    /// Something from the results plays.
+    private func chosen() {
+        searches.choose()
+        close()
     }
 
     /// What to choose from before anything is typed.
@@ -81,12 +84,12 @@ struct MusicSearch: View {
         // Only the best match is shown, so the songs stay in view above the keyboard.
         if let artist = browser.foundArtists.first {
             Section("Artist") {
-                ArtistRow(catalogID: artist.id.rawValue, name: artist.name, artwork: artist.artwork, editor: $editor, onPlay: close)
+                ArtistRow(catalogID: artist.id.rawValue, name: artist.name, artwork: artist.artwork, editor: $editor, onPlay: chosen)
             }
         }
         if !browser.foundSongs.isEmpty {
             Section("Top Songs") {
-                ForEach(browser.foundSongs.prefix(10)) { SongRow(song: $0, editor: $editor, onPlay: close) }
+                ForEach(browser.foundSongs.prefix(10)) { SongRow(song: $0, editor: $editor, onPlay: chosen) }
             }
         }
         section("Playlists", browser.foundPlaylists)
@@ -98,7 +101,7 @@ struct MusicSearch: View {
         if !choices.isEmpty {
             Section(title) {
                 ForEach(choices) { choice in
-                    MusicRow(item: choice.item, onPlay: close) { FoundArtwork(kind: choice.item.kind, artwork: choice.artwork) }
+                    MusicRow(item: choice.item, onPlay: chosen) { FoundArtwork(kind: choice.item.kind, artwork: choice.artwork) }
                 }
             }
         }
