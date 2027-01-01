@@ -12,6 +12,8 @@ struct MusicSearch: View {
     @State private var browser = MusicBrowser()
     /// The text the results are for.
     @State private var completed = ""
+    /// The text last typed. It stays when the field is emptied.
+    @State private var typed = ""
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -28,21 +30,24 @@ struct MusicSearch: View {
         .scrollDismissesKeyboard(.interactively)
         .overlay { message }
         .task(id: "\(browser.authorization) \(term)") {
+            // The field can change before this search is cancelled, so the results are kept for the text they were asked for.
+            let text = term
             // Wait for a pause in typing before asking Apple Music.
-            if !term.isEmpty { try? await Task.sleep(for: .milliseconds(350)) }
+            if !text.isEmpty { try? await Task.sleep(for: .milliseconds(350)) }
             guard !Task.isCancelled else { return }
-            await browser.search(term)
-            if !Task.isCancelled { completed = term }
+            await browser.search(text)
+            if !Task.isCancelled { completed = text }
         }
         // Results come while the listener types, so a search is kept only once it is over: the field is empty again, or the
         // search has closed.
-        .onChange(of: term.isEmpty) { _, isEmpty in if isEmpty { keepSearch() } }
+        .onChange(of: term) { _, text in if text.isEmpty { keepSearch() } else { typed = text } }
         .onDisappear { keepSearch() }
     }
 
-    /// Remembers the text last searched for, if Apple Music had anything for it.
+    /// Remembers the text last typed, if Apple Music had anything for it. While its results are still to come, those of an
+    /// earlier text are listed, which can be the beginning of a word.
     private func keepSearch() {
-        if !browser.isEmpty { remote.noteSearch(completed) }
+        if completed == typed, !browser.isEmpty { remote.noteSearch(typed) }
     }
 
     /// What to choose from before anything is typed.
