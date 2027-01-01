@@ -1,6 +1,6 @@
 Search now lists your last three searches before you type.
 
-Tap Search Apple Music, type the name of an artist, wait for the results and tap Cancel. Tap Search Apple Music again and confirm the name is under Recent Searches. Tap it and confirm the same results come back. Clear the field, search for three other things the same way, and confirm only the last three are listed, newest first. Close the app, open it again and confirm they are still there.
+Tap Search Apple Music, type the name of an artist, wait for the results and tap Cancel. Tap Search Apple Music again and confirm the name is under Recent Searches. Tap it and confirm the same results come back. Clear the field, search for three other things the same way, and confirm only the last three are listed, newest first. Search for one more, select the text and type another over it, wait and tap Cancel. Confirm both are listed. Delete the next one letter by letter with a pause on the way, and confirm the whole text is listed. Close the app, open it again and confirm they are still there.
 
 Playing a playlist of more than 100 songs from the search no longer closes the app.
 
