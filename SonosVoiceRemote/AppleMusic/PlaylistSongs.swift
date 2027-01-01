@@ -29,7 +29,7 @@ enum PlaylistSongs {
             let mine = try await libraryPages(MusicLibraryRequest<Playlist>())
                 .filter { !identifiers($0, cloudIDs: cloudIDs).isDisjoint(with: item.appleIDs) }
             if mine.count == 1 {
-                return await tracks(try await entries(mine[0], library: true))
+                return await tracks(try await entries(ofLibraryPlaylist: mine[0]))
             }
         } catch {
             // The library may not have all of it on this iPhone yet. Apple Music can still have it under one of its IDs.
@@ -41,11 +41,10 @@ enum PlaylistSongs {
                 if id.hasPrefix("p.") {
                     // A personal playlist ID belongs to one Apple Account, so this works only when
                     // this iPhone and Sonos use the same account.
-                    return try await cloudLibraryTracks("playlists/\(id)").map { ApplePlaylistTrack(identifiers: identifiers($0), title: $0.title) }
+                    return try await listedTracks("me/library/playlists/\(id)").map { ApplePlaylistTrack(identifiers: identifiers($0), title: $0.title) }
                 }
-                let request = MusicCatalogResourceRequest<Playlist>(matching: \.id, equalTo: MusicItemID(id))
-                if let found = try await request.response().items.first {
-                    return await tracks(try await entries(found, library: false))
+                if let found = try await catalogTracks("playlists/\(id)") {
+                    return found.map { ApplePlaylistTrack(identifiers: identifiers($0), title: $0.title) }
                 }
             } catch {
                 try Task.checkCancellation()
@@ -80,23 +79,22 @@ enum PlaylistSongs {
     private static func albumTracks(id: String) async throws -> [ApplePlaylistTrack]? {
         if id.hasPrefix("l.") {
             // As with a personal playlist, only when this iPhone and Sonos use the same account.
-            return try await cloudLibraryTracks("albums/\(id)").map { ApplePlaylistTrack(identifiers: identifiers($0), title: $0.title) }
+            return try await listedTracks("me/library/albums/\(id)").map { ApplePlaylistTrack(identifiers: identifiers($0), title: $0.title) }
         }
-        let isLocal = id.hasPrefix(localAlbum)
-        let found: Album?
-        if isLocal {
-            var request = MusicLibraryRequest<Album>()
-            request.filter(matching: \.id, equalTo: MusicItemID(String(id.dropFirst(localAlbum.count))))
-            found = try await request.response().items.first
-        } else {
-            found = try await MusicCatalogResourceRequest<Album>(matching: \.id, equalTo: MusicItemID(id)).response().items.first
+        guard id.hasPrefix(localAlbum) else {
+            return try await catalogTracks("albums/\(id)")?.map { track in
+                if case .song(let song) = track { return ApplePlaylistTrack(identifiers: identifiers(ofCatalogSong: song), title: song.title) }
+                return ApplePlaylistTrack(identifiers: identifiers(track), title: track.title)
+            }
         }
-        guard let found else { return nil }
-        let songs = try await all(found.with([.tracks], preferredSource: isLocal ? .library : .catalog).tracks)
+        var request = MusicLibraryRequest<Album>()
+        request.filter(matching: \.id, equalTo: MusicItemID(String(id.dropFirst(localAlbum.count))))
+        guard let found = try await request.response().items.first else { return nil }
+        let songs = try await all(found.with([.tracks], preferredSource: .library).tracks)
         return await tracks(songs.map { track in
-            if case .song(let song) = track { return (isLocal ? identifiers(ofLibrarySong: song) : identifiers(ofCatalogSong: song), song, song.title) }
+            if case .song(let song) = track { return (identifiers(ofLibrarySong: song), song, song.title) }
             return (identifiers(track), nil, track.title)
-        }, inLibrary: isLocal)
+        }, inLibrary: true)
     }
 
     static func libraryPages<T>(_ base: MusicLibraryRequest<T>) async throws -> [T] where T: MusicLibraryRequestable {
@@ -112,14 +110,16 @@ enum PlaylistSongs {
         }
     }
 
-    private static func entries(_ playlist: Playlist, library: Bool) async throws -> [Playlist.Entry] {
-        let loaded = try await playlist.with([.entries], preferredSource: library ? .library : .catalog)
+    /// The entries of a playlist in the library on this iPhone, in order.
+    private static func entries(ofLibraryPlaylist playlist: Playlist) async throws -> [Playlist.Entry] {
+        let loaded = try await playlist.with([.entries], preferredSource: .library)
         return try await all(loaded.entries).enumerated().sorted {
             $0.element.position == $1.element.position ? $0.offset < $1.offset : $0.element.position < $1.element.position
         }.map(\.element)
     }
 
-    /// All songs of a playlist or album, whose first batch is `first`.
+    /// All songs of a playlist or album in the library on this iPhone, whose first batch is `first`. Never pass one from the
+    /// catalog: MusicKit ends the app when asked for its next batch. `catalogTracks` reads those.
     private static func all<T>(_ first: MusicItemCollection<T>?) async throws -> [T] {
         var page = first
         var all: [T] = []
@@ -136,26 +136,39 @@ enum PlaylistSongs {
         return all
     }
 
-    /// One page of the tracks of a playlist or album in the Apple Music API's library.
-    private struct LibraryTrackPage: Decodable {
+    /// The songs of a playlist or album in the catalog, in order. `path` names it, such as `playlists/pl.abc`. Nil when the
+    /// catalog has no such playlist or album.
+    private static func catalogTracks(_ path: String) async throws -> [Track]? {
+        let country = try await MusicDataRequest.currentCountryCode
+        do {
+            let tracks = try await listedTracks("catalog/\(country)/\(path)")
+            guard !tracks.isEmpty else { throw SonosError("Apple Music returned no songs.") }
+            return tracks
+        } catch let error as MusicDataRequest.Error where error.status == 404 {
+            return nil
+        }
+    }
+
+    /// One page of the tracks of a playlist or album in the Apple Music API.
+    private struct TrackPage: Decodable {
         let data: [Track]
         let next: String?
     }
 
-    /// The Apple Music API returns the songs of a playlist or album in the cloud library in order, 100 at a time. `path`
-    /// names it, such as `playlists/p.abc`.
-    private static func cloudLibraryTracks(_ path: String) async throws -> [Track] {
+    /// The Apple Music API returns the songs of a playlist or album in order, 100 at a time. `path` names it, such as
+    /// `me/library/playlists/p.abc`.
+    static func listedTracks(_ path: String, load: (URL) async throws -> Data = { try await MusicDataRequest(urlRequest: URLRequest(url: $0)).response().data })
+        async throws -> [Track] {
         var tracks: [Track] = []
         while true {
             try Task.checkCancellation()
             var components = URLComponents()
             components.scheme = "https"
             components.host = "api.music.apple.com"
-            components.path = "/v1/me/library/\(path)/tracks"
+            components.path = "/v1/\(path)/tracks"
             components.queryItems = [URLQueryItem(name: "limit", value: "100"), URLQueryItem(name: "offset", value: String(tracks.count))]
             guard let url = components.url else { throw SonosError("The Apple Music ID is not valid.") }
-            let response = try await MusicDataRequest(urlRequest: URLRequest(url: url)).response()
-            let page = try JSONDecoder().decode(LibraryTrackPage.self, from: response.data)
+            let page = try JSONDecoder().decode(TrackPage.self, from: await load(url))
             tracks.append(contentsOf: page.data)
             if page.next == nil { return tracks }
             guard !page.data.isEmpty else { throw SonosError("Apple Music returned only some of the songs.") }

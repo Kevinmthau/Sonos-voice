@@ -1,3 +1,7 @@
+Playing a playlist of more than 100 songs from the search no longer closes the app.
+
+On the speakers’ Wi-Fi, open the app and check a room. Tap Search Apple Music, type jazz chill and tap the playlist Jazz Chill. Confirm the app stays open and the music plays. Do the same with a playlist of more than 200 songs, such as Sleep Sounds.
+
 Every volume slider now has − and + beside it, also the one for all checked rooms.
 
 On the speakers’ Wi-Fi, open the app and check two rooms. Set one louder than the other. Tap + and − beside each room and confirm its volume moves by one each time. Then tap + and − under All 2 rooms, hold one, and confirm both rooms get louder or quieter and the louder one stays louder. Last, hold + beside one room, let go and tap + under All 2 rooms right away, and confirm that room does not go back to where it was.

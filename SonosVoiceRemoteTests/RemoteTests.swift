@@ -1746,6 +1746,25 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(try ids(""), [])
     }
 
+    /// MusicKit ends the app when asked for the songs of a catalog playlist beyond the first 100, so the app asks for each page.
+    func testReadsAPlaylistOfMoreThan100SongsPageByPage() async throws {
+        func page(_ numbers: Range<Int>, next: Bool) -> Data {
+            let songs = numbers.map { #"{"id":"\#($0)","type":"songs","attributes":{"name":"Song \#($0)","artistName":"Me","playParams":{"id":"\#($0)","kind":"song"}}}"# }
+            return Data(#"{"data":[\#(songs.joined(separator: ","))]\#(next ? #","next":"/v1/more""# : "")}"#.utf8)
+        }
+        var asked: [String] = []
+        let tracks = try await PlaylistSongs.listedTracks("catalog/us/playlists/pl.abc") { url in
+            asked.append(url.absoluteString)
+            return asked.count == 1 ? page(1001..<1101, next: true) : page(1101..<1107, next: false)
+        }
+        XCTAssertEqual(tracks.map(\.title), (1001..<1107).map { "Song \($0)" })
+        XCTAssertEqual(asked, ["0", "100"].map { "https://api.music.apple.com/v1/catalog/us/playlists/pl.abc/tracks?limit=100&offset=\($0)" })
+        do {
+            _ = try await PlaylistSongs.listedTracks("catalog/us/playlists/pl.abc") { _ in page(0..<0, next: true) }
+            XCTFail("Some of the songs never came")
+        } catch { XCTAssertEqual(error.localizedDescription, "Apple Music returned only some of the songs.") }
+    }
+
     func testReadsTheSongsOfAnAlbumFromTheMostCompleteList() async throws {
         let item = SavedItem(id: "268443092", kind: .album, appleIDs: ["268443092", "l.AbC", "library-album:-42"], title: "Mine", subtitle: "Album", artwork: nil)
         let one = ApplePlaylistTrack(identifiers: ["1"], title: "One"), two = ApplePlaylistTrack(identifiers: ["2"], title: "Two")
