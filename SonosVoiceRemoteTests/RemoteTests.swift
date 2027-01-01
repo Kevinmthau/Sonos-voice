@@ -3282,6 +3282,52 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(home["Kitchen"].groupVolume, 35)
     }
 
+    func testTheGroupVolumeMovesInStepsFromWhereItIs() async {
+        let (home, remote) = await playingDownstairs()
+        let kitchen = home["Kitchen"]
+        XCTAssertEqual(remote.groupVolume, 20)
+        // Turned down since the app last read it.
+        kitchen.update { $0.groupVolume = 10; $0.log = [] }
+        for _ in 0..<3 { remote.stepGroupVolume(by: 1) }
+        XCTAssertEqual(remote.groupVolume, 23)
+        await remote.settle()
+        XCTAssertEqual(kitchen.groupVolume, 13)
+        XCTAssertEqual(remote.groupVolume, 13)
+        // Steps that wait are sent as one, and the rooms keep the balance they have.
+        XCTAssertEqual(kitchen.log, ["SnapshotGroupVolume", "SetRelativeGroupVolume"])
+
+        // It stops at the ends.
+        kitchen.update { $0.log = [] }
+        remote.setGroupVolume(99)
+        for _ in 0..<3 { remote.stepGroupVolume(by: 1) }
+        XCTAssertEqual(remote.groupVolume, 100)
+        await remote.settle()
+        XCTAssertEqual(kitchen.groupVolume, 100)
+        XCTAssertEqual(kitchen.log, ["SetGroupVolume"])
+    }
+
+    func testStepsOfTheGroupVolumeKeepOneBalanceUntilARoomChanges() async {
+        let (home, remote) = await playingDownstairs()
+        let kitchen = home["Kitchen"]
+        func step() async {
+            kitchen.update { $0.log = [] }
+            remote.stepGroupVolume(by: -1)
+            await remote.settle()
+        }
+        await step()
+        XCTAssertEqual(kitchen.log, ["SnapshotGroupVolume", "SetRelativeGroupVolume"])
+        await step()
+        XCTAssertEqual(kitchen.log, ["SetRelativeGroupVolume"])
+
+        // With a room changed by itself, the balance is another.
+        remote.stepVolume(by: 5, for: kitchen.id)
+        await remote.settle()
+        await step()
+        XCTAssertEqual(kitchen.log, ["SnapshotGroupVolume", "SetRelativeGroupVolume"])
+        await step()
+        XCTAssertEqual(kitchen.log, ["SetRelativeGroupVolume"])
+    }
+
     func testTheGroupVolumeDoesNotMoveByAnOldBalance() async {
         let (home, remote) = await playingDownstairs()
         let kitchen = home["Kitchen"]

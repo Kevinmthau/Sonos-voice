@@ -39,8 +39,8 @@ extension Speaker {
         try await soap("GroupRenderingControl", "GetGroupVolume", [("InstanceID", "0")]).number("CurrentVolume")
     }
 
-    /// Records each room's share of the group volume. Call it once before a run of `setGroupVolume` calls,
-    /// so the rooms keep their balance while the group volume moves.
+    /// Records each room's share of the group volume. Call it once before a run of `setGroupVolume` and `changeGroupVolume`
+    /// calls, so the rooms keep their balance while the group volume moves.
     public func snapshotGroupVolume() async throws {
         _ = try await soap("GroupRenderingControl", "SnapshotGroupVolume", [("InstanceID", "0")])
     }
@@ -48,6 +48,11 @@ extension Speaker {
     public func setGroupVolume(_ value: Int) async throws {
         guard (0...100).contains(value) else { throw SonosError("Volume must be between 0 and 100.") }
         _ = try await soap("GroupRenderingControl", "SetGroupVolume", [("InstanceID", "0"), ("DesiredVolume", String(value))])
+    }
+
+    /// Moves the group volume up or down from where it is, and returns the level it got to. Sonos stops at 0 and 100.
+    public func changeGroupVolume(by change: Int) async throws -> Int {
+        try await soap("GroupRenderingControl", "SetRelativeGroupVolume", [("InstanceID", "0"), ("Adjustment", String(change))]).number("NewVolume")
     }
 
     /// Whether every room of the group this speaker coordinates is muted.

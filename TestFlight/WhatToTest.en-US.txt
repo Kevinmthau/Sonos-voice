@@ -1,3 +1,7 @@
+Every volume slider now has − and + beside it, also the one for all checked rooms.
+
+On the speakers’ Wi-Fi, open the app and check two rooms. Set one louder than the other. Tap + and − beside each room and confirm its volume moves by one each time. Then tap + and − under All 2 rooms, hold one, and confirm both rooms get louder or quieter and the louder one stays louder.
+
 Search now shows the artist first, then the top 10 songs, playlists and albums. You can create a station from the artist, and swipe the keyboard down.
 
 On the speakers’ Wi-Fi, open the app and check a room. Tap Search Apple Music and type the name of an artist. Confirm the artist is at the top and the songs below are the artist’s own. Swipe down from the songs onto the keyboard and confirm it goes away while the results stay. Scroll down and confirm the playlists come before the albums. Tap Create Station under the artist and confirm the search closes and the artist’s station plays. Search for the artist again, tap ⋯ next to the name, choose Create Custom Station and Play Now, and confirm the mix plays.

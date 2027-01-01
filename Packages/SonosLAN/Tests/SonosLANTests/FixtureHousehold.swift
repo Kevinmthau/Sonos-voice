@@ -495,6 +495,11 @@ final class FixturePlayer {
         case "GetGroupVolume": output = [("CurrentVolume", String(groupVolume))]
         case "SnapshotGroupVolume": log.append(action)
         case "SetGroupVolume": groupVolume = try input.number("DesiredVolume"); log.append(action)
+        case "SetRelativeGroupVolume":
+            guard let change = Int(try input.value("Adjustment")) else { return Self.fault(402) }
+            groupVolume = min(max(groupVolume + change, 0), 100)
+            output = [("NewVolume", String(groupVolume))]
+            log.append(action)
         case "GetGroupMute": output = [("CurrentMute", groupMuted ? "1" : "0")]
         case "SetGroupMute": groupMuted = try input.value("DesiredMute") == "1"; log.append(action)
         default: throw SonosError("Unexpected action \(action)")

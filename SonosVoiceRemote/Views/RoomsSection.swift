@@ -46,7 +46,8 @@ struct RoomsSection: View {
                 if remote.selection.count > 1 {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("All \(remote.selection.count) rooms").font(.subheadline.weight(.medium))
-                        VolumeSlider(label: "Volume of all chosen rooms", level: remote.groupVolume, began: remote.beginGroupVolume) {
+                        VolumeSlider(label: "Volume of all chosen rooms", level: remote.groupVolume, step: remote.stepGroupVolume(by:),
+                                     began: remote.beginGroupVolume) {
                             remote.setGroupVolume($0)
                         }
                     }
@@ -189,8 +190,7 @@ private struct RoomRow: View {
             .buttonStyle(.plain)
             .accessibilityAddTraits(chosen ? .isSelected : [])
             if chosen {
-                VolumeSlider(label: "\(room.name) volume", level: remote.volumes[room.id],
-                             step: room.name == "Dining Room" ? { remote.stepVolume(by: $0, for: room.id) } : nil) {
+                VolumeSlider(label: "\(room.name) volume", level: remote.volumes[room.id], step: { remote.stepVolume(by: $0, for: room.id) }) {
                     remote.setVolume($0, for: room.id)
                 }
                 .padding(.leading, 34)
@@ -202,19 +202,19 @@ private struct RoomRow: View {
 struct VolumeSlider: View {
     let label: String
     let level: Int?
-    /// Moves the volume by a little. With it, there is a − and a + beside the slider, for steps too small to drag.
-    var step: ((Int) -> Void)?
+    /// Moves the volume by a little, for the − and the + beside the slider: steps too small to drag.
+    let step: (Int) -> Void
     var began: () -> Void = {}
     let change: (Int) -> Void
 
     var body: some View {
         HStack(spacing: 10) {
-            if let step { button(-1, step) } else { Image(systemName: "speaker.fill").font(.caption).foregroundStyle(.secondary) }
+            button(-1)
             Slider(value: Binding(get: { Double(level ?? 0) }, set: { change(Int($0.rounded())) }), in: 0...100, step: 1) { editing in
                 if editing { began() }
             }
             .accessibilityLabel(label)
-            if let step { button(1, step) }
+            button(1)
             Text(level.map(String.init) ?? "–")
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 .frame(width: 26, alignment: .trailing)
@@ -223,7 +223,7 @@ struct VolumeSlider: View {
     }
 
     /// Moves the volume by one with a tap, and on and on while it is held.
-    private func button(_ change: Int, _ step: @escaping (Int) -> Void) -> some View {
+    private func button(_ change: Int) -> some View {
         Button { step(change) } label: {
             Image(systemName: change < 0 ? "minus" : "plus")
                 .font(.body.weight(.medium)).frame(width: 32, height: 40).contentShape(Rectangle())
