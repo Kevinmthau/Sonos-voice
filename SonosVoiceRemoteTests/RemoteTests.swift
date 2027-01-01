@@ -3374,6 +3374,105 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(kitchen.log, ["SnapshotGroupVolume", "SnapshotGroupVolume", "SetRelativeGroupVolume"])
     }
 
+    /// Has each player tell of every change it makes to a volume, its own or its group's.
+    private func volumeChanges(in home: FixtureHousehold) -> () -> [String] {
+        var changes: [String] = []
+        for player in home.players {
+            player.update {
+                $0.afterAction = { player, action in
+                    if action.hasSuffix("Volume"), !action.hasPrefix("Get") { changes.append("\(player.name) \(action)") }
+                }
+            }
+        }
+        return { home.players[0].update { _ in changes } }
+    }
+
+    func testAGroupVolumeThatWaitsDoesNotUndoWhatIsAskedForAfterIt() async {
+        let asks: [(String, (FixtureHousehold, Remote) -> Void)] = [
+            ("a preset of the same rooms", { home, remote in
+                let ids = [home["Kitchen"].id, home["Living Room"].id]
+                remote.apply(Preset(name: "Quiet", rooms: ids, volumes: [ids[0]: 10, ids[1]: 10]))
+            }),
+            ("a preset of other rooms", { home, remote in
+                remote.apply(Preset(name: "Work", rooms: [home["Office"].id], volumes: [home["Office"].id: 10]))
+            }),
+            ("a room's own level", { home, remote in remote.setVolume(10, for: home["Kitchen"].id) })
+        ]
+        for (name, ask) in asks {
+            startAfresh()
+            let (home, remote) = await playingDownstairs()
+            let living = home["Living Room"]
+            living.setDelay(0.6, for: "SetVolume")
+            let changes = volumeChanges(in: home)
+            remote.setVolume(25, for: living.id)
+            await wait { living.update { $0.arrived.contains("SetVolume") } }
+            remote.beginGroupVolume()
+            remote.setGroupVolume(40)
+            try? await Task.sleep(for: .milliseconds(50))
+            remote.setGroupVolume(60)
+            // Nothing is heard of it yet, so the listener turns to something else.
+            try? await Task.sleep(for: .milliseconds(100))
+            let before = changes().count
+            ask(home, remote)
+            await remote.settle()
+            let after = changes().dropFirst(before)
+            XCTAssertTrue(after.contains { $0 == "Kitchen SetVolume" || $0 == "Office SetVolume" }, "\(name): \(after)")
+            XCTAssertFalse(after.contains { $0.hasSuffix(" SetGroupVolume") }, "\(name): \(after)")
+        }
+    }
+
+    func testAGroupVolumeAskedForAfterAPresetFollowsIt() async {
+        let (home, remote) = await playingDownstairs()
+        let kitchen = home["Kitchen"], living = home["Living Room"]
+        living.setDelay(0.6, for: "SetVolume")
+        let changes = volumeChanges(in: home)
+        remote.setVolume(25, for: living.id)
+        await wait { living.update { $0.arrived.contains("SetVolume") } }
+        remote.apply(Preset(name: "Quiet", rooms: [kitchen.id, living.id], volumes: [kitchen.id: 10, living.id: 10]))
+        remote.stepGroupVolume(by: 1)
+        await remote.settle()
+        XCTAssertEqual(kitchen.volume, 10)
+        XCTAssertEqual(living.volume, 10)
+        XCTAssertEqual(changes().suffix(2), ["Kitchen SnapshotGroupVolume", "Kitchen SetRelativeGroupVolume"])
+    }
+
+    func testTheRoomThatLeadsNextNotesTheBalanceToo() async {
+        let home = FixtureHousehold([["Kitchen", "Living Room"], ["Office", "Study"]])
+        let remote = remote(home)
+        await remote.refresh()
+        toggle("Kitchen", "Living Room", on: remote)
+        await remote.settle()
+        home["Kitchen"].setDelay(0.3, for: "SnapshotGroupVolume")
+        let changes = volumeChanges(in: home)
+
+        // Other rooms are grouped while the balance of the first ones is being noted.
+        remote.stepGroupVolume(by: 1)
+        await wait { home["Kitchen"].update { $0.arrived.contains("SnapshotGroupVolume") } }
+        remote.apply(Preset(name: "Work", rooms: [home["Office"].id, home["Study"].id]))
+        await remote.settle()
+        remote.stepGroupVolume(by: 1)
+        await remote.settle()
+        XCTAssertEqual(changes().filter { $0.hasPrefix("Office") }, ["Office SnapshotGroupVolume", "Office SetRelativeGroupVolume"])
+    }
+
+    func testAGroupVolumeThatWaitedGoesToTheRoomThatLeadsNow() async {
+        let home = FixtureHousehold([["Kitchen", "Living Room", "Office"]])
+        let remote = remote(home)
+        await remote.refresh()
+        toggle("Kitchen", "Living Room", "Office", on: remote)
+        await remote.settle()
+        home["Office"].setDelay(2, for: "SetVolume")
+        let changes = volumeChanges(in: home)
+
+        remote.setVolume(25, for: home["Office"].id)
+        await wait { home["Office"].update { $0.arrived.contains("SetVolume") } }
+        toggle("Kitchen", on: remote)
+        remote.stepGroupVolume(by: 1)
+        await wait { home.layout == [["Kitchen"], ["Living Room", "Office"]] }
+        await remote.settle()
+        XCTAssertEqual(changes(), ["Office SetVolume", "Living Room SnapshotGroupVolume", "Living Room SetRelativeGroupVolume"])
+    }
+
     func testTheGroupVolumeDoesNotMoveByAnOldBalance() async {
         let (home, remote) = await playingDownstairs()
         let kitchen = home["Kitchen"]
