@@ -1140,7 +1140,8 @@ final class Remote {
                     if key == Key.groupVolume {
                         guard let leader else { break }
                         let coordinator = try await speaker(for: leader)
-                        if isBalanceDue { try await noteBalance(on: coordinator) }
+                        // Once more if a room was changed in the meantime.
+                        while isBalanceDue { try await noteBalance(on: coordinator) }
                         switch next {
                         case .to(let level):
                             try await coordinator.setGroupVolume(level)
@@ -1176,6 +1177,8 @@ final class Remote {
     /// Has Sonos note how loud each room is now, as it goes by the balance it last noted. Throws when the request got lost twice:
     /// the level is then not sent, and the next one asks again.
     private func noteBalance(on coordinator: Speaker) async throws {
+        // A room that has yet to get its volume would be noted with the one before, and the group would take it back there.
+        while let sender = volumeSenders.first(where: { $0.key != Key.groupVolume })?.value { await sender.value }
         // Cleared first, since the listener may take hold of the slider again in the meantime.
         isBalanceDue = false
         do {

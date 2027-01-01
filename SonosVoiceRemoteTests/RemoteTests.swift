@@ -3328,6 +3328,52 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(kitchen.log, ["SetRelativeGroupVolume"])
     }
 
+    func testTheBalanceIsNotedOnceTheRoomsHaveTheirVolume() async {
+        let (home, remote) = await playingDownstairs()
+        let kitchen = home["Kitchen"], living = home["Living Room"]
+        var noted: [Int] = []
+        kitchen.update {
+            $0.log = []
+            $0.afterAction = { _, action in if action == "SnapshotGroupVolume" { noted.append(living.volume) } }
+        }
+        living.setDelay(0.2, for: "SetRelativeVolume")
+        living.setDelay(0.2, for: "SetVolume")
+
+        // The speaker has not answered yet when the group is to move.
+        for _ in 0..<5 { remote.stepVolume(by: 1, for: living.id) }
+        remote.stepGroupVolume(by: 1)
+        await remote.settle()
+        XCTAssertEqual(noted, [25])
+        XCTAssertEqual(kitchen.log, ["SnapshotGroupVolume", "SetRelativeGroupVolume"])
+
+        // The same with the sliders.
+        remote.setVolume(40, for: living.id)
+        remote.beginGroupVolume()
+        remote.setGroupVolume(30)
+        await remote.settle()
+        XCTAssertEqual(noted, [25, 40])
+        XCTAssertEqual(kitchen.groupVolume, 30)
+    }
+
+    func testTheBalanceIsNotedAgainWhenARoomChangesMeanwhile() async {
+        let (home, remote) = await playingDownstairs()
+        let kitchen = home["Kitchen"], living = home["Living Room"]
+        var noted: [Int] = []
+        kitchen.update {
+            $0.log = []
+            $0.afterAction = { _, action in if action == "SnapshotGroupVolume" { noted.append(living.volume) } }
+        }
+        kitchen.setDelay(0.2, for: "SnapshotGroupVolume")
+        living.setDelay(0.5, for: "SetRelativeVolume")
+
+        remote.stepGroupVolume(by: 1)
+        await wait { kitchen.update { $0.arrived.contains("SnapshotGroupVolume") } }
+        for _ in 0..<5 { remote.stepVolume(by: 1, for: living.id) }
+        await remote.settle()
+        XCTAssertEqual(noted, [20, 25])
+        XCTAssertEqual(kitchen.log, ["SnapshotGroupVolume", "SnapshotGroupVolume", "SetRelativeGroupVolume"])
+    }
+
     func testTheGroupVolumeDoesNotMoveByAnOldBalance() async {
         let (home, remote) = await playingDownstairs()
         let kitchen = home["Kitchen"]
