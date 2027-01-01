@@ -2880,6 +2880,20 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(defaults.data(forKey: "remote.saved"), music)
     }
 
+    func testKeepsTheLastThreeSearches() {
+        let home = FixtureHousehold([["Office"]])
+        let remote = remote(home)
+        XCTAssertTrue(remote.recentSearches.isEmpty)
+
+        for text in ["Miles Davis", "  ", "Jazz Chill ", "Kind of Blue", "Sleep Sounds"] { remote.noteSearch(text) }
+        XCTAssertEqual(remote.recentSearches, ["Sleep Sounds", "Kind of Blue", "Jazz Chill"])
+
+        // A search made again moves to the front, and costs no other its place.
+        remote.noteSearch("jazz chill")
+        XCTAssertEqual(remote.recentSearches, ["jazz chill", "Sleep Sounds", "Kind of Blue"])
+        XCTAssertEqual(self.remote(home).recentSearches, remote.recentSearches)
+    }
+
     func testKeepsPresetsSavedByTheEarlierApp() throws {
         let earlier = #"[{"id":"0E5B2F0C-4F0B-4C3E-9B0B-2D6C7C0A1F11","name":"Upstairs","coordinator":"RINCON_B","members":["RINCON_B","RINCON_A"]}]"#
         defaults.set(Data(earlier.utf8), forKey: "localSonos.presets")

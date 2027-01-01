@@ -1,3 +1,7 @@
+Search now lists your last three searches before you type.
+
+Tap Search Apple Music, type the name of an artist, wait for the results and tap Cancel. Tap Search Apple Music again and confirm the name is under Recent Searches. Tap it and confirm the same results come back. Clear the field, search for three other things the same way, and confirm only the last three are listed, newest first. Close the app, open it again and confirm they are still there.
+
 Playing a playlist of more than 100 songs from the search no longer closes the app.
 
 On the speakers’ Wi-Fi, open the app and check a room. Tap Search Apple Music, type jazz chill and tap the playlist Jazz Chill. Confirm the app stays open and the music plays. Do the same with a playlist of more than 200 songs, such as Sleep Sounds.
@@ -17,7 +21,3 @@ On the speakers’ Wi-Fi, open the app, check a room and tap Save as Preset, or 
 Search Apple Music is now below the rooms. The rooms that are not checked fold away when you play something, and the Dining Room has − and + beside its volume slider.
 
 On the speakers’ Wi-Fi, open the app, show all rooms and check the Dining Room. Tap + and − and confirm the volume moves by one each time, then hold one and confirm it keeps moving. Turn the Dining Room down on the speaker itself, tap + right away and confirm it goes up by one from there. Tap something in Recently Played and confirm only the checked rooms stay on the screen. Show all rooms again, pause, and confirm they stay. Tap play and confirm they fold away. Tap Search Apple Music, play something from the results, and confirm the search closes.
-
-The Music list is now Recently Played: the last five things you played with this app. There is nothing to add or save any more. Search Apple Music and tap what you want to hear.
-
-On the speakers’ Wi-Fi, open the app and check a room. Recently Played starts with up to five items you saved before. Tap Search Apple Music, look for an album, a playlist and a song, and tap each to play it. Confirm the search closes, the right music plays, and each one moves to the top of Recently Played. Play a sixth thing and confirm the oldest leaves the list. Tap ⋯ next to an album and try Play in Reverse and Shuffle. If you have custom stations, tap the search field without typing and confirm they are listed there.
