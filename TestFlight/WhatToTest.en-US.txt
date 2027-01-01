@@ -1,6 +1,6 @@
 Playing a playlist of more than 100 songs from the search no longer closes the app.
 
-On the speakers’ Wi-Fi, open the app and check a room. Tap Search Apple Music, type jazz chill and tap the playlist Jazz Chill, which has more than 100 songs. Confirm the app stays open and the playlist plays from its first song. Then search for a playlist of more than 200 songs, tap it, and confirm the music starts while its row counts the songs that are ready.
+On the speakers’ Wi-Fi, open the app and check a room. Tap Search Apple Music, type jazz chill and tap the playlist Jazz Chill. Confirm the app stays open and the music plays. Do the same with a playlist of more than 200 songs, such as Sleep Sounds.
 
 Every volume slider now has − and + beside it, also the one for all checked rooms.
 
