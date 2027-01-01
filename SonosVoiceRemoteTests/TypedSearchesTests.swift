@@ -64,6 +64,7 @@ final class TypedSearchesTests: XCTestCase {
         search("Miles Davis")
         delete("Miles Davis", to: "Mil")
         searches.list("Mil", isEmpty: false)
+        delete("Mil", to: "")
         XCTAssertEqual(searches.end(), ["Miles Davis"])
 
         // On to another search from there, and to the end.
@@ -82,11 +83,18 @@ final class TypedSearchesTests: XCTestCase {
         delete("Miles Davi", to: "")
         XCTAssertEqual(searches.end(), ["Miles Davis"])
 
-        // A pause after the second letter deleted, with the field emptied from there.
-        search("Miles Davis")
-        delete("Miles Davis", to: "Miles Dav")
-        searches.list("Miles Dav", isEmpty: false)
+        // A pause on the last letter, with the results cleared before the search is over.
+        search("U2")
+        searches.type("U")
+        searches.list("U", isEmpty: false)
         searches.list("", isEmpty: true)
+        XCTAssertEqual(searches.end(), ["U2"])
+
+        // A pause after the first letter deleted, and that letter typed again.
+        search("Miles Davis")
+        searches.type("Miles Davi")
+        searches.list("Miles Davi", isEmpty: false)
+        searches.type("Miles Davis")
         XCTAssertEqual(searches.end(), ["Miles Davis"])
 
         // Closed before the results for what is left are there.
@@ -102,21 +110,39 @@ final class TypedSearchesTests: XCTestCase {
         XCTAssertEqual(searches.end(), ["Miles Davis"])
     }
 
-    func testKeepsWhatIsLeftOfASearchWhenAResultIsChosen() {
-        search("Miles Davis Live in Rome")
-        delete("Miles Davis Live in Rome", to: "Miles Davis")
-        searches.list("Miles Davis", isEmpty: false)
-        searches.choose()
-        XCTAssertEqual(searches.end(), ["Miles Davis Live in Rome", "Miles Davis"])
+    func testKeepsTheTextWhoseResultsAreOnTheScreenAtTheEnd() {
+        // More than one letter too many, so the text before can be a search as well.
+        for (long, short) in [("Kind of Bluess", "Kind of Blue"), ("Miles Davis Live in Rome", "Miles Davis")] {
+            search(long)
+            delete(long, to: short)
+            searches.list(short, isEmpty: false)
+            XCTAssertEqual(searches.end(), [long, short])
 
+            // Another search over it, also one with the same first letter.
+            for next in ["Jazz Chill", "Keith Jarrett", "Mingus"] {
+                search(long)
+                delete(long, to: short)
+                searches.list(short, isEmpty: false)
+                search(next)
+                XCTAssertEqual(searches.end(), [long, short, next])
+            }
+        }
+
+        // Typed on, and taken back.
         search("Miles Davis")
-        searches.choose()
-        XCTAssertEqual(searches.end(), ["Miles Davis"])
+        search("Miles Davis Li", after: "Miles Davis")
+        delete("Miles Davis Li", to: "Miles Davis")
+        searches.list("Miles Davis", isEmpty: false)
+        XCTAssertEqual(searches.end(), ["Miles Davis Li", "Miles Davis"])
+
+        // Typed over the longer name.
+        search("Queens of the Stone Age")
+        search("Queen")
+        XCTAssertEqual(searches.end(), ["Queens of the Stone Age", "Queen"])
 
         // The results on the screen are for the text before.
         search("Miles Davis")
         delete("Miles Davis", to: "Mil")
-        searches.choose()
         XCTAssertEqual(searches.end(), ["Miles Davis"])
     }
 
@@ -148,20 +174,32 @@ final class TypedSearchesTests: XCTestCase {
             searches.list(text, isEmpty: false)
             searches.list("", isEmpty: true)
             XCTAssertEqual(searches.end(), [text])
-
-            search(typo)
-            searches.type(text)
-            searches.list(text, isEmpty: false)
-            searches.choose()
-            XCTAssertEqual(searches.end(), [text])
         }
 
-        // And then another search over it.
-        search("Kind of Bluee")
-        searches.type("Kind of Blue")
-        searches.list("Kind of Blue", isEmpty: false)
-        search("Jazz Chill")
-        XCTAssertEqual(searches.end(), ["Kind of Blue", "Jazz Chill"])
+        // And then another search over it, also one with the same first letter.
+        for next in ["Jazz Chill", "Keith Jarrett"] {
+            search("Kind of Bluee")
+            searches.type("Kind of Blue")
+            searches.list("Kind of Blue", isEmpty: false)
+            search(next)
+            XCTAssertEqual(searches.end(), ["Kind of Blue", next])
+        }
+
+        // And then typed on.
+        search("ABBAA")
+        searches.type("ABBA")
+        searches.list("ABBA", isEmpty: false)
+        for text in ["ABBA G", "ABBA Go", "ABBA Gol"] { searches.type(text) }
+        search("ABBA Gold", after: "ABBA Gol")
+        XCTAssertEqual(searches.end(), ["ABBA Gold"])
+
+        // Finished in one change after a pause, as with a word chosen above the keyboard.
+        search("Mils Davis")
+        delete("Mils Davis", to: "Mil")
+        search("Miles Dav", after: "Mil")
+        searches.type("Miles Davis")
+        searches.list("Miles Davis", isEmpty: false)
+        XCTAssertEqual(searches.end(), ["Miles Davis"])
     }
 
     func testCloseNamesAndNumbersAreSearchesOfTheirOwn() {
@@ -170,5 +208,16 @@ final class TypedSearchesTests: XCTestCase {
             search(second)
             XCTAssertEqual(searches.end(), [first, second])
         }
+
+        // The same letters but for one that is somewhere else.
+        for (first, second) in [("Heart", "Earth"), ("Stone", "Tones"), ("Train", "Rains")] {
+            search(first)
+            search(second)
+            XCTAssertEqual(searches.end(), [first, second])
+        }
+
+        // With another search between them, the second corrects nothing.
+        for text in ["Kesha", "Miles Davis", "keshi"] { search(text) }
+        XCTAssertEqual(searches.end(), ["Kesha", "Miles Davis", "keshi"])
     }
 }

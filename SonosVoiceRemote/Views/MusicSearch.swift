@@ -47,12 +47,6 @@ struct MusicSearch: View {
         for text in searches.end() { remote.noteSearch(text) }
     }
 
-    /// Something from the results plays.
-    private func chosen() {
-        searches.choose()
-        close()
-    }
-
     /// What to choose from before anything is typed.
     @ViewBuilder private var suggestions: some View {
         if !remote.recentSearches.isEmpty {
@@ -84,12 +78,12 @@ struct MusicSearch: View {
         // Only the best match is shown, so the songs stay in view above the keyboard.
         if let artist = browser.foundArtists.first {
             Section("Artist") {
-                ArtistRow(catalogID: artist.id.rawValue, name: artist.name, artwork: artist.artwork, editor: $editor, onPlay: chosen)
+                ArtistRow(catalogID: artist.id.rawValue, name: artist.name, artwork: artist.artwork, editor: $editor, onPlay: close)
             }
         }
         if !browser.foundSongs.isEmpty {
             Section("Top Songs") {
-                ForEach(browser.foundSongs.prefix(10)) { SongRow(song: $0, editor: $editor, onPlay: chosen) }
+                ForEach(browser.foundSongs.prefix(10)) { SongRow(song: $0, editor: $editor, onPlay: close) }
             }
         }
         section("Playlists", browser.foundPlaylists)
@@ -101,7 +95,7 @@ struct MusicSearch: View {
         if !choices.isEmpty {
             Section(title) {
                 ForEach(choices) { choice in
-                    MusicRow(item: choice.item, onPlay: chosen) { FoundArtwork(kind: choice.item.kind, artwork: choice.artwork) }
+                    MusicRow(item: choice.item, onPlay: close) { FoundArtwork(kind: choice.item.kind, artwork: choice.artwork) }
                 }
             }
         }
