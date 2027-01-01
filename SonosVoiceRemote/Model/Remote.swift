@@ -568,6 +568,7 @@ final class Remote {
     /// Waits a moment for further taps, then groups the chosen rooms.
     private func groupRooms(after delay: Duration) {
         guard live else { return }
+        withdrawGroupVolume()
         needsRegroup = true
         regroupDelay?.cancel()
         regroupDelay = Task { [weak self] in
@@ -661,7 +662,10 @@ final class Remote {
             if moves == true { await lookForMusic(with: speaker) }
             if !needsRegroup, let levels = presetVolumes {
                 presetVolumes = nil
-                for (id, level) in levels where target.contains(id) { setVolume(level, for: id) }
+                for (id, level) in levels where target.contains(id) {
+                    volumes[id] = level
+                    sendVolume(.to(level), key: id)
+                }
             }
             return true
         } catch {
@@ -1093,6 +1097,7 @@ final class Remote {
     // MARK: Volume
 
     func setVolume(_ level: Int, for roomID: String) {
+        withdrawGroupVolume()
         volumes[roomID] = level
         sendVolume(.to(level), key: roomID)
     }
@@ -1135,12 +1140,26 @@ final class Remote {
         if key != Key.groupVolume { isBalanceDue = true }
         guard live, volumeSenders[key] == nil else { return }
         volumeSenders[key] = Task {
-            while let next = volumeQueue.removeValue(forKey: key) {
+            while let next = volumeQueue[key] {
+                // It stays in the queue while it waits, so it can still be withdrawn.
+                if key == Key.groupVolume, let roomSender {
+                    await roomSender.value
+                    continue
+                }
+                volumeQueue[key] = nil
                 do {
                     if key == Key.groupVolume {
                         guard let leader else { break }
                         let coordinator = try await speaker(for: leader)
                         if isBalanceDue { try await noteBalance(on: coordinator) }
+                        if leader.id != leaderID {
+                            // The rooms were regrouped in the meantime, and the one that leads them now has not noted theirs.
+                            isBalanceDue = true
+                        } else if isBalanceDue {
+                            // Once more, as a room was changed in the meantime.
+                            volumeQueue[key] = volumeQueue[key].map(next.then) ?? next
+                            continue
+                        }
                         switch next {
                         case .to(let level):
                             try await coordinator.setGroupVolume(level)
@@ -1173,9 +1192,21 @@ final class Remote {
         }
     }
 
+    /// Sends a room's volume that the group volume has to wait for.
+    private var roomSender: Task<Void, Never>? { isBalanceDue ? volumeSenders.first { $0.key != Key.groupVolume }?.value : nil }
+
+    /// Takes back a change of the group volume that still waits for a room. What the listener asks for now goes ahead of it, and
+    /// would be undone by it: the rooms of a quiet preset would get as loud as the rooms before were to be.
+    private func withdrawGroupVolume() {
+        guard roomSender != nil, volumeQueue.removeValue(forKey: Key.groupVolume) != nil else { return }
+        volumeHold[Key.groupVolume] = nil
+    }
+
     /// Has Sonos note how loud each room is now, as it goes by the balance it last noted. Throws when the request got lost twice:
     /// the level is then not sent, and the next one asks again.
     private func noteBalance(on coordinator: Speaker) async throws {
+        // A room that has yet to get its volume would be noted with the one before, and the group would take it back there.
+        while let sender = volumeSenders.first(where: { $0.key != Key.groupVolume })?.value { await sender.value }
         // Cleared first, since the listener may take hold of the slider again in the meantime.
         isBalanceDue = false
         do {
