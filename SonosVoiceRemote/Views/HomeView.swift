@@ -59,7 +59,7 @@ struct HomeView: View {
 
     private var search: some View {
         NavigationStack {
-            MusicSearch(query: query, editor: $editor) { searching = false }
+            MusicSearch(query: $query, editor: $editor) { searching = false }
                 .navigationTitle("Search").navigationBarTitleDisplayMode(.inline)
                 .searchable(text: $query, isPresented: $searching, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search Apple Music")
         }

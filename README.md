@@ -9,7 +9,7 @@ The app talks to the speakers directly over Wi-Fi. The speakers stream the music
 1. Connect the iPhone to the speakers' Wi-Fi and allow Local Network access.
 2. Under **Rooms**, check the rooms to play in. Checked rooms play together. Checking a room adds it to what is playing, and unchecking a room stops the music there. **Clear** unchecks them all and stops their music. With more than five rooms, the ones that are not checked fold away when you play something. **Show All Rooms** brings them back. Each volume slider has **−** and **+** beside it, also the one for all checked rooms: tap for one step, or hold to keep going.
 3. Tap **Save as Preset** to keep the checked rooms under a name, with or without their volumes. Tap a preset to choose its rooms again. Touch and hold a preset to rename or delete it.
-4. Tap **Search Apple Music** below the rooms and allow access. The best matching artist comes first, then ten songs, playlists, albums and stations. When you search for an artist, the songs are the artist's most popular ones. Tap a song, playlist, album or station to play it in the checked rooms. Swipe down onto the keyboard to put it away. The search covers Apple Music, not your own library.
+4. Tap **Search Apple Music** below the rooms and allow access. The best matching artist comes first, then ten songs, playlists, albums and stations. When you search for an artist, the songs are the artist's most popular ones. Tap a song, playlist, album or station to play it in the checked rooms. Swipe down onto the keyboard to put it away. Before you type, your last three searches are listed. Tap one to search for it again. The search covers Apple Music, not your own library.
 5. **Recently Played** has the last five things you played with this app. Tap one to play it again. Tap **⋯** next to a playlist or album, here or in the search, to play it in reverse or shuffled.
 
 Something joins **Recently Played** once it plays, so what Sonos refuses is not kept. Music saved with an earlier version of the app fills the list, up to five items, until newer plays replace it.
@@ -91,7 +91,7 @@ Without that service, Apple Music answers the app with “Failed to request deve
 | Path | Contents |
 | --- | --- |
 | `Packages/SonosLAN` | Finds speakers, groups rooms, sets volume, and plays Apple Music playlists, albums, songs and stations over the speakers' local UPnP interface |
-| `SonosVoiceRemote/Model` | `Remote` manages rooms, presets, recent plays and playback. `StationPlanner` selects songs independently of the UI and speakers. `StationHistory` and `StationPlayback` manage observed plays and queue ownership |
+| `SonosVoiceRemote/Model` | `Remote` manages rooms, presets, recent plays, recent searches and playback. `StationPlanner` selects songs independently of the UI and speakers. `StationHistory` and `StationPlayback` manage observed plays and queue ownership |
 | `SonosVoiceRemote/AppleMusic` | Search with MusicKit, reading the songs of playlists and albums, and gathering custom station candidates |
 | `SonosVoiceRemote/Views` | The screen, the search and the custom station editor |
 

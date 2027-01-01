@@ -21,6 +21,8 @@ final class Remote {
     private(set) var presets: [Preset]
     /// What was played last with this app, newest first.
     private var played: [RecentPlay]
+    /// What was searched for last in Apple Music, newest first.
+    private(set) var recentSearches: [String]
     /// What is being started. It counts only while `starting` names it.
     private var startingPlay: RecentPlay?
     let stations: StationPlayback
@@ -128,7 +130,7 @@ final class Remote {
     private enum Key {
         static let presets = "remote.presets", recent = "remote.recentPlays", leader = "remote.leader", lastLeader = "remote.lastLeader"
         static let chosenPreset = "remote.chosenPreset", selection = "remote.selection", rooms = "remote.rooms", address = "remote.address"
-        static let otherSystem = "remote.otherSystem"
+        static let otherSystem = "remote.otherSystem", searches = "remote.recentSearches"
         static let groupVolume = "group"
         /// The music an earlier version of the app kept on the home screen. It is only read.
         static let saved = "remote.saved"
@@ -173,6 +175,7 @@ final class Remote {
         // The first items saved with an earlier version stand in until newer plays replace them.
         played = stored([Readable<RecentPlay>].self, Key.recent)?.compactMap(\.value)
             ?? stored([Readable<SavedItem>].self, Key.saved)?.compactMap(\.value).prefix(Self.recentLimit).map(RecentPlay.music) ?? []
+        recentSearches = defaults.stringArray(forKey: Key.searches) ?? []
         chosenPreset = defaults.string(forKey: Key.chosenPreset).flatMap(UUID.init)
         let selected = defaults.stringArray(forKey: Key.selection)
         selection = Set(selected ?? [])
@@ -858,6 +861,19 @@ final class Remote {
         return playing.state == "PLAYING" && playing.source.lowercased().hasPrefix(source)
     }
 
+    // MARK: Recent searches
+
+    static let searchLimit = 3
+
+    /// Remembers a search of Apple Music. One made before moves to the front, however it was capitalized.
+    func noteSearch(_ text: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let others = recentSearches.filter { $0.localizedCaseInsensitiveCompare(text) != .orderedSame }
+        recentSearches = Array(([text] + others).prefix(Self.searchLimit))
+        defaults.set(recentSearches, forKey: Key.searches)
+    }
+
     // MARK: Playing
 
     /// Plays an item in the chosen rooms. Anything but a station replaces their queue. A playlist or album plays in
@@ -1256,6 +1272,7 @@ extension Remote {
             .music(SavedItem(id: "268443092", kind: .album, appleIDs: ["268443092"], title: "Kind of Blue", subtitle: "Album · Miles Davis", artwork: nil)),
             .music(SavedItem(id: "268443131", kind: .song, appleIDs: ["268443131"], title: "Blue in Green", subtitle: "Song · Miles Davis", artwork: nil))
         ]
+        remote.recentSearches = ["Miles Davis", "Jazz Chill", "Kind of Blue"]
         remote.phase = .ready
         return remote
     }

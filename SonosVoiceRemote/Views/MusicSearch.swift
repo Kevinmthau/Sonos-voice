@@ -2,16 +2,18 @@ import MusicKit
 import SwiftUI
 
 /// What Apple Music has for the text typed on the home screen. Tapping an item plays it in the chosen rooms and closes the
-/// search. Until something is typed, the saved custom stations are here.
+/// search. Until something is typed, the last searches and the saved custom stations are here.
 struct MusicSearch: View {
     @Environment(Remote.self) private var remote
     @Environment(\.openURL) private var openURL
-    let query: String
+    @Binding var query: String
     @Binding var editor: CustomStation?
     let close: () -> Void
     @State private var browser = MusicBrowser()
     /// The text the results are for.
     @State private var completed = ""
+    /// The text last typed. It stays when the field is emptied.
+    @State private var typed = ""
 
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -20,21 +22,57 @@ struct MusicSearch: View {
             if browser.authorization == .authorized {
                 if !term.isEmpty {
                     results
-                } else if !remote.customStations.isEmpty {
-                    Section("Your Custom Stations") {
-                        ForEach(remote.customStations) { CustomStationRow(station: $0, editor: $editor, onPlay: close) }
-                    }
+                } else {
+                    suggestions
                 }
             }
         }
         .scrollDismissesKeyboard(.interactively)
         .overlay { message }
         .task(id: "\(browser.authorization) \(term)") {
+            // The field can change before this search is cancelled, so the results are kept for the text they were asked for.
+            let text = term
             // Wait for a pause in typing before asking Apple Music.
-            if !term.isEmpty { try? await Task.sleep(for: .milliseconds(350)) }
+            if !text.isEmpty { try? await Task.sleep(for: .milliseconds(350)) }
             guard !Task.isCancelled else { return }
-            await browser.search(term)
-            if !Task.isCancelled { completed = term }
+            await browser.search(text)
+            if !Task.isCancelled { completed = text }
+        }
+        // Results come while the listener types, so a search is kept only once it is over: the field is empty again, or the
+        // search has closed.
+        .onChange(of: term) { _, text in if text.isEmpty { keepSearch() } else { typed = text } }
+        .onDisappear { keepSearch() }
+    }
+
+    /// Remembers the text last typed, if Apple Music had anything for it. While its results are still to come, those of an
+    /// earlier text are listed, which can be the beginning of a word.
+    private func keepSearch() {
+        if completed == typed, !browser.isEmpty { remote.noteSearch(typed) }
+    }
+
+    /// What to choose from before anything is typed.
+    @ViewBuilder private var suggestions: some View {
+        if !remote.recentSearches.isEmpty {
+            Section("Recent Searches") {
+                ForEach(remote.recentSearches, id: \.self) { text in
+                    Button { query = text } label: {
+                        Label {
+                            Text(text).lineLimit(1)
+                        } icon: {
+                            Image(systemName: "clock.arrow.circlepath").foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Searches again")
+                }
+            }
+        }
+        if !remote.customStations.isEmpty {
+            Section("Your Custom Stations") {
+                ForEach(remote.customStations) { CustomStationRow(station: $0, editor: $editor, onPlay: close) }
+            }
         }
     }
 
@@ -71,7 +109,7 @@ struct MusicSearch: View {
         switch browser.authorization {
         case .authorized:
             if term.isEmpty {
-                if remote.customStations.isEmpty {
+                if remote.customStations.isEmpty, remote.recentSearches.isEmpty {
                     ContentUnavailableView("Search Apple Music", systemImage: "magnifyingglass",
                                            description: Text("Find a song, playlist or album to play, or an artist to make a station from."))
                 }
