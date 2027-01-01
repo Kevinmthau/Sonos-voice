@@ -608,6 +608,8 @@ final class Remote {
         defer {
             // A reading taken in the meantime may show a half-made group too.
             regroups += 1
+            // The balance noted last is that of the rooms before.
+            isBalanceDue = true
             saveRooms()
             // A playlist still being added would go on filling the queue of a room that has left the group.
             if let loadingOn, loadingOn != leaderID { stopLoading() }
@@ -1113,20 +1115,39 @@ final class Remote {
         sendVolume(.to(level), key: Key.groupVolume)
     }
 
+    /// Moves the group volume from where Sonos has it. Steps soon after one another, or after the slider, are one move and keep
+    /// the balance from its start, since noting it anew each time would lose it bit by bit.
+    func stepGroupVolume(by change: Int) {
+        guard let level = groupVolume else { return }
+        let next = min(max(level + change, 0), 100)
+        guard next != level else { return }
+        if (volumeHold[Key.groupVolume] ?? .distantPast) < Date() { beginGroupVolume() }
+        groupVolume = next
+        sendVolume(.by(next - level), key: Key.groupVolume)
+    }
+
     /// Sends the newest level for a room, one request at a time, so a moving slider does not flood the speaker. Steps that wait
     /// are sent as one.
     private func sendVolume(_ change: VolumeChange, key: String) {
         volumeQueue[key] = volumeQueue[key]?.then(change) ?? change
         volumeHold[key] = Date().addingTimeInterval(3)
+        // A room changed by itself has another share of the group volume from then on.
+        if key != Key.groupVolume { isBalanceDue = true }
         guard live, volumeSenders[key] == nil else { return }
         volumeSenders[key] = Task {
             while let next = volumeQueue.removeValue(forKey: key) {
                 do {
-                    if key == Key.groupVolume, case .to(let level) = next {
+                    if key == Key.groupVolume {
                         guard let leader else { break }
                         let coordinator = try await speaker(for: leader)
                         if isBalanceDue { try await noteBalance(on: coordinator) }
-                        try await coordinator.setGroupVolume(level)
+                        switch next {
+                        case .to(let level):
+                            try await coordinator.setGroupVolume(level)
+                        case .by(let change):
+                            let reached = VolumeChange.to(try await coordinator.changeGroupVolume(by: change))
+                            if case .to(let level) = reached.then(volumeQueue[key] ?? .by(0)) { groupVolume = level }
+                        }
                     } else {
                         guard let room = rooms.first(where: { $0.id == key }) else { break }
                         let speaker = try await speaker(for: room)

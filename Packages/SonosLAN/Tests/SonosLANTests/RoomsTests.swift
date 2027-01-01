@@ -469,10 +469,16 @@ final class RoomsTests: XCTestCase {
         try await kitchen.setGroupVolume(40)
         let groupVolume = try await kitchen.groupVolume()
         XCTAssertEqual(groupVolume, 40)
+        for (change, level) in [(1, 41), (-6, 35), (-40, 0)] {
+            let reached = try await kitchen.changeGroupVolume(by: change)
+            XCTAssertEqual(reached, level)
+            XCTAssertEqual(home["Kitchen"].groupVolume, level)
+        }
         try await kitchen.control(.play)
         try await kitchen.control(.pause)
         XCTAssertEqual(home["Kitchen"].state, "PAUSED_PLAYBACK")
-        XCTAssertEqual(home["Kitchen"].log, ["SnapshotGroupVolume", "SetGroupVolume", "Play", "Pause"])
+        XCTAssertEqual(home["Kitchen"].log, ["SnapshotGroupVolume", "SetGroupVolume", "SetRelativeGroupVolume", "SetRelativeGroupVolume",
+                                            "SetRelativeGroupVolume", "Play", "Pause"])
     }
 
     func testTopologyHidesBondedSpeakers() throws {
